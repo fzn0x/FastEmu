@@ -894,7 +894,7 @@ machine:
 | a field | 64, and 16 for its static value or its slot in the instance template |
 | the instance slots a subclass copies | 16 each, inherited ones included |
 | a string constant of a static field | 16 and 2 per character, once however many fields name it |
-| a method | 216 and the lengths of its name and descriptor |
+| a method | 240 and the lengths of its name and descriptor |
 | a method with code, besides | 208, 21 per byte of code, 24 per exception handler, 4 per line number, 1 per byte of its stack map |
 | an entry of a method table | 32: the superclass's entries, a slot for each method a subclass could override, and the methods of interfaces the superclass does not implement |
 | an interface the class names | 16 each time it names it, for the name it holds until it links |
