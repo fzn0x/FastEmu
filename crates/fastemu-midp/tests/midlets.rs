@@ -15,7 +15,7 @@ use fastemu_core::{
     Notify, PointerAction, builtin_profiles,
 };
 use fastemu_midp::MidpLauncher;
-use support::{Running, classes, midlet, rgb, scratch, write_suite};
+use support::{Running, classes, midlet, rgb, scratch, suite_entries, write_suite, zip};
 
 /// The test suite's JAR in a fresh folder, or `None` without a JDK.
 fn suite(name: &str) -> Option<PathBuf> {
@@ -690,4 +690,142 @@ fn launching_a_missing_midlet_or_suite_fails_cleanly() {
         launcher.launch(nowhere),
         Err(fastemu_core::LaunchError::Io(_))
     ));
+}
+
+/// The shared test programs that misbehave on purpose, in a suite of their
+/// own.
+const HOSTILE_MANIFEST: &str = "Manifest-Version: 1.0\r\n\
+MIDlet-Name: Hostile\r\n\
+MIDlet-Vendor: FastEmu\r\n\
+MIDlet-Version: 1.0\r\n\
+MIDlet-1: DestroyLoop, , t.DestroyLoop\r\n\
+MIDlet-2: DestroyFinally, , t.DestroyFinally\r\n\
+MIDlet-3: WrongArray, , t.WrongArray\r\n";
+
+/// Which `MIDlet-<n>` (from zero) of [`HOSTILE_MANIFEST`] runs each program.
+mod hostile {
+    pub const DESTROY_LOOP: usize = 0;
+    pub const DESTROY_FINALLY: usize = 1;
+    pub const WRONG_ARRAY: usize = 2;
+}
+
+/// The hostile suite's JAR in a fresh folder, after `change` had its way
+/// with the entries, or `None` without a JDK.
+fn hostile_suite(name: &str, change: impl FnOnce(&mut [(String, Vec<u8>)])) -> Option<PathBuf> {
+    let classes = classes()?;
+    let mut entries = suite_entries(classes, HOSTILE_MANIFEST);
+    change(entries.as_mut_slice());
+    let path = scratch(name).join("hostile.jar");
+    std::fs::write(&path, zip(&entries, true)).expect("writing the JAR");
+    Some(path)
+}
+
+/// Stops MIDlet `index` of the hostile suite, whose `destroyApp` never
+/// returns, and gives how long the stop took to end the game.
+fn stop_a_game_whose_destroy_app_never_returns(name: &str, index: usize) -> Option<Duration> {
+    let jar = hostile_suite(name, |_| {})?;
+    let mut run = Running::launch(&jar, index);
+    run.wait_log("startApp");
+    run.wait_status(|s| *s == InstanceStatus::Running);
+    let asked = Instant::now();
+    run.instance.stop();
+    run.wait_status(InstanceStatus::is_finished);
+    let took = asked.elapsed();
+    // destroyApp ran, and the loop it never left did not keep the game
+    // from ending as a stop ends it.
+    assert!(run.has("destroyApp true"), "{}", run.dump());
+    assert_eq!(
+        run.instance.status(),
+        InstanceStatus::Exited,
+        "{}",
+        run.dump()
+    );
+    Some(took)
+}
+
+/// SECURITY.md, known limits: `destroyApp` gets one second. A game whose
+/// `destroyApp` loops for ever keeps it for that second, and the game
+/// still ends. Only a bound from below: the second is real time, so no
+/// machine is quicker, and the wait for the status bounds a failure.
+#[test]
+fn a_destroy_app_that_loops_for_ever_gets_one_second_and_the_game_ends() {
+    let Some(took) =
+        stop_a_game_whose_destroy_app_never_returns("destroy-loop", hostile::DESTROY_LOOP)
+    else {
+        return;
+    };
+    assert!(took >= Duration::from_millis(900), "the stop took {took:?}");
+}
+
+/// The same with the loop in the `finally` block of a `destroyApp` that
+/// threw: a loop inside an exception handler ends the same way.
+#[test]
+fn a_destroy_app_that_loops_in_a_finally_block_gets_one_second_and_the_game_ends() {
+    let Some(took) =
+        stop_a_game_whose_destroy_app_never_returns("destroy-finally", hostile::DESTROY_FINALLY)
+    else {
+        return;
+    };
+    assert!(took >= Duration::from_millis(900), "the stop took {took:?}");
+}
+
+/// Turns the one `newarray byte` of a class into `newarray int`: the
+/// opcode 0xBC takes the element type, 8 for byte and 10 for int.
+fn make_the_byte_array_an_int_array(class: &mut [u8]) {
+    let at: Vec<usize> = (1..class.len())
+        .filter(|&i| class[i - 1] == 0xBC && class[i] == 8)
+        .collect();
+    assert_eq!(at.len(), 1, "t.WrongArray makes one byte array");
+    class[at[0]] = 10;
+}
+
+/// SECURITY.md, known limits: there is no type verifier. A crafted class
+/// can hand a runtime call an object of the wrong type. That stops only
+/// its own game, which shows as crashed with an internal error.
+///
+/// `t.WrongArray` hands `new String(byte[])` an `int[]`. The native's
+/// panic prints on the test's output; the panic is what the limit is
+/// about, and it ends that game alone. A game beside it plays on.
+#[test]
+fn a_runtime_call_handed_an_array_of_the_wrong_type_crashes_only_its_own_game() {
+    let Some(neighbour_jar) = suite("wrong-array-neighbour") else {
+        return;
+    };
+    let Some(jar) = hostile_suite("wrong-array", |entries| {
+        let (_, class) = entries
+            .iter_mut()
+            .find(|(name, _)| name == "t/WrongArray.class")
+            .expect("t.WrongArray in the suite");
+        make_the_byte_array_an_int_array(class);
+    }) else {
+        return;
+    };
+    let mut neighbour = Running::launch(&neighbour_jar, midlet::LOOPER);
+    neighbour.wait_frame(|_| true);
+    let mut run = Running::launch(&jar, hostile::WRONG_ARRAY);
+    match run.wait_status(InstanceStatus::is_finished) {
+        InstanceStatus::Crashed { message } => {
+            assert!(
+                message.starts_with("internal error in the virtual machine"),
+                "{message}"
+            );
+            assert!(message.contains("as an array of"), "{message}");
+        }
+        other => panic!("expected a crash, got {other:?}; the log:\n{}", run.dump()),
+    }
+    assert!(run.has("handing over"), "{}", run.dump());
+    assert!(!run.has("wrong array accepted"), "{}", run.dump());
+    // The game beside it still runs and still draws.
+    let seen = neighbour
+        .instance
+        .frame()
+        .map(|f| f.serial())
+        .expect("the neighbour drew a frame");
+    neighbour.wait_frame(|f| f.serial() > seen);
+    assert_eq!(
+        neighbour.instance.status(),
+        InstanceStatus::Running,
+        "{}",
+        neighbour.dump()
+    );
 }
