@@ -6,10 +6,10 @@
 //! executable, then they become executable and not writable, and stay so
 //! until the chunk is freed. A freed chunk is made inaccessible before it
 //! goes back to the arena, so its pages are never executable while they
-//! hold other bytes. On macOS on arm64 the system keeps that rule for each
-//! thread instead: the arena is mapped once with `MAP_JIT`, and the thread
-//! that copies code in makes the arena writable for itself alone while it
-//! does.
+//! hold other bytes. On macOS on arm64, where the system can, it keeps
+//! that rule for each thread instead: the arena is mapped once with
+//! `MAP_JIT`, and the thread that copies code in makes the arena writable
+//! for itself alone while it does.
 //!
 //! When the system refuses any of it, or the arena's self-test does not
 //! run, no code is compiled and the interpreter runs everything.
@@ -448,24 +448,44 @@ mod os {
 
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 mod os {
-    //! macOS on Apple silicon: one `MAP_JIT` mapping, readable, writable
-    //! and executable, in which each thread is either allowed to write or
-    //! to run, never both. The thread that loads code turns writing on for
-    //! itself with `pthread_jit_write_protect_np(0)`, copies, turns it off
-    //! and invalidates the instruction cache, as Apple's guide to porting
-    //! just-in-time compilers asks. The protection of the mapping never
-    //! changes, so a freed chunk only goes back to the arena.
-
-    // Writing, sealing and freeing cannot fail here, but they keep the
-    // signatures of the other systems, which the arena calls.
-    #![allow(clippy::unnecessary_wraps)]
+    //! macOS on Apple silicon, in one of two ways, chosen once when the
+    //! arena is reserved.
+    //!
+    //! Where the system switches write protection per thread, one
+    //! `MAP_JIT` mapping, readable, writable and executable, in which each
+    //! thread is either allowed to write or to run, never both. The thread
+    //! that loads code turns writing on for itself with
+    //! `pthread_jit_write_protect_np(0)`, copies and turns it off, as
+    //! Apple's guide to porting just-in-time compilers asks. The
+    //! protection of the mapping never changes, so a freed chunk only goes
+    //! back to the arena.
+    //!
+    //! Where it does not, as in a virtual machine, the arena works as on
+    //! Linux: mmap reserves, mprotect makes a chunk's pages writable and
+    //! then executable, and a fresh inaccessible mapping frees it.
+    //!
+    //! Either way the instruction cache over a chunk is invalidated after
+    //! the copy.
 
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     unsafe extern "C" {
         // libkern/OSCacheControl.h
         fn sys_icache_invalidate(start: *mut c_void, len: libc::size_t);
+    }
+
+    /// Whether the arena is a `MAP_JIT` mapping, written with writing
+    /// switched on per thread. Set once, before any chunk exists.
+    static PER_THREAD: AtomicBool = AtomicBool::new(false);
+
+    fn per_thread() -> bool {
+        PER_THREAD.load(Ordering::Relaxed)
+    }
+
+    fn errno(call: &str) -> String {
+        format!("{call} failed: {}", std::io::Error::last_os_error())
     }
 
     fn at(addr: usize) -> *mut c_void {
@@ -480,39 +500,63 @@ mod os {
 
     pub(super) fn reserve(len: usize) -> Result<usize, String> {
         // SAFETY: asks whether this thread can switch writing on and off.
-        if unsafe { libc::pthread_jit_write_protect_supported_np() } == 0 {
-            return Err("the system does not switch write protection per thread".to_owned());
+        let supported = unsafe { libc::pthread_jit_write_protect_supported_np() } != 0;
+        if supported {
+            let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
+            // SAFETY: maps fresh memory anywhere. With `MAP_JIT` no thread
+            // can write it and run it at once.
+            let p = unsafe { libc::mmap(ptr::null_mut(), len, prot, flags, -1, 0) };
+            if p == libc::MAP_FAILED {
+                return Err(errno("mmap with MAP_JIT"));
+            }
+            PER_THREAD.store(true, Ordering::Relaxed);
+            return Ok(p.expose_provenance());
         }
-        let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
-        // SAFETY: maps fresh memory anywhere. With `MAP_JIT` no thread can
-        // write it and run it at once.
-        let p = unsafe { libc::mmap(ptr::null_mut(), len, prot, flags, -1, 0) };
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: maps fresh inaccessible memory anywhere.
+        let p = unsafe { libc::mmap(ptr::null_mut(), len, libc::PROT_NONE, flags, -1, 0) };
         if p == libc::MAP_FAILED {
-            return Err(format!(
-                "mmap with MAP_JIT failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(errno("mmap"));
         }
+        PER_THREAD.store(false, Ordering::Relaxed);
         Ok(p.expose_provenance())
     }
 
-    pub(super) fn write(start: usize, _len: usize, code: &[u8]) -> Result<(), String> {
-        // SAFETY: lets this thread write the arena and not run it; it runs
-        // no code of the arena until writing is off again below.
-        unsafe { libc::pthread_jit_write_protect_np(0) };
+    pub(super) fn write(start: usize, len: usize, code: &[u8]) -> Result<(), String> {
+        if per_thread() {
+            // SAFETY: lets this thread write the arena and not run it; it
+            // runs no code of the arena until writing is off again below.
+            unsafe { libc::pthread_jit_write_protect_np(0) };
+        } else {
+            // SAFETY: changes the protection of the chunk's pages of the
+            // arena's own mapping, which no other chunk covers.
+            let r = unsafe { libc::mprotect(at(start), len, libc::PROT_READ | libc::PROT_WRITE) };
+            if r != 0 {
+                return Err(errno("mprotect"));
+            }
+        }
         // SAFETY: the chunk from `start` is at least `code.len()` bytes of
         // the arena, writable for this thread now, and nothing else
         // refers to it.
         unsafe { ptr::copy_nonoverlapping(code.as_ptr(), at(start).cast::<u8>(), code.len()) };
-        // SAFETY: lets this thread run the arena again and not write it.
-        unsafe { libc::pthread_jit_write_protect_np(1) };
+        if per_thread() {
+            // SAFETY: lets this thread run the arena again and not write it.
+            unsafe { libc::pthread_jit_write_protect_np(1) };
+        }
         Ok(())
     }
 
-    pub(super) fn seal(_start: usize, _len: usize) -> Result<(), String> {
-        // Writing is off for this thread again, and was never on for any
-        // other.
+    pub(super) fn seal(start: usize, len: usize) -> Result<(), String> {
+        if per_thread() {
+            // Writing is off for this thread again, and was never on for
+            // any other.
+            return Ok(());
+        }
+        // SAFETY: as in `write`; the pages stop being writable.
+        if unsafe { libc::mprotect(at(start), len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
+            return Err(errno("mprotect"));
+        }
         Ok(())
     }
 
@@ -521,7 +565,17 @@ mod os {
         unsafe { sys_icache_invalidate(at(start), len) };
     }
 
-    pub(super) fn retire(_start: usize, _len: usize) -> Result<(), String> {
+    pub(super) fn retire(start: usize, len: usize) -> Result<(), String> {
+        if per_thread() {
+            return Ok(());
+        }
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
+        // SAFETY: maps fresh inaccessible pages over the chunk, which
+        // drops what it held; no code runs in it and nothing refers to it.
+        let p = unsafe { libc::mmap(at(start), len, libc::PROT_NONE, flags, -1, 0) };
+        if p == libc::MAP_FAILED {
+            return Err(errno("mmap"));
+        }
         Ok(())
     }
 

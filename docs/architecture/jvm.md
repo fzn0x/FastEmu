@@ -1298,15 +1298,16 @@ out whole pages, a run of them for each method. Code is copied in while
 its pages are writable and not executable, and then they become
 executable and not writable until the code is freed with its machine. A
 freed chunk is made inaccessible before its pages are handed out again,
-except on macOS on Apple silicon, where the mapping never changes and
-the system keeps each thread from writing and running it at once.
+except in a `MAP_JIT` mapping on macOS on Apple silicon, where the
+mapping never changes and the system keeps each thread from writing and
+running it at once.
 Methods do not share pages, so a page that runs code never changes.
 
 | System | Mapping |
 | --- | --- |
 | Windows | `VirtualAlloc` reserves and commits, `VirtualProtect` makes pages executable, `FlushInstructionCache` follows |
 | Linux and Android | `mmap` reserves, `mprotect` makes pages writable and then executable; on arm64 the caches are cleaned and invalidated by hand, as LLVM's `__clear_cache` does |
-| macOS on Apple silicon | one `mmap` with `MAP_JIT`; the thread that copies code in turns writing on for itself alone with `pthread_jit_write_protect_np`, and `sys_icache_invalidate` follows |
+| macOS on Apple silicon | one `mmap` with `MAP_JIT`; the thread that copies code in turns writing on for itself alone with `pthread_jit_write_protect_np`. Where the system cannot switch writing per thread, as in a virtual machine, as Linux. `sys_icache_invalidate` follows either way |
 | macOS on Intel | as Linux |
 
 The first machine also runs a self-test: Cranelift compiles `x + 1`,
