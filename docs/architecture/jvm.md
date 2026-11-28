@@ -906,7 +906,7 @@ machine:
 | Part | Bytes |
 | --- | --- |
 | a class | 512 and the length of its name |
-| a constant pool entry | 104 (the entry and the slot that caches what it resolves to), and the text of a `Utf8` entry with its 16 byte header |
+| a constant pool entry | 88 (the entry and the slot that caches what it resolves to), and the text of a `Utf8` entry with its 16 byte header |
 | a field | 64, and 16 for its static value or its slot in the instance template |
 | the instance slots a subclass copies | 16 each, inherited ones included |
 | a string constant of a static field | 16 and 2 per character, once however many fields name it |
@@ -942,9 +942,9 @@ By this model the JARs of the test game folder cost 3 KB to 29 MiB. The
 largest game (327 classes) costs 7.3 MiB. The 29 MiB is a desktop library
 of 1046 classes that is no game, and the largest single class, with
 thousands of fields, costs 2.8 MiB. The limit is far above any game and
-stops a hostile set of classes: a class with 65535 constants takes 6.5
+stops a hostile set of classes: a class with 65535 constants takes 5.5
 MiB, a method of 64 KiB of code 1.3 MiB, and a method table of 30000
-methods 960 KB for each subclass, so about 20, 100 and 130 of them
+methods 960 KB for each subclass, so about 23, 100 and 130 of them
 load.
 
 What the loader builds before it knows the size stays within a small
