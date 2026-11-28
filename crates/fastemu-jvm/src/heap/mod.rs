@@ -209,6 +209,13 @@ impl Heap {
         self.views.as_ref().map_or((0, 0), view::Views::table)
     }
 
+    /// The kind and class in the view of `r`, which compiled code reads at
+    /// a call site to know the receiver; 0 when the heap keeps no views.
+    #[cfg(feature = "jit")]
+    pub(crate) fn view_meta(&self, r: ObjRef) -> u32 {
+        self.views.as_ref().map_or(0, |v| v.meta(r.index()))
+    }
+
     /// This heap with a view of each object for compiled code. `booleans`
     /// is the class of `boolean[]`, whose views compiled code tells from
     /// those of `byte[]`. Set before the first allocation.

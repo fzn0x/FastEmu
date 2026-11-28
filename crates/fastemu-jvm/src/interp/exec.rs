@@ -405,7 +405,7 @@ fn abstract_error(m: &Method) -> Fault {
 /// Picks the method an invoke instruction runs. The method is the
 /// machine's, borrowed from its arena, so the call counts no reference.
 #[inline(never)]
-fn select<'vm>(
+pub(crate) fn select<'vm>(
     ctx: &mut Ctx<'vm>,
     pool: &RtPool,
     insn: Insn,

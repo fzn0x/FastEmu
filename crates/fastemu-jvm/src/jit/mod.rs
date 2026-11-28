@@ -456,7 +456,13 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
         return;
     };
     jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
-    let compiled = Compiled::new(chunk, lowered.headers, code.max_locals, code.max_stack);
+    let compiled = Compiled::new(
+        chunk,
+        lowered.headers,
+        code.max_locals,
+        code.max_stack,
+        lowered.sites,
+    );
     if m.jit.code.set(Box::new(compiled)).is_ok() {
         jit.compiled.fetch_add(1, Ordering::Relaxed);
     }

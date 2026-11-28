@@ -165,6 +165,12 @@ impl Views {
         )
     }
 
+    /// The kind and class of slot `index`, as `ObjView::meta` has them;
+    /// 0, a free slot's, for a slot past the table.
+    pub(crate) fn meta(&self, index: usize) -> u32 {
+        self.table.get(index).map_or(0, |v| v.meta)
+    }
+
     /// The host bytes the table takes.
     pub(crate) fn bytes(&self) -> usize {
         self.table.capacity() * size_of::<ObjView>()

@@ -30,6 +30,7 @@
 //! safepoint helper with the stack written back.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::AtomicU64;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
@@ -70,6 +71,9 @@ pub(crate) struct Lowered {
     /// The loop headers the function can be entered at, as instruction
     /// indices, increasing.
     pub(crate) headers: Vec<u32>,
+    /// The cells of the function's virtual and interface call sites, whose
+    /// addresses the code holds.
+    pub(crate) sites: Box<[AtomicU64]>,
 }
 
 /// Why a method did not compile.
@@ -240,7 +244,16 @@ pub(crate) fn lower(
     let mut func = Function::with_name_signature(UserFuncName::default(), sig);
     let mut fctx = FunctionBuilderContext::new();
     let b = FunctionBuilder::new(&mut func, &mut fctx);
+    // A cell for each virtual and interface call, made before the code
+    // that holds their addresses.
+    let calls = code
+        .insns
+        .iter()
+        .filter(|i| matches!(i.plain(), Insn::InvokeVirtual(_) | Insn::InvokeInterface(_)))
+        .count();
+    let sites: Box<[AtomicU64]> = (0..calls).map(|_| AtomicU64::new(0)).collect();
     let mut lower = Lower::new(b, isa, code, kinds, machine);
+    lower.sites = sites.as_ptr().expose_provenance();
     lower.prologue(&headers)?;
     lower.body()?;
     lower.b.seal_all_blocks();
@@ -256,6 +269,7 @@ pub(crate) fn lower(
     Ok(Lowered {
         code: compiled.code_buffer().to_vec(),
         headers,
+        sites,
     })
 }
 
@@ -348,6 +362,10 @@ struct Lower<'a, 'b> {
     /// entries hold until the next helper call, which empties them. An
     /// empty entry has handle 0 and length 0, which fails every index.
     cache: Vec<[Variable; 4]>,
+    /// The address of the first cell of the call sites, and the next
+    /// site's index.
+    sites: usize,
+    next_site: usize,
     safepoint: Option<SigRef>,
     known: Option<SigRef>,
     frem: Option<SigRef>,
@@ -388,6 +406,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             stack: Vec::new(),
             edges: Vec::new(),
             cache: Vec::new(),
+            sites: 0,
+            next_site: 0,
             safepoint: None,
             known: None,
             frem: None,
@@ -1054,6 +1074,78 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.after_helper(status);
     }
 
+    /// A virtual or interface call at `at` of `args` slots, through the
+    /// site's cell: a receiver whose view is the one the site last called
+    /// on goes to that method through the `call` helper, any other to the
+    /// `call_site` helper, which picks the method and keeps it.
+    fn call_cached(&mut self, at: u32, args: usize) {
+        let site = self.next_site;
+        self.next_site += 1;
+        self.spill();
+        self.store_budget();
+        let len = self.stack.len();
+        let receiver = self.peek(len - args, K::Ref);
+        // Both helpers take the same instruction and stack.
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let sig = self.known_sig();
+        let look = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        let index = self.b.ins().iadd_imm_s(receiver, -1);
+        let count = self
+            .b
+            .ins()
+            .load(types::I32, self.flags, self.env, ENV_VIEWS_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, count);
+        self.b.ins().brif(inside, look, &[], slow, &[]);
+
+        self.b.switch_to_block(look);
+        let table = self.b.ins().load(self.ptr, self.flags, self.env, ENV_VIEWS);
+        let i = self.b.ins().uextend(self.ptr, index);
+        let offset = self.b.ins().imul_imm_u(i, i64::from(VIEW_BYTES));
+        let view = self.b.ins().iadd(table, offset);
+        let meta = self.b.ins().load(types::I32, self.flags, view, VIEW_META);
+        let key = self.b.ins().iadd_imm_s(meta, 1);
+        let cell = self
+            .b
+            .ins()
+            .iconst(self.ptr, (self.sites + 8 * site) as i64);
+        let cached = self.b.ins().load(types::I64, self.flags, cell, 0);
+        let high = self.b.ins().ushr_imm_u(cached, 32);
+        let want = self.b.ins().ireduce(types::I32, high);
+        let hit = self.b.ins().icmp(IntCC::Equal, want, key);
+        self.b.ins().brif(hit, fast, &[], slow, &[]);
+
+        for (block, helper) in [
+            (fast, (enter::call as *const ()).expose_provenance()),
+            (slow, (enter::call_site as *const ()).expose_provenance()),
+        ] {
+            self.b.switch_to_block(block);
+            let last = if block == fast {
+                self.b.ins().ireduce(types::I32, cached)
+            } else {
+                self.int(site as i32)
+            };
+            let f = self.b.ins().iconst(self.ptr, helper as i64);
+            let call = self
+                .b
+                .ins()
+                .call_indirect(sig, f, &[self.env, pc, top, last]);
+            let status = self.b.inst_results(call)[0];
+            let out = self.b.create_block();
+            self.b.set_cold_block(out);
+            self.b.ins().brif(status, out, &[], join, &[]);
+            self.b.switch_to_block(out);
+            self.b.ins().return_(&[status]);
+        }
+        self.b.switch_to_block(join);
+        self.reload_base();
+        self.reload_budget();
+        self.forget_views();
+    }
+
     fn known_sig(&mut self) -> SigRef {
         if let Some(s) = self.known {
             return s;
@@ -1088,6 +1180,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         match self.known_target(insn, index) {
             Some(method) => self.call_known(method, at),
+            None if matches!(insn, I::InvokeVirtual(_) | I::InvokeInterface(_)) => {
+                self.call_cached(at, args);
+            }
             None => self.step(at),
         }
         self.drop_slots(args);

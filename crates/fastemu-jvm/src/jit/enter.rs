@@ -25,10 +25,12 @@ use std::any::Any;
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::code::Chunk;
 use crate::class::MethodId;
 use crate::ctx::{Ctx, Throw};
+use crate::heap::{KIND_BITS, NO_CLASS};
 use crate::interp::{Fault, Insn, exec};
 use crate::thread::YIELD_INTERVAL;
 
@@ -107,6 +109,12 @@ pub(crate) struct Compiled {
     max_locals: u32,
     /// The slots from the frame's first that the code may touch.
     slots: u32,
+    /// One cell for each virtual and interface call of the method, which
+    /// the code reads at its address: the receiver's view `meta` plus 1
+    /// in the high half, and the method the call took for it in the low
+    /// half; 0 before the first call. The memory is a box of its own, so
+    /// its address holds while the code lives.
+    sites: Box<[AtomicU64]>,
 }
 
 impl Compiled {
@@ -115,12 +123,14 @@ impl Compiled {
         headers: Vec<u32>,
         max_locals: u16,
         max_stack: u16,
+        sites: Box<[AtomicU64]>,
     ) -> Self {
         Self {
             chunk,
             headers: headers.into_boxed_slice(),
             max_locals: u32::from(max_locals),
             slots: u32::from(max_locals) + u32::from(max_stack),
+            sites,
         }
     }
 
@@ -380,6 +390,55 @@ pub(crate) extern "C" fn call(env: *mut JitEnv, pc: u32, top: u32, method: u32) 
         call_in(ctx, pc, top, MethodId::from_raw(method))
     }));
     finish(env, ctx, outcome)
+}
+
+/// Calls through virtual or interface call site `site` of the frame on
+/// top, at instruction `pc`, when the receiver is not the one the site
+/// last called on: picks the method as the interpreter does, remembers it
+/// for the receiver's class, and calls it as [`call`] does. Returns 0 to
+/// go on, or [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn call_site(env: *mut JitEnv, pc: u32, top: u32, site: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        site_in(ctx, pc, top, site as usize)
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn site_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, site: usize) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(ctx.thread.frames[fi].method);
+    let (Some(Ok(code)), Some(pool)) = (m.code(), m.pool()) else {
+        unreachable!("compiled code runs in a frame of decoded bytecode")
+    };
+    let insn = code.insns[pc as usize].plain();
+    let target = exec::select(ctx, pool, insn, sp)?;
+    // The method a call picks depends on the receiver's class alone, and
+    // a class never changes, so the site keeps it for that class. A class
+    // whose id the view does not hold is not kept.
+    if let (Some(compiled), Some(receiver)) = (
+        m.jit.compiled(),
+        ctx.thread.slots[sp - target.arg_slots as usize].obj(),
+    ) {
+        let meta = ctx.state.heap.view_meta(receiver);
+        if meta >> KIND_BITS != NO_CLASS {
+            let cell = (u64::from(meta + 1) << 32) | u64::from(target.id.to_raw());
+            compiled.sites[site].store(cell, Ordering::Relaxed);
+        }
+    }
+    let called = exec::call(ctx, fi, target, &mut sp).and_then(|pushed| {
+        if !pushed {
+            exec::after_native(ctx, fi, sp)?;
+        }
+        Ok(pushed)
+    });
+    after_call(ctx, fi, called)
 }
 
 fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(), Fault> {
