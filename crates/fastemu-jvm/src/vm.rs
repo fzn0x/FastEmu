@@ -436,7 +436,7 @@ impl Vm {
         }
         // The first machine of the process that compiles maps the memory
         // for compiled code and runs its self-test.
-        let (jit, refused) = jit::Machine::new(&config.jit);
+        let (jit, refused) = jit::Machine::new(&config.jit, config.limits.max_code_bytes);
         let mut classes = ClassTable::new(
             source,
             library.into_values().collect(),

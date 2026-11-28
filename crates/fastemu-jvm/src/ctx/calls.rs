@@ -65,7 +65,7 @@ impl Ctx<'_> {
         match &method.body {
             MethodBody::Bytecode(_) => {
                 if method.jit.count_call() {
-                    self.shared.jit.became_hot(&method.jit, Heat::Calls);
+                    crate::jit::hot(self.shared, method, Heat::Calls);
                 }
                 let base = self.thread.frames.len();
                 if let Err(fault) = interp::push_frame(self, method, top) {
@@ -73,7 +73,10 @@ impl Ctx<'_> {
                 }
                 self.thread.native_depth += 1;
                 let result = match self.enter_synchronized(method, args) {
-                    Ok(()) => interp::run(self, base),
+                    Ok(()) => match method.jit.compiled() {
+                        Some(code) => crate::jit::invoke(self, method, code, base),
+                        None => interp::run(self, base),
+                    },
                     Err(e) => {
                         self.thread.frames.truncate(base);
                         Err(e)

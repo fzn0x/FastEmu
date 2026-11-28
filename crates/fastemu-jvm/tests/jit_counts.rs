@@ -131,12 +131,10 @@ fn eager_makes_every_method_hot_at_its_first_call() {
 fn off_counts_nothing() {
     let vm = vm(JitMode::Off);
     let stats = run(&vm, &[("calls", 5000), ("spin", 20_000)]);
+    let s = stats[1];
+    assert_eq!(s.mode, JitMode::Off);
     assert_eq!(
-        stats[1],
-        JitStats {
-            mode: JitMode::Off,
-            hot_by_calls: 0,
-            hot_by_loops: 0,
-        }
+        (s.hot_by_calls, s.hot_by_loops, s.compiled, s.code_bytes),
+        (0, 0, 0, 0)
     );
 }

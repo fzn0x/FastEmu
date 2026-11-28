@@ -44,6 +44,15 @@ pub(crate) fn host() -> Result<OwnedTargetIsa, String> {
         .map_err(|e| format!("Cranelift does not compile for this machine: {e}"))
 }
 
+/// [`host`], made once for the process.
+pub(crate) fn shared() -> Result<&'static OwnedTargetIsa, String> {
+    static ISA: std::sync::OnceLock<Result<OwnedTargetIsa, String>> = std::sync::OnceLock::new();
+    match ISA.get_or_init(host) {
+        Ok(isa) => Ok(isa),
+        Err(why) => Err(why.clone()),
+    }
+}
+
 /// The machine code of `fn(x: i32) -> i32 { x + 1 }` in the calling
 /// convention of C, for the self-test of executable memory.
 pub(crate) fn add_one(isa: &dyn TargetIsa) -> Result<Vec<u8>, String> {

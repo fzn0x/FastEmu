@@ -17,7 +17,7 @@ use crate::class::{ArrayType, ClassId, ClassKind, InitState, Method, MethodBody,
 use crate::ctx::{Ctx, JResult, Throw};
 use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
-use crate::jit::Heat;
+use crate::jit::{self, Heat};
 use crate::lang;
 use crate::thread::YIELD_INTERVAL;
 use crate::value::{ObjRef, Value};
@@ -80,26 +80,31 @@ fn unsupported(op: u8) -> Fault {
     ))
 }
 
-/// The safepoint when the budget runs out on a backward branch or a
-/// call. It charges the method of the frame that ran out, which is how the
-/// compiler finds the methods whose loops are hot.
+/// The safepoint when the budget runs out on a backward branch or a call.
 #[cold]
 #[inline(never)]
 fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
+    charge_loop(ctx);
+    ctx.safepoint()
+}
+
+/// Charges the method of the frame that ran the budget out, which is how
+/// the compiler finds the methods whose loops are hot.
+fn charge_loop(ctx: &Ctx<'_>) {
+    let shared: &VmShared = ctx.shared;
     if let Some(frame) = ctx.thread.frames.last() {
-        let m = ctx.shared.methods.method(frame.method);
+        let m = shared.methods.method(frame.method);
         if m.jit.count_loop() {
-            ctx.shared.jit.became_hot(&m.jit, Heat::Loops);
+            jit::hot(shared, m, Heat::Loops);
         }
     }
-    ctx.safepoint()
 }
 
 /// The call that made `m` hot.
 #[cold]
 #[inline(never)]
 fn hot_by_calls(ctx: &Ctx<'_>, m: &Method) {
-    ctx.shared.jit.became_hot(&m.jit, Heat::Calls);
+    jit::hot(ctx.shared, m, Heat::Calls);
 }
 
 #[cold]
@@ -488,6 +493,9 @@ fn call(ctx: &mut Ctx<'_>, fi: usize, m: &Method, sp: &mut usize) -> Result<bool
             }
             if m.is_synchronized() {
                 enter_synchronized(ctx, fi, m, new_bp, *sp)?;
+            }
+            if let Some(code) = m.jit.compiled() {
+                return jit::call(ctx, m, code, new_bp, sp);
             }
             Ok(true)
         }

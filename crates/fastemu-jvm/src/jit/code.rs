@@ -162,12 +162,17 @@ impl Arena {
         Ok(())
     }
 
+    /// The bytes of address space code of `len` bytes takes: whole pages.
+    pub(crate) fn pages(&self, len: usize) -> usize {
+        len.max(1).div_ceil(self.page) * self.page
+    }
+
     /// Copies `code` into a chunk of its own and makes it executable.
     pub(crate) fn load(&self, code: &[u8]) -> Result<Chunk<'_>, String> {
         if self.refused.load(Ordering::Relaxed) {
             return Err("the system refused executable memory before".to_owned());
         }
-        let len = code.len().max(1).div_ceil(self.page) * self.page;
+        let len = self.pages(code.len());
         let offset = self.take(len)?;
         // From here on the chunk goes back to the arena if a step fails.
         let chunk = Chunk {

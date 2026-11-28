@@ -1,0 +1,1156 @@
+//! The translation of a method's decoded code to Cranelift IR, and its
+//! compilation to machine code.
+//!
+//! The function runs in the interpreter's frame: the same slots, read and
+//! written in place as tagged values (`Value`'s fixed layout). Locals are
+//! Cranelift variables, and every store also writes the local's slot, so
+//! the slots always hold what the interpreter would have there. The
+//! operand stack lives in variables, one for each slot and kind, and
+//! reaches the slots where something outside the method can look: at an
+//! exit and at a safepoint.
+//!
+//! It translates the instructions in order with the kinds of the operand
+//! stack, as the type check proved them: at every instruction with a frame
+//! the frame's kinds hold, and each instruction pushes the kinds it makes.
+//! Arithmetic, locals, constants, compares, branches, switches and returns
+//! compile. Any other instruction, and an integer division by zero, leave
+//! the function before the instruction with the stack written back, and
+//! the interpreter runs it. Compiled code makes no exception and calls no
+//! method.
+//!
+//! A backward branch takes one off the thread's safepoint budget, as the
+//! interpreter's does, and when it runs out the function calls the
+//! safepoint helper with the stack written back.
+
+use std::collections::{BTreeSet, HashMap};
+
+use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
+use cranelift_codegen::ir::{
+    AbiParam, Block, Function, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type,
+    UserFuncName, Value, types,
+};
+use cranelift_codegen::isa::TargetIsa;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+
+use super::enter::{self, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC, ENV_SLOTS, EXITED, RETURNED};
+use crate::interp::{Code, Insn, Switch};
+use crate::thread::YIELD_INTERVAL;
+use crate::typecheck::{Kinds, Slot};
+
+/// The bytes of one slot, a `Value`.
+const SLOT_BYTES: i32 = 16;
+/// Where a 32-bit payload sits in a slot, and a 64-bit one.
+const NARROW_AT: i32 = 4;
+const WIDE_AT: i32 = 8;
+
+/// What the translation gives.
+pub(crate) struct Lowered {
+    /// The machine code of the function.
+    pub(crate) code: Vec<u8>,
+    /// The loop headers the function can be entered at, as instruction
+    /// indices, increasing.
+    pub(crate) headers: Vec<u32>,
+}
+
+/// Why a method did not compile.
+#[derive(Debug)]
+pub(crate) enum Unfit {
+    /// The method has something the translation does not take, which is
+    /// no fault of the compiler.
+    Refused,
+    /// Cranelift refused the function or failed: a bug.
+    Failed(String),
+}
+
+/// The kind of a value in compiled code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum K {
+    Int,
+    Long,
+    Float,
+    Double,
+    Ref,
+}
+
+impl K {
+    fn of(slot: Slot) -> Option<K> {
+        Some(match slot {
+            Slot::Int => K::Int,
+            Slot::Long => K::Long,
+            Slot::Float => K::Float,
+            Slot::Double => K::Double,
+            Slot::Ref => K::Ref,
+            Slot::Top | Slot::LongSecond | Slot::DoubleSecond => return None,
+        })
+    }
+
+    fn ty(self) -> Type {
+        match self {
+            K::Int | K::Ref => types::I32,
+            K::Long => types::I64,
+            K::Float => types::F32,
+            K::Double => types::F64,
+        }
+    }
+
+    /// The tag of a `Value` of this kind.
+    fn tag(self) -> u8 {
+        match self {
+            K::Int => 1,
+            K::Long => 2,
+            K::Float => 3,
+            K::Double => 4,
+            K::Ref => 5,
+        }
+    }
+
+    fn wide(self) -> bool {
+        matches!(self, K::Long | K::Double)
+    }
+
+    fn payload_at(self) -> i32 {
+        if self.wide() { WIDE_AT } else { NARROW_AT }
+    }
+}
+
+/// One slot of the operand stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    /// A value, in the variable of its slot and kind.
+    Value(K),
+    /// The second slot of a `long` or `double`.
+    Second,
+}
+
+/// A backward branch's own block, filled once the branch is made: it
+/// counts the branch against the budget.
+struct Edge {
+    block: Block,
+    to: u32,
+    /// The stack as the branch leaves it.
+    stack: Vec<Entry>,
+}
+
+/// A slot's contents while the stack is rearranged.
+#[derive(Clone, Copy)]
+enum Moved {
+    Value(K, Value),
+    Second,
+}
+
+/// Translates `code`, whose kinds `kinds` the type check proved, and
+/// compiles it for `isa`.
+pub(crate) fn lower(isa: &dyn TargetIsa, code: &Code, kinds: &Kinds) -> Result<Lowered, Unfit> {
+    let headers = headers(code)?;
+    let mut sig = Signature::new(isa.default_call_conv());
+    sig.params.push(AbiParam::new(isa.pointer_type()));
+    sig.params.push(AbiParam::new(types::I32));
+    sig.params.push(AbiParam::new(types::I32));
+    sig.returns.push(AbiParam::new(types::I32));
+    let mut func = Function::with_name_signature(UserFuncName::default(), sig);
+    let mut fctx = FunctionBuilderContext::new();
+    let b = FunctionBuilder::new(&mut func, &mut fctx);
+    let mut lower = Lower::new(b, isa, code, kinds);
+    lower.prologue(&headers)?;
+    lower.body()?;
+    lower.b.seal_all_blocks();
+    lower.b.finalize(isa.frontend_config());
+
+    let mut ctx = Context::for_function(func);
+    let compiled = ctx
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|e| Unfit::Failed(format!("{:?}", e.inner)))?;
+    if !compiled.buffer.relocs().is_empty() {
+        return Err(Unfit::Failed("the code needs linking".to_owned()));
+    }
+    Ok(Lowered {
+        code: compiled.code_buffer().to_vec(),
+        headers,
+    })
+}
+
+/// The targets of backward branches and switches, where the interpreter
+/// may enter compiled code in the middle of a loop. A lookup switch whose
+/// keys are not increasing is refused: the interpreter picks its target by
+/// a search that such keys could make differ from the compiled one.
+fn headers(code: &Code) -> Result<Vec<u32>, Unfit> {
+    let mut headers = BTreeSet::new();
+    for (i, insn) in code.insns.iter().enumerate() {
+        let i = i as u32;
+        let mut note = |t: u32| {
+            if t <= i {
+                headers.insert(t);
+            }
+        };
+        match insn.plain() {
+            Insn::Ifeq(t)
+            | Insn::Ifne(t)
+            | Insn::Iflt(t)
+            | Insn::Ifge(t)
+            | Insn::Ifgt(t)
+            | Insn::Ifle(t)
+            | Insn::IfIcmpeq(t)
+            | Insn::IfIcmpne(t)
+            | Insn::IfIcmplt(t)
+            | Insn::IfIcmpge(t)
+            | Insn::IfIcmpgt(t)
+            | Insn::IfIcmple(t)
+            | Insn::IfAcmpeq(t)
+            | Insn::IfAcmpne(t)
+            | Insn::IfNull(t)
+            | Insn::IfNonNull(t)
+            | Insn::Goto(t) => note(t),
+            Insn::TableSwitch(n) | Insn::LookupSwitch(n) => {
+                let switch = code.switches.get(n as usize).ok_or(Unfit::Refused)?;
+                let (targets, default) = match switch {
+                    Switch::Table {
+                        targets, default, ..
+                    } => (targets, *default),
+                    Switch::Lookup {
+                        keys,
+                        targets,
+                        default,
+                    } => {
+                        if keys.windows(2).any(|w| w[0] >= w[1]) {
+                            return Err(Unfit::Refused);
+                        }
+                        (targets, *default)
+                    }
+                };
+                note(default);
+                targets.iter().for_each(|&t| note(t));
+            }
+            _ => {}
+        }
+    }
+    Ok(headers.into_iter().collect())
+}
+
+struct Lower<'a, 'b> {
+    b: FunctionBuilder<'b>,
+    code: &'a Code,
+    kinds: &'a Kinds,
+    ptr: Type,
+    flags: MemFlagsData,
+    /// The function's entry block and parameters.
+    entry: Block,
+    env: Value,
+    bp: Value,
+    /// The address of the frame's first slot.
+    base: Variable,
+    budget: Variable,
+    max_locals: u32,
+    /// The variable of each slot of the frame, numbered from its first,
+    /// and kind.
+    vars: HashMap<(u32, K), Variable>,
+    /// The block of each instruction that has one.
+    blocks: HashMap<u32, Block>,
+    /// The operand stack before the instruction being translated.
+    stack: Vec<Entry>,
+    /// Backward branches of the block just ended, whose blocks are still
+    /// empty.
+    edges: Vec<Edge>,
+    safepoint: Option<SigRef>,
+    frem: Option<SigRef>,
+    drem: Option<SigRef>,
+}
+
+impl<'a, 'b> Lower<'a, 'b> {
+    fn new(
+        mut b: FunctionBuilder<'b>,
+        isa: &dyn TargetIsa,
+        code: &'a Code,
+        kinds: &'a Kinds,
+    ) -> Self {
+        let ptr = isa.pointer_type();
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let params = b.block_params(entry);
+        let (env, bp) = (params[0], params[1]);
+        let base = b.declare_var(ptr);
+        let budget = b.declare_var(types::I32);
+        Self {
+            b,
+            code,
+            kinds,
+            ptr,
+            flags: MemFlagsData::trusted(),
+            entry,
+            env,
+            bp,
+            base,
+            budget,
+            max_locals: u32::from(code.max_locals),
+            vars: HashMap::new(),
+            blocks: HashMap::new(),
+            stack: Vec::new(),
+            edges: Vec::new(),
+            safepoint: None,
+            frem: None,
+            drem: None,
+        }
+    }
+
+    // Values and slots.
+
+    fn int(&mut self, v: i32) -> Value {
+        self.b.ins().iconst(types::I32, i64::from(v as u32))
+    }
+
+    fn var(&mut self, slot: u32, k: K) -> Variable {
+        if let Some(&v) = self.vars.get(&(slot, k)) {
+            return v;
+        }
+        let v = self.b.declare_var(k.ty());
+        self.vars.insert((slot, k), v);
+        v
+    }
+
+    fn zero(&mut self, k: K) -> Value {
+        match k {
+            K::Int | K::Ref => self.b.ins().iconst(types::I32, 0),
+            K::Long => self.b.ins().iconst(types::I64, 0),
+            K::Float => self.b.ins().f32const(Ieee32::with_bits(0)),
+            K::Double => self.b.ins().f64const(Ieee64::with_bits(0)),
+        }
+    }
+
+    /// Reads frame slot `slot` as kind `k`: its value if its tag is that
+    /// kind's, else 0, as the interpreter's typed loads read it.
+    fn read_slot(&mut self, slot: u32, k: K) -> Value {
+        let base = self.b.use_var(self.base);
+        let at = slot as i32 * SLOT_BYTES;
+        let tag = self.b.ins().uload8(types::I32, self.flags, base, at);
+        let value = self
+            .b
+            .ins()
+            .load(k.ty(), self.flags, base, at + k.payload_at());
+        let want = self.int(i32::from(k.tag()));
+        let same = self.b.ins().icmp(IntCC::Equal, tag, want);
+        let zero = self.zero(k);
+        self.b.ins().select(same, value, zero)
+    }
+
+    /// Writes `value` of kind `k` to frame slot `slot` with its tag.
+    fn write_slot(&mut self, slot: u32, k: K, value: Value) {
+        let base = self.b.use_var(self.base);
+        let at = slot as i32 * SLOT_BYTES;
+        let tag = self.b.ins().iconst(types::I8, i64::from(k.tag()));
+        self.b.ins().store(self.flags, tag, base, at);
+        self.b
+            .ins()
+            .store(self.flags, value, base, at + k.payload_at());
+    }
+
+    /// Writes `Value::Void` to frame slot `slot`.
+    fn write_void(&mut self, slot: u32) {
+        let base = self.b.use_var(self.base);
+        let tag = self.b.ins().iconst(types::I8, 0);
+        self.b
+            .ins()
+            .store(self.flags, tag, base, slot as i32 * SLOT_BYTES);
+    }
+
+    // Locals.
+
+    fn load_local(&mut self, n: u16, k: K) {
+        let var = self.var(u32::from(n), k);
+        let v = self.b.use_var(var);
+        self.push(k, v);
+    }
+
+    /// Stores into local `n`, and through to its slot.
+    fn set_local(&mut self, n: u16, k: K, v: Value) {
+        let n = u32::from(n);
+        let var = self.var(n, k);
+        self.b.def_var(var, v);
+        self.write_slot(n, k, v);
+        if k.wide() {
+            self.write_void(n + 1);
+        }
+    }
+
+    fn store_local(&mut self, n: u16, k: K) {
+        let v = self.pop(k);
+        self.set_local(n, k, v);
+    }
+
+    // The operand stack.
+
+    /// The frame slot of stack slot `j`.
+    fn stack_slot(&self, j: usize) -> u32 {
+        self.max_locals + j as u32
+    }
+
+    fn push(&mut self, k: K, v: Value) {
+        let slot = self.stack_slot(self.stack.len());
+        let var = self.var(slot, k);
+        self.b.def_var(var, v);
+        self.stack.push(Entry::Value(k));
+        if k.wide() {
+            self.stack.push(Entry::Second);
+        }
+    }
+
+    /// Takes the value on top, which the check proved is of kind `k`.
+    fn pop(&mut self, k: K) -> Value {
+        if k.wide() {
+            self.stack.pop();
+        }
+        let top = self.stack.len() - 1;
+        debug_assert_eq!(self.stack[top], Entry::Value(k));
+        self.stack.pop();
+        let var = self.var(self.stack_slot(top), k);
+        self.b.use_var(var)
+    }
+
+    /// The contents of stack slot `j`.
+    fn moved(&mut self, j: usize) -> Moved {
+        match self.stack[j] {
+            Entry::Value(k) => {
+                let var = self.var(self.stack_slot(j), k);
+                Moved::Value(k, self.b.use_var(var))
+            }
+            Entry::Second => Moved::Second,
+        }
+    }
+
+    /// Puts `m` into stack slot `j`, growing the stack to it.
+    fn place(&mut self, j: usize, m: Moved) {
+        if self.stack.len() <= j {
+            self.stack.resize(j + 1, Entry::Second);
+        }
+        match m {
+            Moved::Value(k, v) => {
+                let var = self.var(self.stack_slot(j), k);
+                self.b.def_var(var, v);
+                self.stack[j] = Entry::Value(k);
+            }
+            Moved::Second => self.stack[j] = Entry::Second,
+        }
+    }
+
+    /// Rearranges the top slots as the interpreter does: `from[i]` is the
+    /// slot below the top whose contents go to slot `i` of the result,
+    /// counted from where the top `take` slots started.
+    fn shuffle(&mut self, take: usize, from: &[usize]) {
+        let top = self.stack.len();
+        let start = top - take;
+        let old: Vec<Moved> = (start..top).map(|j| self.moved(j)).collect();
+        self.stack.truncate(start);
+        for (i, &f) in from.iter().enumerate() {
+            self.place(start + i, old[take - f]);
+        }
+    }
+
+    /// Writes every stack slot back to the frame.
+    fn spill(&mut self) {
+        for j in 0..self.stack.len() {
+            let slot = self.stack_slot(j);
+            match self.stack[j] {
+                Entry::Value(k) => {
+                    let var = self.var(slot, k);
+                    let v = self.b.use_var(var);
+                    self.write_slot(slot, k, v);
+                }
+                Entry::Second => self.write_void(slot),
+            }
+        }
+    }
+
+    fn set_stack(&mut self, kinds: &[Slot]) -> Result<(), Unfit> {
+        self.stack.clear();
+        for &s in kinds {
+            let k = K::of(s).ok_or(Unfit::Refused)?;
+            self.stack.push(Entry::Value(k));
+            if k.wide() {
+                self.stack.push(Entry::Second);
+            }
+        }
+        Ok(())
+    }
+
+    // Leaving the function.
+
+    fn store_budget(&mut self) {
+        let budget = self.b.use_var(self.budget);
+        self.b.ins().store(self.flags, budget, self.env, ENV_BUDGET);
+    }
+
+    /// Leaves for the interpreter at instruction `at`, with the stack as it
+    /// is before it.
+    fn exit(&mut self, at: u32) {
+        self.spill();
+        let pc = self.int(at as i32);
+        self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
+        let depth = self.int(self.stack.len() as i32);
+        self.b
+            .ins()
+            .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
+        self.store_budget();
+        let status = self.int(EXITED as i32);
+        self.b.ins().return_(&[status]);
+    }
+
+    /// Leaves for the interpreter at instruction `at` when `cond` holds.
+    fn exit_if(&mut self, cond: Value, at: u32) {
+        let out = self.b.create_block();
+        let on = self.b.create_block();
+        self.b.set_cold_block(out);
+        self.b.ins().brif(cond, out, &[], on, &[]);
+        self.b.switch_to_block(out);
+        self.exit(at);
+        self.b.switch_to_block(on);
+    }
+
+    fn ret(&mut self, k: Option<K>) {
+        if let Some(k) = k {
+            let v = self.pop(k);
+            self.write_slot(0, k, v);
+            if k.wide() {
+                self.write_void(1);
+            }
+        }
+        self.store_budget();
+        let status = self.int(RETURNED as i32);
+        self.b.ins().return_(&[status]);
+    }
+
+    // Blocks and branches.
+
+    fn block(&mut self, insn: u32) -> Block {
+        if let Some(&b) = self.blocks.get(&insn) {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.blocks.insert(insn, b);
+        b
+    }
+
+    /// The block to go to for a branch from instruction `from` to `to`,
+    /// with the stack as it is after the branch. A backward branch goes
+    /// through a block of its own, which [`Lower::fill_edges`] fills once
+    /// the branch has ended the block it is in.
+    fn edge(&mut self, from: u32, to: u32) -> Block {
+        let target = self.block(to);
+        if to > from {
+            return target;
+        }
+        let block = self.b.create_block();
+        self.edges.push(Edge {
+            block,
+            to,
+            stack: self.stack.clone(),
+        });
+        block
+    }
+
+    /// Fills the blocks of the backward branches just made. Each takes one
+    /// off the budget, as the interpreter's backward branch does, and when
+    /// it runs out writes the stack back and calls the safepoint helper,
+    /// with the frame at the branch's target.
+    fn fill_edges(&mut self) {
+        let after = std::mem::take(&mut self.stack);
+        for edge in std::mem::take(&mut self.edges) {
+            let target = self.block(edge.to);
+            self.stack = edge.stack;
+            self.b.switch_to_block(edge.block);
+            let left = self.b.use_var(self.budget);
+            let one = self.int(1);
+            let left = self.b.ins().isub(left, one);
+            self.b.def_var(self.budget, left);
+            let point = self.b.create_block();
+            self.b.set_cold_block(point);
+            self.b.ins().brif(left, target, &[], point, &[]);
+
+            self.b.switch_to_block(point);
+            let full = self.int(YIELD_INTERVAL as i32);
+            self.b.def_var(self.budget, full);
+            self.spill();
+            self.store_budget();
+            let sig = self.safepoint_sig();
+            let helper = self.b.ins().iconst(
+                self.ptr,
+                (enter::safepoint as *const ()).expose_provenance() as i64,
+            );
+            let pc = self.int(edge.to as i32);
+            let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+            let call = self
+                .b
+                .ins()
+                .call_indirect(sig, helper, &[self.env, pc, top]);
+            let status = self.b.inst_results(call)[0];
+            self.reload_base();
+            let stop = self.b.create_block();
+            self.b.set_cold_block(stop);
+            self.b.ins().brif(status, stop, &[], target, &[]);
+            self.b.switch_to_block(stop);
+            self.b.ins().return_(&[status]);
+        }
+        self.stack = after;
+    }
+
+    fn reload_base(&mut self) {
+        let slots = self.b.ins().load(self.ptr, self.flags, self.env, ENV_SLOTS);
+        let bp = self.b.ins().uextend(self.ptr, self.bp);
+        let offset = self.b.ins().imul_imm_u(bp, i64::from(SLOT_BYTES));
+        let base = self.b.ins().iadd(slots, offset);
+        self.b.def_var(self.base, base);
+    }
+
+    fn safepoint_sig(&mut self) -> SigRef {
+        if let Some(s) = self.safepoint {
+            return s;
+        }
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(self.ptr));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let s = self.b.import_signature(sig);
+        self.safepoint = Some(s);
+        s
+    }
+
+    fn rem_sig(&mut self, ty: Type) -> SigRef {
+        let cached = if ty == types::F32 {
+            self.frem
+        } else {
+            self.drem
+        };
+        if let Some(s) = cached {
+            return s;
+        }
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(ty));
+        sig.params.push(AbiParam::new(ty));
+        sig.returns.push(AbiParam::new(ty));
+        let s = self.b.import_signature(sig);
+        if ty == types::F32 {
+            self.frem = Some(s);
+        } else {
+            self.drem = Some(s);
+        }
+        s
+    }
+
+    /// A conditional branch from `at` to `to` when `cond` holds; the
+    /// translation goes on in the block after it.
+    fn branch_if(&mut self, cond: Value, at: u32, to: u32) {
+        let next = self.b.create_block();
+        let taken = self.edge(at, to);
+        self.b.ins().brif(cond, taken, &[], next, &[]);
+        self.fill_edges();
+        self.b.switch_to_block(next);
+    }
+
+    // The function.
+
+    /// The entry block: the frame's address and the budget, then the
+    /// start of the method or one of its loops, as `entry` says.
+    fn prologue(&mut self, headers: &[u32]) -> Result<(), Unfit> {
+        self.reload_base();
+        let budget = self
+            .b
+            .ins()
+            .load(types::I32, self.flags, self.env, ENV_BUDGET);
+        self.b.def_var(self.budget, budget);
+        let entry = self.b.block_params(self.entry)[2];
+        let start = self.b.create_block();
+        let loops: Vec<Block> = headers.iter().map(|_| self.b.create_block()).collect();
+        let dfg = &mut self.b.func.dfg;
+        let default = dfg.block_call(start, &[]);
+        let mut table = vec![dfg.block_call(start, &[])];
+        table.extend(loops.iter().map(|&l| dfg.block_call(l, &[])));
+        let jt = self
+            .b
+            .create_jump_table(JumpTableData::new(default, &table));
+        self.b.ins().br_table(entry, jt);
+
+        // The method's start: `this` and the parameters from their slots.
+        self.b.switch_to_block(start);
+        let initial: Vec<Slot> = self.kinds.initial().to_vec();
+        self.load_locals(&initial);
+        let first = self.block(0);
+        self.b.ins().jump(first, &[]);
+
+        // A loop's header: every local and stack value of its frame.
+        for (&header, &block) in headers.iter().zip(&loops) {
+            self.b.switch_to_block(block);
+            let (locals, stack) = self.kinds.at(header).ok_or(Unfit::Refused)?;
+            let (locals, stack) = (locals.to_vec(), stack.to_vec());
+            self.load_locals(&locals);
+            self.set_stack(&stack)?;
+            for j in 0..self.stack.len() {
+                if let Entry::Value(k) = self.stack[j] {
+                    let slot = self.stack_slot(j);
+                    let v = self.read_slot(slot, k);
+                    let var = self.var(slot, k);
+                    self.b.def_var(var, v);
+                }
+            }
+            let target = self.block(header);
+            self.b.ins().jump(target, &[]);
+        }
+        Ok(())
+    }
+
+    fn load_locals(&mut self, locals: &[Slot]) {
+        for (n, &s) in locals.iter().enumerate() {
+            if let Some(k) = K::of(s) {
+                let n = n as u32;
+                let v = self.read_slot(n, k);
+                let var = self.var(n, k);
+                self.b.def_var(var, v);
+            }
+        }
+    }
+
+    /// Every instruction in order, from block to block.
+    fn body(&mut self) -> Result<(), Unfit> {
+        let kinds = self.kinds;
+        let mut live = false;
+        for i in 0..self.code.insns.len() {
+            let at = i as u32;
+            let frame = kinds.at(at);
+            if at == 0 || frame.is_some() {
+                let block = self.block(at);
+                if live {
+                    self.b.ins().jump(block, &[]);
+                }
+                self.b.switch_to_block(block);
+                match frame {
+                    Some((_, stack)) => self.set_stack(stack)?,
+                    None => self.stack.clear(),
+                }
+                live = true;
+            }
+            if live {
+                live = self.insn(at)?;
+            }
+        }
+        if live {
+            return Err(Unfit::Refused);
+        }
+        Ok(())
+    }
+
+    /// Translates instruction `at`. Returns whether control goes on to
+    /// the next one.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per instruction, as the interpreter has them"
+    )]
+    fn insn(&mut self, at: u32) -> Result<bool, Unfit> {
+        use Insn as I;
+        let insn = self.code.insns[at as usize].plain();
+        match insn {
+            I::Nop => {}
+            I::AconstNull => {
+                let v = self.int(0);
+                self.push(K::Ref, v);
+            }
+            I::Iconst(c) => {
+                let v = self.int(c);
+                self.push(K::Int, v);
+            }
+            I::Lconst(c) => {
+                let v = self.b.ins().iconst(types::I64, c);
+                self.push(K::Long, v);
+            }
+            I::Fconst(c) => {
+                let v = self.b.ins().f32const(Ieee32::with_bits(c.to_bits()));
+                self.push(K::Float, v);
+            }
+            I::Dconst(c) => {
+                let v = self.b.ins().f64const(Ieee64::with_bits(c.to_bits()));
+                self.push(K::Double, v);
+            }
+            I::Load(n) => self.load_local(n, K::Ref),
+            I::ILoad(n) => self.load_local(n, K::Int),
+            I::LLoad(n) => self.load_local(n, K::Long),
+            I::FLoad(n) => self.load_local(n, K::Float),
+            I::DLoad(n) => self.load_local(n, K::Double),
+            I::Store(n) => self.store_local(n, K::Ref),
+            I::IStore(n) => self.store_local(n, K::Int),
+            I::LStore(n) => self.store_local(n, K::Long),
+            I::FStore(n) => self.store_local(n, K::Float),
+            I::DStore(n) => self.store_local(n, K::Double),
+            I::Iinc(n, d) => {
+                let var = self.var(u32::from(n), K::Int);
+                let v = self.b.use_var(var);
+                let d = self.int(i32::from(d));
+                let v = self.b.ins().iadd(v, d);
+                self.set_local(n, K::Int, v);
+            }
+
+            I::Pop => self.shuffle(1, &[]),
+            I::Pop2 => self.shuffle(2, &[]),
+            // `from` counts down from the top: 1 is the top slot.
+            I::Dup => self.shuffle(1, &[1, 1]),
+            I::DupX1 => self.shuffle(2, &[1, 2, 1]),
+            I::DupX2 => self.shuffle(3, &[1, 3, 2, 1]),
+            I::Dup2 => self.shuffle(2, &[2, 1, 2, 1]),
+            I::Dup2X1 => self.shuffle(3, &[2, 1, 3, 2, 1]),
+            I::Dup2X2 => self.shuffle(4, &[2, 1, 4, 3, 2, 1]),
+            I::Swap => self.shuffle(2, &[1, 2]),
+
+            I::Iadd => self.binary(K::Int, |b, x, y| b.ins().iadd(x, y)),
+            I::Isub => self.binary(K::Int, |b, x, y| b.ins().isub(x, y)),
+            I::Imul => self.binary(K::Int, |b, x, y| b.ins().imul(x, y)),
+            I::Iand => self.binary(K::Int, |b, x, y| b.ins().band(x, y)),
+            I::Ior => self.binary(K::Int, |b, x, y| b.ins().bor(x, y)),
+            I::Ixor => self.binary(K::Int, |b, x, y| b.ins().bxor(x, y)),
+            I::Ishl => self.binary(K::Int, |b, x, y| b.ins().ishl(x, y)),
+            I::Ishr => self.binary(K::Int, |b, x, y| b.ins().sshr(x, y)),
+            I::Iushr => self.binary(K::Int, |b, x, y| b.ins().ushr(x, y)),
+            I::Ladd => self.binary(K::Long, |b, x, y| b.ins().iadd(x, y)),
+            I::Lsub => self.binary(K::Long, |b, x, y| b.ins().isub(x, y)),
+            I::Lmul => self.binary(K::Long, |b, x, y| b.ins().imul(x, y)),
+            I::Land => self.binary(K::Long, |b, x, y| b.ins().band(x, y)),
+            I::Lor => self.binary(K::Long, |b, x, y| b.ins().bor(x, y)),
+            I::Lxor => self.binary(K::Long, |b, x, y| b.ins().bxor(x, y)),
+            I::Lshl | I::Lshr | I::Lushr => {
+                // Cranelift masks a shift's count to the width, as Java
+                // does.
+                let n = self.pop(K::Int);
+                let x = self.pop(K::Long);
+                let v = match insn {
+                    I::Lshl => self.b.ins().ishl(x, n),
+                    I::Lshr => self.b.ins().sshr(x, n),
+                    _ => self.b.ins().ushr(x, n),
+                };
+                self.push(K::Long, v);
+            }
+            I::Fadd => self.binary(K::Float, |b, x, y| b.ins().fadd(x, y)),
+            I::Fsub => self.binary(K::Float, |b, x, y| b.ins().fsub(x, y)),
+            I::Fmul => self.binary(K::Float, |b, x, y| b.ins().fmul(x, y)),
+            I::Fdiv => self.binary(K::Float, |b, x, y| b.ins().fdiv(x, y)),
+            I::Dadd => self.binary(K::Double, |b, x, y| b.ins().fadd(x, y)),
+            I::Dsub => self.binary(K::Double, |b, x, y| b.ins().fsub(x, y)),
+            I::Dmul => self.binary(K::Double, |b, x, y| b.ins().fmul(x, y)),
+            I::Ddiv => self.binary(K::Double, |b, x, y| b.ins().fdiv(x, y)),
+            I::Frem | I::Drem => {
+                let k = if insn == I::Frem { K::Float } else { K::Double };
+                let y = self.pop(k);
+                let x = self.pop(k);
+                let sig = self.rem_sig(k.ty());
+                let f = if k == K::Float {
+                    (enter::frem as *const ()).expose_provenance()
+                } else {
+                    (enter::drem as *const ()).expose_provenance()
+                };
+                let f = self.b.ins().iconst(self.ptr, f as i64);
+                let call = self.b.ins().call_indirect(sig, f, &[x, y]);
+                let v = self.b.inst_results(call)[0];
+                self.push(k, v);
+            }
+            I::Idiv | I::Irem | I::Ldiv | I::Lrem => self.divide(at, insn),
+            I::Ineg => self.unary(K::Int, K::Int, |b, x| b.ins().ineg(x)),
+            I::Lneg => self.unary(K::Long, K::Long, |b, x| b.ins().ineg(x)),
+            I::Fneg => self.unary(K::Float, K::Float, |b, x| b.ins().fneg(x)),
+            I::Dneg => self.unary(K::Double, K::Double, |b, x| b.ins().fneg(x)),
+            I::I2l => self.unary(K::Int, K::Long, |b, x| b.ins().sextend(types::I64, x)),
+            I::I2f => self.unary(K::Int, K::Float, |b, x| {
+                b.ins().fcvt_from_sint(types::F32, x)
+            }),
+            I::I2d => self.unary(K::Int, K::Double, |b, x| {
+                b.ins().fcvt_from_sint(types::F64, x)
+            }),
+            I::L2i => self.unary(K::Long, K::Int, |b, x| b.ins().ireduce(types::I32, x)),
+            I::L2f => self.unary(K::Long, K::Float, |b, x| {
+                b.ins().fcvt_from_sint(types::F32, x)
+            }),
+            I::L2d => self.unary(K::Long, K::Double, |b, x| {
+                b.ins().fcvt_from_sint(types::F64, x)
+            }),
+            // Saturating, with NaN as 0: Java's rule.
+            I::F2i => self.unary(K::Float, K::Int, |b, x| {
+                b.ins().fcvt_to_sint_sat(types::I32, x)
+            }),
+            I::F2l => self.unary(K::Float, K::Long, |b, x| {
+                b.ins().fcvt_to_sint_sat(types::I64, x)
+            }),
+            I::F2d => self.unary(K::Float, K::Double, |b, x| b.ins().fpromote(types::F64, x)),
+            I::D2i => self.unary(K::Double, K::Int, |b, x| {
+                b.ins().fcvt_to_sint_sat(types::I32, x)
+            }),
+            I::D2l => self.unary(K::Double, K::Long, |b, x| {
+                b.ins().fcvt_to_sint_sat(types::I64, x)
+            }),
+            I::D2f => self.unary(K::Double, K::Float, |b, x| b.ins().fdemote(types::F32, x)),
+            I::I2b => self.unary(K::Int, K::Int, |b, x| {
+                let x = b.ins().ireduce(types::I8, x);
+                b.ins().sextend(types::I32, x)
+            }),
+            I::I2c => self.unary(K::Int, K::Int, |b, x| {
+                let x = b.ins().ireduce(types::I16, x);
+                b.ins().uextend(types::I32, x)
+            }),
+            I::I2s => self.unary(K::Int, K::Int, |b, x| {
+                let x = b.ins().ireduce(types::I16, x);
+                b.ins().sextend(types::I32, x)
+            }),
+            I::Lcmp => {
+                let y = self.pop(K::Long);
+                let x = self.pop(K::Long);
+                let gt = self.b.ins().icmp(IntCC::SignedGreaterThan, x, y);
+                let lt = self.b.ins().icmp(IntCC::SignedLessThan, x, y);
+                let gt = self.b.ins().uextend(types::I32, gt);
+                let lt = self.b.ins().uextend(types::I32, lt);
+                let v = self.b.ins().isub(gt, lt);
+                self.push(K::Int, v);
+            }
+            I::Fcmpl | I::Fcmpg | I::Dcmpl | I::Dcmpg => {
+                let k = if matches!(insn, I::Fcmpl | I::Fcmpg) {
+                    K::Float
+                } else {
+                    K::Double
+                };
+                let nan = if matches!(insn, I::Fcmpl | I::Dcmpl) {
+                    -1
+                } else {
+                    1
+                };
+                let y = self.pop(k);
+                let x = self.pop(k);
+                let v = self.compare(x, y, nan);
+                self.push(K::Int, v);
+            }
+
+            I::Ifeq(t) | I::Ifne(t) | I::Iflt(t) | I::Ifge(t) | I::Ifgt(t) | I::Ifle(t) => {
+                let x = self.pop(K::Int);
+                let zero = self.int(0);
+                let cc = match insn {
+                    I::Ifeq(_) => IntCC::Equal,
+                    I::Ifne(_) => IntCC::NotEqual,
+                    I::Iflt(_) => IntCC::SignedLessThan,
+                    I::Ifge(_) => IntCC::SignedGreaterThanOrEqual,
+                    I::Ifgt(_) => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedLessThanOrEqual,
+                };
+                let c = self.b.ins().icmp(cc, x, zero);
+                self.branch_if(c, at, t);
+            }
+            I::IfIcmpeq(t)
+            | I::IfIcmpne(t)
+            | I::IfIcmplt(t)
+            | I::IfIcmpge(t)
+            | I::IfIcmpgt(t)
+            | I::IfIcmple(t) => {
+                let y = self.pop(K::Int);
+                let x = self.pop(K::Int);
+                let cc = match insn {
+                    I::IfIcmpeq(_) => IntCC::Equal,
+                    I::IfIcmpne(_) => IntCC::NotEqual,
+                    I::IfIcmplt(_) => IntCC::SignedLessThan,
+                    I::IfIcmpge(_) => IntCC::SignedGreaterThanOrEqual,
+                    I::IfIcmpgt(_) => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedLessThanOrEqual,
+                };
+                let c = self.b.ins().icmp(cc, x, y);
+                self.branch_if(c, at, t);
+            }
+            I::IfAcmpeq(t) | I::IfAcmpne(t) => {
+                let y = self.pop(K::Ref);
+                let x = self.pop(K::Ref);
+                let cc = if matches!(insn, I::IfAcmpeq(_)) {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                let c = self.b.ins().icmp(cc, x, y);
+                self.branch_if(c, at, t);
+            }
+            I::IfNull(t) | I::IfNonNull(t) => {
+                let x = self.pop(K::Ref);
+                let zero = self.int(0);
+                let cc = if matches!(insn, I::IfNull(_)) {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                let c = self.b.ins().icmp(cc, x, zero);
+                self.branch_if(c, at, t);
+            }
+            I::Goto(t) => {
+                let to = self.edge(at, t);
+                self.b.ins().jump(to, &[]);
+                self.fill_edges();
+                return Ok(false);
+            }
+            I::TableSwitch(n) | I::LookupSwitch(n) => {
+                self.switch(at, n)?;
+                self.fill_edges();
+                return Ok(false);
+            }
+            I::Return => {
+                self.ret(None);
+                return Ok(false);
+            }
+            I::Return1 | I::Return2 => {
+                let k = match self.stack.last() {
+                    Some(Entry::Value(k)) => *k,
+                    Some(Entry::Second) => match self.stack.get(self.stack.len().wrapping_sub(2)) {
+                        Some(Entry::Value(k)) => *k,
+                        _ => return Err(Unfit::Refused),
+                    },
+                    None => return Err(Unfit::Refused),
+                };
+                self.ret(Some(k));
+                return Ok(false);
+            }
+
+            // Fields, arrays, calls, allocation, casts, throws, monitors
+            // and constants of the pool: the interpreter runs them.
+            _ => {
+                self.exit(at);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn binary(&mut self, k: K, op: impl FnOnce(&mut FunctionBuilder<'b>, Value, Value) -> Value) {
+        let y = self.pop(k);
+        let x = self.pop(k);
+        let v = op(&mut self.b, x, y);
+        self.push(k, v);
+    }
+
+    fn unary(&mut self, from: K, to: K, op: impl FnOnce(&mut FunctionBuilder<'b>, Value) -> Value) {
+        let x = self.pop(from);
+        let v = op(&mut self.b, x);
+        self.push(to, v);
+    }
+
+    /// `fcmpl`, `fcmpg`, `dcmpl` and `dcmpg`: 1, 0 or -1, and `nan` when
+    /// either is NaN.
+    fn compare(&mut self, x: Value, y: Value, nan: i32) -> Value {
+        let gt = self.b.ins().fcmp(FloatCC::GreaterThan, x, y);
+        let eq = self.b.ins().fcmp(FloatCC::Equal, x, y);
+        let lt = self.b.ins().fcmp(FloatCC::LessThan, x, y);
+        let one = self.int(1);
+        let zero = self.int(0);
+        let minus = self.int(-1);
+        let nan = self.int(nan);
+        let v = self.b.ins().select(lt, minus, nan);
+        let v = self.b.ins().select(eq, zero, v);
+        self.b.ins().select(gt, one, v)
+    }
+
+    /// `idiv`, `irem`, `ldiv` and `lrem`. A zero divisor leaves for the
+    /// interpreter, which throws. A divisor of -1 negates, or gives 0, so
+    /// Cranelift's division never traps.
+    fn divide(&mut self, at: u32, insn: Insn) {
+        let k = if matches!(insn, Insn::Idiv | Insn::Irem) {
+            K::Int
+        } else {
+            K::Long
+        };
+        let ty = k.ty();
+        // Look at the divisor without taking it, so an exit leaves the
+        // stack whole.
+        let top = self.stack.len() - if k.wide() { 2 } else { 1 };
+        let var = self.var(self.stack_slot(top), k);
+        let y = self.b.use_var(var);
+        let zero = self.b.ins().iconst(ty, 0);
+        let is_zero = self.b.ins().icmp(IntCC::Equal, y, zero);
+        self.exit_if(is_zero, at);
+        let y = self.pop(k);
+        let x = self.pop(k);
+        let minus = self.b.ins().iconst(
+            ty,
+            if ty == types::I32 {
+                i64::from(u32::MAX)
+            } else {
+                -1
+            },
+        );
+        let is_minus = self.b.ins().icmp(IntCC::Equal, y, minus);
+        let one = self.b.ins().iconst(ty, 1);
+        let divisor = self.b.ins().select(is_minus, one, y);
+        let v = if matches!(insn, Insn::Idiv | Insn::Ldiv) {
+            let q = self.b.ins().sdiv(x, divisor);
+            let negated = self.b.ins().ineg(x);
+            self.b.ins().select(is_minus, negated, q)
+        } else {
+            let r = self.b.ins().srem(x, divisor);
+            let zero = self.b.ins().iconst(ty, 0);
+            self.b.ins().select(is_minus, zero, r)
+        };
+        self.push(k, v);
+    }
+
+    /// `tableswitch` and `lookupswitch` at `at`.
+    fn switch(&mut self, at: u32, n: u32) -> Result<(), Unfit> {
+        let key = self.pop(K::Int);
+        let switch = self.code.switches.get(n as usize).ok_or(Unfit::Refused)?;
+        match switch {
+            Switch::Table {
+                low,
+                targets,
+                default,
+            } => {
+                let low = self.int(*low);
+                let index = self.b.ins().isub(key, low);
+                let default = self.edge(at, *default);
+                let edges: Vec<Block> = targets.iter().map(|&t| self.edge(at, t)).collect();
+                let dfg = &mut self.b.func.dfg;
+                let default = dfg.block_call(default, &[]);
+                let table: Vec<_> = edges.iter().map(|&e| dfg.block_call(e, &[])).collect();
+                let jt = self
+                    .b
+                    .create_jump_table(JumpTableData::new(default, &table));
+                // An index past the table, or a key below `low`, which
+                // wraps to one, goes to the default.
+                self.b.ins().br_table(index, jt);
+            }
+            Switch::Lookup {
+                keys,
+                targets,
+                default,
+            } => {
+                let cases: Vec<(i32, Block)> = keys
+                    .iter()
+                    .zip(targets.iter())
+                    .map(|(&k, &t)| (k, self.edge(at, t)))
+                    .collect();
+                let default = self.edge(at, *default);
+                self.search(key, &cases, default);
+            }
+        }
+        Ok(())
+    }
+
+    /// Jumps to the block of the case whose key is `key`, else to
+    /// `default`. The keys increase, so it halves them.
+    fn search(&mut self, key: Value, cases: &[(i32, Block)], default: Block) {
+        if cases.len() <= 4 {
+            for &(k, block) in cases {
+                let next = self.b.create_block();
+                let c = self.int(k);
+                let same = self.b.ins().icmp(IntCC::Equal, key, c);
+                self.b.ins().brif(same, block, &[], next, &[]);
+                self.b.switch_to_block(next);
+            }
+            self.b.ins().jump(default, &[]);
+            return;
+        }
+        let (low, high) = cases.split_at(cases.len() / 2);
+        let pivot = self.int(high[0].0);
+        let below = self.b.ins().icmp(IntCC::SignedLessThan, key, pivot);
+        let (left, right) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(below, left, &[], right, &[]);
+        self.b.switch_to_block(left);
+        self.search(key, low, default);
+        self.b.switch_to_block(right);
+        self.search(key, high, default);
+    }
+}

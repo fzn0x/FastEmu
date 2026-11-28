@@ -71,3 +71,12 @@ fn a_reference_is_its_handle_and_null_is_0() {
     assert_eq!(narrow(&Value::from(r)), 42);
     assert_eq!(narrow(&Value::NULL), 0);
 }
+
+#[test]
+fn the_budget_stays_within_reach_of_a_short_displacement() {
+    // The interpreter's loop reads and writes the budget through the
+    // thread's stack. Past byte 127 the access takes a longer encoding,
+    // which made the loop kernels several percent slower.
+    let at = std::mem::offset_of!(crate::thread::ThreadStack, budget);
+    assert!(at < 128, "the budget is at byte {at}");
+}

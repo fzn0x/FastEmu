@@ -1,34 +1,61 @@
 //! The compiler of hot methods: Cranelift turns a method that runs often
 //! into machine code that runs in the interpreter's own frame.
 //!
-//! The settings and the counters that tell when a method is hot are here
-//! in every build. Cranelift and the executable memory come with the
-//! `jit` feature, which is on by default. Without it, or where the system
-//! refuses executable memory, the interpreter runs everything.
+//! The settings, the counters that tell when a method is hot and the
+//! entry points the interpreter calls are here in every build. Cranelift
+//! and the executable memory come with the `jit` feature, which is on by
+//! default. Without it, or where the system refuses executable memory,
+//! the interpreter runs everything.
 //!
 //! A method is hot after [`JitConfig::call_threshold`] calls, or once the
 //! safepoint budget ran out [`JitConfig::loop_threshold`] times while its
 //! frame ran, which samples its loops: each time is 4096 backward
 //! branches or calls. The counts take no locked instruction, since every
-//! Java thread holds the VM lock. Nothing compiles yet: a hot method is
-//! counted in [`JitStats`].
+//! Java thread holds the VM lock. A hot method that passes the type check
+//! compiles at once, on the thread that found it hot, with the lock held.
+//! Its code runs from its next call on, and the interpreter enters a
+//! loop of it when the budget runs out on the loop's backward branch.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "jit")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use crate::class::Method;
+use crate::ctx::{Ctx, JResult};
+use crate::interp::Fault;
+use crate::value::Value;
+use crate::vm::VmShared;
 
 // Mapping memory and running code in it takes foreign functions and raw
-// pointers. The compiler's `unsafe` code is in these two modules alone,
-// and each block says why it is sound. The interpreter, the heap and the
+// pointers. The compiler's `unsafe` code is in these modules alone, and
+// each block says why it is sound. The interpreter, the heap and the
 // class table have none.
 #[cfg(feature = "jit")]
 #[allow(unsafe_code)]
 pub(crate) mod code;
+#[cfg(feature = "jit")]
+#[allow(unsafe_code)]
+mod enter;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod layout;
 
 #[cfg(feature = "jit")]
 mod isa;
+#[cfg(feature = "jit")]
+mod lower;
+#[cfg(all(test, feature = "jit"))]
+mod tests_compiled;
+
+#[cfg(feature = "jit")]
+use enter::Outcome;
+
+/// A compiled method's code. A build without the compiler has none.
+#[cfg(feature = "jit")]
+pub(crate) use enter::Compiled;
+#[cfg(not(feature = "jit"))]
+pub(crate) enum Compiled {}
 
 /// When a virtual machine compiles methods to machine code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +115,16 @@ impl Default for JitConfig {
     }
 }
 
+/// Whether a method that passed the type check and then did not compile
+/// panics, from `FASTEMU_JIT_STRICT=1`, read once per process. Tests set it
+/// with `FASTEMU_JIT=eager`, so that every method they run is compiled
+/// code.
+#[cfg(feature = "jit")]
+fn strict() -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var("FASTEMU_JIT_STRICT").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// What a machine's compiler has done so far; see
 /// [`crate::Vm::jit_stats`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +137,21 @@ pub struct JitStats {
     pub hot_by_calls: u64,
     /// Methods that became hot by their loops.
     pub hot_by_loops: u64,
+    /// Hot methods compiled to machine code.
+    pub compiled: u64,
+    /// Hot methods that stay interpreted: the type check refused them, or
+    /// they hold what the compiler does not take, or the machine's code
+    /// is at its limit.
+    pub refused: u64,
+    /// Hot methods Cranelift failed to compile, which is a bug.
+    pub failed: u64,
+    /// Times compiled code left a method for the interpreter, before an
+    /// instruction it does not run.
+    pub exits: u64,
+    /// Bytes of compiled code the machine holds, in whole pages.
+    pub code_bytes: u64,
+    /// Time spent compiling, in microseconds.
+    pub compile_micros: u64,
 }
 
 /// The counts a new method starts with: what is left before it is hot.
@@ -109,7 +161,7 @@ pub(crate) struct Counts {
     loops: u32,
 }
 
-/// What the compiler keeps for one method: 12 bytes.
+/// What the compiler keeps for one method.
 pub(crate) struct JitSlot {
     /// Calls left before the method is hot; 0 once it is, or when calls
     /// do not count.
@@ -118,6 +170,8 @@ pub(crate) struct JitSlot {
     loops: AtomicU32,
     /// [`COLD`] or [`HOT`].
     state: AtomicU8,
+    /// Its compiled code, once it has some.
+    code: OnceLock<Box<Compiled>>,
 }
 
 /// A method that has not become hot.
@@ -138,6 +192,7 @@ impl JitSlot {
             calls: AtomicU32::new(counts.calls),
             loops: AtomicU32::new(counts.loops),
             state: AtomicU8::new(COLD),
+            code: OnceLock::new(),
         }
     }
 
@@ -154,6 +209,12 @@ impl JitSlot {
     pub(crate) fn count_loop(&self) -> bool {
         count_down(&self.loops)
     }
+
+    /// The method's compiled code, if it has some.
+    #[inline]
+    pub(crate) fn compiled(&self) -> Option<&Compiled> {
+        self.code.get().map(|code| &**code)
+    }
 }
 
 /// Takes one off `left` unless it is 0, and says whether it reached 0.
@@ -169,20 +230,52 @@ fn count_down(left: &AtomicU32) -> bool {
     n == 1
 }
 
+/// Cranelift for this machine, the memory its code goes to, and how much
+/// the machine may hold.
+#[cfg(feature = "jit")]
+struct Compiler {
+    isa: &'static cranelift_codegen::isa::OwnedTargetIsa,
+    arena: &'static code::Arena,
+    max_code_bytes: usize,
+    /// Whether the machine said it holds as much code as it may, or that a
+    /// method failed to compile, each logged once.
+    said_full: AtomicBool,
+    said_failed: AtomicBool,
+}
+
 /// A machine's compiler: its mode and what it has done.
 pub(crate) struct Machine {
     mode: JitMode,
     counts: Counts,
+    /// None in [`JitMode::Off`].
+    #[cfg(feature = "jit")]
+    compiler: Option<Compiler>,
+    code_bytes: AtomicUsize,
     hot_by_calls: AtomicU64,
     hot_by_loops: AtomicU64,
+    compiled: AtomicU64,
+    refused: AtomicU64,
+    failed: AtomicU64,
+    exits: AtomicU64,
+    compile_nanos: AtomicU64,
 }
 
 impl Machine {
-    /// The compiler of a new machine set up with `config`, and why it is
-    /// off when the system refused it. The first machine of the process
-    /// that compiles maps the memory for code and runs its self-test.
-    pub(crate) fn new(config: &JitConfig) -> (Machine, Option<String>) {
-        let (mode, refused) = usable(config.mode);
+    /// The compiler of a new machine set up with `config`, which may hold
+    /// `max_code_bytes` of code, and why it is off when the system refused
+    /// it. The first machine of the process that compiles maps the memory
+    /// for code and runs its self-test.
+    pub(crate) fn new(config: &JitConfig, max_code_bytes: usize) -> (Machine, Option<String>) {
+        #[cfg(feature = "jit")]
+        let (mode, compiler, refused) = match start(config.mode, max_code_bytes) {
+            Ok(compiler) => (config.mode, compiler, None),
+            Err(why) => (JitMode::Off, None, Some(why)),
+        };
+        #[cfg(not(feature = "jit"))]
+        let (mode, refused) = {
+            let _ = max_code_bytes;
+            (JitMode::Off, None)
+        };
         let counts = match mode {
             JitMode::Off => Counts::default(),
             JitMode::On => Counts {
@@ -197,8 +290,16 @@ impl Machine {
         let machine = Machine {
             mode,
             counts,
+            #[cfg(feature = "jit")]
+            compiler,
+            code_bytes: AtomicUsize::new(0),
             hot_by_calls: AtomicU64::new(0),
             hot_by_loops: AtomicU64::new(0),
+            compiled: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            exits: AtomicU64::new(0),
+            compile_nanos: AtomicU64::new(0),
         };
         (machine, refused)
     }
@@ -208,12 +309,12 @@ impl Machine {
         self.counts
     }
 
-    /// Notes that `slot`'s method became hot. Nothing compiles yet.
-    pub(crate) fn became_hot(&self, slot: &JitSlot, heat: Heat) {
+    /// Marks `slot`'s method hot, the first time only. Neither count goes
+    /// on once it is.
+    fn mark_hot(&self, slot: &JitSlot, heat: Heat) -> bool {
         if slot.state.swap(HOT, Ordering::Relaxed) != COLD {
-            return;
+            return false;
         }
-        // Neither count goes on once the method is hot.
         slot.calls.store(0, Ordering::Relaxed);
         slot.loops.store(0, Ordering::Relaxed);
         let stat = match heat {
@@ -221,34 +322,241 @@ impl Machine {
             Heat::Loops => &self.hot_by_loops,
         };
         stat.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn stats(&self) -> JitStats {
+        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
         JitStats {
             mode: self.mode,
-            hot_by_calls: self.hot_by_calls.load(Ordering::Relaxed),
-            hot_by_loops: self.hot_by_loops.load(Ordering::Relaxed),
+            hot_by_calls: get(&self.hot_by_calls),
+            hot_by_loops: get(&self.hot_by_loops),
+            compiled: get(&self.compiled),
+            refused: get(&self.refused),
+            failed: get(&self.failed),
+            exits: get(&self.exits),
+            code_bytes: self.code_bytes.load(Ordering::Relaxed) as u64,
+            compile_micros: get(&self.compile_nanos) / 1000,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    fn count_exit(&self) {
+        self.exits.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Cranelift and the memory for a machine asked for `mode`, or why there
+/// are none when the system refused them.
+#[cfg(feature = "jit")]
+fn start(mode: JitMode, max_code_bytes: usize) -> Result<Option<Compiler>, String> {
+    if mode == JitMode::Off {
+        return Ok(None);
+    }
+    let arena = code::arena()?;
+    let isa = isa::shared()?;
+    Ok(Some(Compiler {
+        isa,
+        arena,
+        max_code_bytes,
+        said_full: AtomicBool::new(false),
+        said_failed: AtomicBool::new(false),
+    }))
+}
+
+/// Notes that `m` became hot, and compiles it.
+pub(crate) fn hot(shared: &VmShared, m: &Method, heat: Heat) {
+    if shared.jit.mark_hot(&m.jit, heat) {
+        #[cfg(feature = "jit")]
+        compile(shared, m);
+    }
+}
+
+/// Compiles `m`, which just became hot, and installs its code.
+#[cfg(feature = "jit")]
+fn compile(shared: &VmShared, m: &Method) {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let jit = &shared.jit;
+    let Some(compiler) = &jit.compiler else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    let lowered = catch_unwind(AssertUnwindSafe(|| lower_method(compiler, m)));
+    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    jit.compile_nanos.fetch_add(nanos, Ordering::Relaxed);
+    let (lowered, code) = match lowered {
+        Ok(Ok(lowered)) => lowered,
+        Ok(Err(lower::Unfit::Refused)) => {
+            jit.refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Ok(Err(lower::Unfit::Failed(why))) => {
+            jit.failed.fetch_add(1, Ordering::Relaxed);
+            let what = format!("{} did not compile: {why}", m.describe().replace('/', "."));
+            assert!(!strict(), "FASTEMU_JIT_STRICT: {what}");
+            if !compiler.said_failed.swap(true, Ordering::Relaxed) {
+                shared.log(
+                    fastemu_core::LogLevel::Warn,
+                    format!("{what}; it stays interpreted"),
+                );
+            }
+            return;
+        }
+        Err(panic) => {
+            jit.failed.fetch_add(1, Ordering::Relaxed);
+            if strict() {
+                resume_unwind(panic);
+            }
+            return;
+        }
+    };
+    let pages = compiler.arena.pages(lowered.code.len());
+    if jit.code_bytes.load(Ordering::Relaxed) + pages > compiler.max_code_bytes {
+        jit.refused.fetch_add(1, Ordering::Relaxed);
+        if !compiler.said_full.swap(true, Ordering::Relaxed) {
+            shared.log(
+                fastemu_core::LogLevel::Warn,
+                format!(
+                    "the game holds {} KiB of compiled code, its limit; methods that become hot from now on stay interpreted",
+                    compiler.max_code_bytes / 1024
+                ),
+            );
+        }
+        return;
+    }
+    let Ok(chunk) = compiler.arena.load(&lowered.code) else {
+        jit.refused.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
+    let compiled = Compiled::new(chunk, lowered.headers, code.max_locals, code.max_stack);
+    if m.jit.code.set(Box::new(compiled)).is_ok() {
+        jit.compiled.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Checks `m` and translates it.
+#[cfg(feature = "jit")]
+fn lower_method<'m>(
+    compiler: &Compiler,
+    m: &'m Method,
+) -> Result<(lower::Lowered, &'m crate::interp::Code), lower::Unfit> {
+    use crate::class::MethodBody;
+    use crate::typecheck::{Signature, check_kinds};
+
+    let MethodBody::Bytecode(bytecode) = &m.body else {
+        return Err(lower::Unfit::Refused);
+    };
+    let Some(Ok(code)) = m.code() else {
+        return Err(lower::Unfit::Refused);
+    };
+    let sig = Signature {
+        name: &m.name,
+        descriptor: &m.desc,
+        is_static: m.is_static(),
+    };
+    let kinds = check_kinds(&sig, &bytecode.attr, code, &bytecode.pool.cp)
+        .map_err(|_| lower::Unfit::Refused)?;
+    let lowered = lower::lower(&**compiler.isa, code, &kinds)?;
+    Ok((lowered, code))
+}
+
+/// What `m` returned, which compiled code left in its first slots.
+#[cfg(feature = "jit")]
+fn result(ctx: &Ctx<'_>, m: &Method, bp: usize) -> Value {
+    if m.ret == crate::descriptor::Kind::Void {
+        Value::Void
+    } else {
+        ctx.thread.slots[bp]
+    }
+}
+
+/// The last step of the interpreter's call of `m`, which has compiled
+/// code `code`, once its frame is pushed with its arguments from
+/// `new_bp`: runs the code. Answers as the call does: `Ok(false)` when
+/// the method returned, with its result on the caller's stack and `sp`
+/// past it, as for a native; `Ok(true)` when it left for the interpreter,
+/// which goes on in its frame; an error with the frame still on top.
+#[cfg(feature = "jit")]
+pub(crate) fn call(
+    ctx: &mut Ctx<'_>,
+    m: &Method,
+    code: &Compiled,
+    new_bp: usize,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
+    // As for a native: the heap is judged after the call, against what it
+    // held before it. Compiled code allocates nothing.
+    ctx.baseline = ctx.state.heap.used();
+    match enter::run(ctx, code, 0) {
+        Ok(Outcome::Returned) => {
+            // The result is where a return puts it: at the callee's first
+            // slot, which is the caller's top.
+            let frame = ctx.thread.frames.pop().expect("the compiled frame");
+            if let Some(obj) = frame.sync {
+                let _ = ctx.monitor_exit(obj);
+            }
+            *sp = new_bp + m.ret.slots();
+            Ok(false)
+        }
+        Ok(Outcome::Exited) => {
+            ctx.shared.jit.count_exit();
+            Ok(true)
+        }
+        Err(thrown) => Err(Fault::Throw(thrown)),
+    }
+}
+
+#[cfg(not(feature = "jit"))]
+pub(crate) fn call(
+    _ctx: &mut Ctx<'_>,
+    _m: &Method,
+    code: &Compiled,
+    _new_bp: usize,
+    _sp: &mut usize,
+) -> Result<bool, Fault> {
+    match *code {}
+}
+
+/// [`Ctx::invoke`]'s run of `m`, which has compiled code `code`, once its
+/// frame is pushed above `base` frames: runs the code, and the
+/// interpreter after it if the code leaves the method.
+#[cfg(feature = "jit")]
+pub(crate) fn invoke(
+    ctx: &mut Ctx<'_>,
+    m: &Method,
+    code: &Compiled,
+    base: usize,
+) -> JResult<Value> {
+    match enter::run(ctx, code, 0) {
+        Ok(Outcome::Returned) => {
+            let frame = ctx.thread.frames.pop().expect("the compiled frame");
+            let v = result(ctx, m, frame.bp as usize);
+            if let Some(obj) = frame.sync {
+                let _ = ctx.monitor_exit(obj);
+            }
+            Ok(v)
+        }
+        Ok(Outcome::Exited) => {
+            ctx.shared.jit.count_exit();
+            crate::interp::run(ctx, base)
+        }
+        Err(thrown) => {
+            ctx.thread.frames.truncate(base);
+            Err(thrown)
         }
     }
 }
 
-/// The mode a machine asked for `mode` can run in, and why it cannot
-/// compile when the system refused it.
-#[cfg(feature = "jit")]
-fn usable(mode: JitMode) -> (JitMode, Option<String>) {
-    if mode == JitMode::Off {
-        return (JitMode::Off, None);
-    }
-    match code::arena() {
-        Ok(_) => (mode, None),
-        Err(why) => (JitMode::Off, Some(why)),
-    }
-}
-
-/// A build without the compiler runs everything interpreted.
 #[cfg(not(feature = "jit"))]
-fn usable(_mode: JitMode) -> (JitMode, Option<String>) {
-    (JitMode::Off, None)
+pub(crate) fn invoke(
+    _ctx: &mut Ctx<'_>,
+    _m: &Method,
+    code: &Compiled,
+    _base: usize,
+) -> JResult<Value> {
+    match *code {}
 }
 
 #[cfg(test)]
@@ -276,7 +584,7 @@ mod tests {
         let config = JitConfig::default();
         assert_eq!((config.call_threshold, config.loop_threshold), (1000, 2));
         assert_eq!(crate::VmLimits::default().max_code_bytes, 8 << 20);
-        assert_eq!(std::mem::size_of::<JitSlot>(), 12);
+        assert_eq!(std::mem::size_of::<JitSlot>(), 32);
     }
 
     #[test]
@@ -296,13 +604,13 @@ mod tests {
             mode: JitMode::Off,
             ..JitConfig::default()
         };
-        let (machine, refused) = Machine::new(&config);
+        let (machine, refused) = Machine::new(&config, 8 << 20);
         assert_eq!(refused, None);
         assert_eq!(machine.counts(), Counts::default());
         let slot = JitSlot::new(Counts { calls: 1, loops: 1 });
         assert!(slot.count_call());
-        machine.became_hot(&slot, Heat::Calls);
-        machine.became_hot(&slot, Heat::Loops);
+        assert!(machine.mark_hot(&slot, Heat::Calls));
+        assert!(!machine.mark_hot(&slot, Heat::Loops));
         assert!(!slot.count_loop(), "its loops count no more");
         let stats = machine.stats();
         assert_eq!((stats.hot_by_calls, stats.hot_by_loops), (1, 0));
