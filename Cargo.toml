@@ -69,6 +69,13 @@ strip = true
 # caught on that instance's threads and must not take the others down.
 panic = "unwind"
 
+# Cranelift's code generator is the largest crate, and in one codegen unit
+# it held up the link for about two minutes of a clean release build. In
+# 16 it builds in a quarter of the time, and the binaries come out a
+# little smaller. Its output, the game's compiled code, is the same.
+[profile.release.package.cranelift-codegen]
+codegen-units = 16
+
 # GPUI's patches. GPUI comes from the Zed Android port at one commit
 # (746f088ee8d6b8b273354826757dd09e74565854), and Zed builds it against
 # its own forks of a few crates through [patch.crates-io] in Zed's root
