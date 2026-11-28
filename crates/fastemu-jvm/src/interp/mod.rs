@@ -12,7 +12,7 @@ mod resolve;
 
 pub(crate) use decode::decode;
 pub(crate) use exec::run;
-pub(crate) use insn::Code;
+pub(crate) use insn::{Code, Insn};
 pub(crate) use resolve::Resolved;
 
 use crate::class::{ClassId, Method};

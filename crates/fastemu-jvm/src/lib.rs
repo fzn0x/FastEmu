@@ -29,6 +29,7 @@ mod monitor;
 mod native;
 mod source;
 mod thread;
+pub mod typecheck;
 mod util;
 mod value;
 mod vm;
