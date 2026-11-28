@@ -191,6 +191,13 @@ never a pointer. It is `Copy` and `Send`. It is valid only while the
 object is reachable from a root; the collector does not move objects, so
 a rooted handle never changes.
 
+Both have a fixed layout, which compiled code reads and writes in place.
+A `Value` is 16 bytes. Its first byte is the tag: `Void` 0, `Int` 1,
+`Long` 2, `Float` 3, `Double` 4, `Ref` 5, `RetAddr` 6. An `int`, a
+`float`, a reference or a return address is at byte 4, and a `long` or a
+`double` at byte 8. An `ObjRef` is a `u32`, its slab index plus one, so
+a `null` reference is 0.
+
 Native methods receive their arguments one `Value` per parameter (a
 `long` is one value, not two slots), `this` first for instance methods,
 and return a `Value` (`Value::Void` for `void`). `Value::int()`,
