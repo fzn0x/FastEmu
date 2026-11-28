@@ -7,7 +7,8 @@
 //! static initializer (which pushes frames above this one).
 //!
 //! Compiled code shares the interpreter's paths for what it does not do
-//! itself. [`invoke`], [`call`] and [`after_native`] make calls, and
+//! itself. [`invoke`], [`call`] and [`after_native`] make calls,
+//! [`resume`] goes on in a frame at an instruction or with a fault, and
 //! [`new_object`] and the array functions allocate. Both run the same
 //! Rust code, so they count, limit and throw the same way.
 
@@ -1744,38 +1745,68 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
             }
             Err(fault) => {
                 sync!();
-                let thrown = match fault.into_throw(ctx) {
-                    Throw::Exception(exc) => ctx.judge_thrown(exc),
-                    stop @ Throw::Stop => stop,
-                };
-                ctx.thread.locals.truncate(locals_mark);
-                match thrown {
-                    Throw::Stop => {
-                        ctx.thread.frames.truncate(base);
-                        return Err(Throw::Stop);
-                    }
-                    Throw::Exception(exc) => {
-                        if !catch(ctx, base, exc) {
-                            return Err(Throw::Exception(exc));
-                        }
-                        // A handler has the exception on its stack, and
-                        // the frame is written back, so a collection here
-                        // sees it. Without this a handler that throws
-                        // again is a loop with no safepoint. Making the
-                        // exception may have run Java, so this counts on
-                        // the thread's budget, not the local.
-                        let t = &mut *ctx.thread;
-                        t.budget = t.budget.saturating_sub(HANDLER_COST);
-                        if t.budget == 0 {
-                            t.budget = YIELD_INTERVAL;
-                            if let Err(stop) = ctx.safepoint() {
-                                ctx.thread.frames.truncate(base);
-                                return Err(stop);
-                            }
-                        }
-                    }
+                throw_fault(ctx, base, fault, locals_mark)?;
+            }
+        }
+    }
+}
+
+/// Runs the thread's frames above `base`, as [`run`] does, from where the
+/// top frame stands. When a fault waits on the thread, in
+/// [`ThreadStack::pending`](crate::thread::ThreadStack::pending), it is
+/// thrown from the top frame first, as if the instruction before the
+/// frame's `pc` had raised it, so a handler in that frame or below it
+/// runs next. The top frame is written back before this.
+///
+/// Natives that call Java start their frame here. Compiled code that
+/// leaves its frame to the interpreter, at an instruction or with a
+/// fault, goes on here too.
+pub(crate) fn resume(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
+    if let Some(fault) = ctx.thread.pending.take() {
+        let locals_mark = ctx.thread.locals.len();
+        throw_fault(ctx, base, *fault, locals_mark)?;
+    }
+    run(ctx, base)
+}
+
+/// Throws `fault` from the top frame, whose state is written back: makes
+/// the exception once, judges the heap with [`Ctx::judge_thrown`] and
+/// looks for a handler in the frames above `base`. `Ok` when a handler took it, with the handler's frame on top
+/// and the exception on its stack; otherwise the frames above `base` are
+/// gone and the exception, or the stop, is the error. The native locals
+/// past `locals_mark` are dropped, since the exception is on a frame or
+/// returned by then.
+#[inline(never)]
+fn throw_fault(ctx: &mut Ctx<'_>, base: usize, fault: Fault, locals_mark: usize) -> JResult<()> {
+    let thrown = match fault.into_throw(ctx) {
+        Throw::Exception(exc) => ctx.judge_thrown(exc),
+        stop @ Throw::Stop => stop,
+    };
+    ctx.thread.locals.truncate(locals_mark);
+    match thrown {
+        Throw::Stop => {
+            ctx.thread.frames.truncate(base);
+            Err(Throw::Stop)
+        }
+        Throw::Exception(exc) => {
+            if !catch(ctx, base, exc) {
+                return Err(Throw::Exception(exc));
+            }
+            // A handler has the exception on its stack, and the frame is
+            // written back, so a collection here sees it. Without this a
+            // handler that throws again is a loop with no safepoint. Making
+            // the exception may have run Java, so this counts on the
+            // thread's budget, not the local.
+            let t = &mut *ctx.thread;
+            t.budget = t.budget.saturating_sub(HANDLER_COST);
+            if t.budget == 0 {
+                t.budget = YIELD_INTERVAL;
+                if let Err(stop) = ctx.safepoint() {
+                    ctx.thread.frames.truncate(base);
+                    return Err(stop);
                 }
             }
+            Ok(())
         }
     }
 }
@@ -1808,5 +1839,145 @@ impl Ctx<'_> {
             }
             Err(e) => Err(self.load_error(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{MemorySource, Vm, VmConfig};
+
+    /// A hand-assembled `public class T` with one method, `static int f()`.
+    /// Instruction 0 pushes 1 and instruction 1 returns it. A handler for
+    /// anything those two throw, at instruction 2, drops the exception and
+    /// returns 7.
+    fn class_t() -> Vec<u8> {
+        let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 49];
+        let utf8 = |b: &mut Vec<u8>, s: &str| {
+            b.push(1);
+            b.extend((s.len() as u16).to_be_bytes());
+            b.extend(s.as_bytes());
+        };
+        b.extend(8u16.to_be_bytes()); // 7 entries
+        utf8(&mut b, "T"); // 1
+        b.extend([7, 0, 1]); // 2: class T
+        utf8(&mut b, "java/lang/Object"); // 3
+        b.extend([7, 0, 3]); // 4: class Object
+        utf8(&mut b, "f"); // 5
+        utf8(&mut b, "()I"); // 6
+        utf8(&mut b, "Code"); // 7
+        b.extend(0x0021u16.to_be_bytes()); // public, super
+        b.extend(2u16.to_be_bytes());
+        b.extend(4u16.to_be_bytes());
+        b.extend(0u16.to_be_bytes()); // interfaces
+        b.extend(0u16.to_be_bytes()); // fields
+        b.extend(1u16.to_be_bytes()); // methods
+        b.extend(0x0008u16.to_be_bytes()); // static
+        b.extend(5u16.to_be_bytes());
+        b.extend(6u16.to_be_bytes());
+        b.extend(1u16.to_be_bytes()); // one attribute: Code
+        b.extend(7u16.to_be_bytes());
+        // iconst_1, ireturn; pop, bipush 7, ireturn
+        let code = [0x04, 0xac, 0x57, 0x10, 0x07, 0xac];
+        b.extend((2 + 2 + 4 + code.len() as u32 + 2 + 8 + 2).to_be_bytes());
+        b.extend(1u16.to_be_bytes()); // max_stack
+        b.extend(0u16.to_be_bytes()); // max_locals
+        b.extend((code.len() as u32).to_be_bytes());
+        b.extend(code);
+        b.extend(1u16.to_be_bytes()); // one handler: offsets 0 to 2, at 2, any class
+        for v in [0u16, 2, 2, 0] {
+            b.extend(v.to_be_bytes());
+        }
+        b.extend(0u16.to_be_bytes()); // no attributes of Code
+        b.extend(0u16.to_be_bytes()); // no attributes of the class
+        b
+    }
+
+    /// Runs `test` on a thread of a machine that has class `T`, with a
+    /// frame of `T.f` pushed whose next instruction is `pc`. `test` gets
+    /// the frame's index.
+    fn with_frame_of_f(pc: u32, test: impl FnOnce(&mut Ctx<'_>, usize)) {
+        let mut source = MemorySource::new();
+        source.add_class("T", class_t());
+        let vm = Vm::new(VmConfig::default(), Arc::new(source), Vec::new());
+        vm.attach("test", |ctx| {
+            let class = ctx.find_class("T").expect("T loads");
+            let f = Arc::clone(
+                ctx.state
+                    .classes
+                    .get(class)
+                    .declared_method("f", "()I")
+                    .expect("T has f"),
+            );
+            let base = ctx.thread.frames.len();
+            let top = ctx.thread.top();
+            assert!(push_frame(ctx, &f, top).is_ok(), "T.f decodes");
+            ctx.thread.frames[base].pc = pc;
+            test(ctx, base);
+        });
+    }
+
+    #[test]
+    fn without_a_pending_fault_the_top_frame_runs_from_its_next_instruction() {
+        with_frame_of_f(0, |ctx, base| {
+            assert_eq!(resume(ctx, base), Ok(Value::Int(1)));
+            assert_eq!(ctx.thread.frames.len(), base);
+        });
+    }
+
+    #[test]
+    fn a_pending_fault_is_thrown_from_the_top_frame_to_its_handler() {
+        // Instruction 0 runs, which the handler covers.
+        with_frame_of_f(1, |ctx, base| {
+            ctx.thread.pending = Some(Box::new(Fault::NullPointer));
+            assert_eq!(resume(ctx, base), Ok(Value::Int(7)));
+            assert_eq!(ctx.thread.frames.len(), base);
+            assert!(ctx.thread.pending.is_none(), "the fault was taken");
+        });
+    }
+
+    #[test]
+    fn a_pending_fault_without_a_handler_leaves_the_frames_with_its_trace() {
+        // Instruction 3 runs, which no handler covers.
+        with_frame_of_f(4, |ctx, base| {
+            ctx.thread.pending = Some(Box::new(Fault::NullPointer));
+            let Err(Throw::Exception(e)) = resume(ctx, base) else {
+                panic!("the fault is thrown out of the frame");
+            };
+            assert_eq!(
+                ctx.class_name(ctx.class_of(e)),
+                "java/lang/NullPointerException"
+            );
+            let trace = ctx.stack_trace(e);
+            assert!(trace[0].starts_with("T.f("), "{trace:?}");
+            assert_eq!(ctx.thread.frames.len(), base);
+        });
+    }
+
+    #[test]
+    fn a_pending_stop_unwinds_the_frames_without_running_a_handler() {
+        with_frame_of_f(1, |ctx, base| {
+            ctx.thread.pending = Some(Box::new(Fault::Throw(Throw::Stop)));
+            assert_eq!(resume(ctx, base), Err(Throw::Stop));
+            assert_eq!(ctx.thread.frames.len(), base);
+        });
+    }
+
+    #[test]
+    fn the_exception_of_a_pending_fault_is_a_root() {
+        with_frame_of_f(1, |ctx, base| {
+            let object = ctx.find_class("java/lang/Object").expect("Object");
+            // Neither is rooted as a native local.
+            let pending = ctx.state.alloc_instance(object);
+            let garbage = ctx.state.alloc_instance(object);
+            ctx.thread.pending = Some(Box::new(Fault::Throw(Throw::Exception(pending))));
+            ctx.collect();
+            assert!(ctx.state.heap.contains(pending));
+            assert!(!ctx.state.heap.contains(garbage));
+            ctx.thread.pending = None;
+            ctx.thread.frames.truncate(base);
+        });
     }
 }

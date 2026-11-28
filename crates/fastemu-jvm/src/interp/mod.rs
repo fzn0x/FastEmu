@@ -1,8 +1,9 @@
 //! The bytecode interpreter.
 //!
 //! Java calls Java without recursing in Rust: frames live on the thread's
-//! own stack ([`crate::thread::ThreadStack`]) and [`run`] loops over them.
-//! Rust recursion happens only when native code calls back into Java.
+//! own stack ([`crate::thread::ThreadStack`]) and [`exec::run`] loops over
+//! them. Rust recursion happens only when native code calls back into
+//! Java.
 
 mod decode;
 pub(crate) mod exec;
@@ -11,7 +12,7 @@ mod insn;
 mod resolve;
 
 pub(crate) use decode::decode;
-pub(crate) use exec::run;
+pub(crate) use exec::resume;
 pub(crate) use insn::{Code, Handler, Insn, Switch};
 pub(crate) use resolve::Resolved;
 

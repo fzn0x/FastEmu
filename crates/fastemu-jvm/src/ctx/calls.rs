@@ -75,7 +75,7 @@ impl Ctx<'_> {
                 let result = match self.enter_synchronized(method, args) {
                     Ok(()) => match method.jit.compiled() {
                         Some(code) => crate::jit::invoke(self, method, code, base),
-                        None => interp::run(self, base),
+                        None => interp::resume(self, base),
                     },
                     Err(e) => {
                         self.thread.frames.truncate(base);

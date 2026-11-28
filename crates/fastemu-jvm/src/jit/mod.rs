@@ -558,7 +558,7 @@ pub(crate) fn invoke(
         }
         Ok(Outcome::Exited) => {
             ctx.shared.jit.count_exit();
-            crate::interp::run(ctx, base)
+            crate::interp::resume(ctx, base)
         }
         Err(thrown) => {
             ctx.thread.frames.truncate(base);

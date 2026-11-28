@@ -6,15 +6,17 @@
 //! holds:
 //!
 //! - each thread's slots (locals and operand stacks) up to its top frame,
-//!   its native locals and the monitors its synchronized frames hold;
+//!   its native locals, the monitors its synchronized frames hold and the
+//!   exception of a fault that waits to be thrown;
 //! - static fields, interned strings and `Class` objects;
 //! - global roots, thread objects and objects whose monitor is in use.
 //!
 //! After the sweep, `util::timer::reap` marks the queues of the timers the
 //! collection found dropped and wakes their threads.
 
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Throw};
 use crate::heap::Tracer;
+use crate::interp::Fault;
 use crate::thread::ThreadStack;
 use crate::value::Value;
 use crate::vm::VmState;
@@ -31,6 +33,9 @@ fn mark_stack(t: &mut Tracer<'_>, stack: &ThreadStack) {
     }
     for frame in &stack.frames {
         t.mark_opt(frame.sync);
+    }
+    if let Some(Fault::Throw(Throw::Exception(e))) = stack.pending.as_deref() {
+        t.mark(*e);
     }
 }
 

@@ -8,6 +8,7 @@ use fastemu_core::LogLevel;
 
 use crate::class::MethodId;
 use crate::ctx::{Ctx, JResult, Throw};
+use crate::interp::Fault;
 use crate::lang;
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
@@ -54,6 +55,13 @@ pub(crate) struct ThreadStack {
     /// runs a frame and writes it back with the frame, so a run nested in
     /// a native counts on from where its caller was.
     pub(crate) budget: u32,
+    /// A fault that waits to be thrown from the top frame. Compiled code
+    /// leaves one here when a path of the interpreter it called raised
+    /// it, and [`crate::interp::resume`] throws it. Its exception, if it
+    /// has one, is a root until then. It is boxed so the stack stays as
+    /// small as it was: the interpreter reaches `budget` with a one-byte
+    /// offset, which a fault of 40 bytes here would push past 127.
+    pub(crate) pending: Option<Box<Fault>>,
 }
 
 /// A frame asked for more slots than the thread may have.
@@ -70,6 +78,7 @@ impl ThreadStack {
             max_native_depth,
             max_slots,
             budget: YIELD_INTERVAL,
+            pending: None,
         }
     }
 
@@ -83,6 +92,7 @@ impl ThreadStack {
             max_native_depth: 0,
             max_slots: 0,
             budget: YIELD_INTERVAL,
+            pending: None,
         }
     }
 
