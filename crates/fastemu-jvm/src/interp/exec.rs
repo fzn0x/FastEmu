@@ -25,6 +25,7 @@ use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
 use crate::jit::{self, Heat};
 use crate::lang;
+use crate::native::NativeFn;
 use crate::thread::{ThreadStack, YIELD_INTERVAL};
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
@@ -646,13 +647,45 @@ fn call_native(ctx: &mut Ctx<'_>, m: &Method, new_bp: usize, sp: &mut usize) -> 
             unreachable!("call runs bytecode and empty methods itself")
         }
     };
-    let args: SmallVec<[Value; 8]> = ctx.thread.slots[new_bp..*sp]
-        .iter()
-        .copied()
-        .filter(|v| !matches!(v, Value::Void))
-        .collect();
+    run_native(ctx, m, f, new_bp, sp)
+}
+
+/// Runs `f`, the body of native method `m`, with its arguments on the
+/// stack from `new_bp` to `sp`, and leaves its result there, `sp` past it:
+/// the interpreter's call of a native, and compiled code's call of one it
+/// knows.
+#[inline]
+pub(crate) fn run_native(
+    ctx: &mut Ctx<'_>,
+    m: &Method,
+    f: &NativeFn,
+    new_bp: usize,
+    sp: &mut usize,
+) -> Result<(), Fault> {
+    // One value for each parameter: the second slot of a long or a double
+    // is left out.
+    let mut few = [Value::Void; 8];
+    let many: Vec<Value>;
+    let slots = &ctx.thread.slots[new_bp..*sp];
+    let args: &[Value] = if slots.len() <= few.len() {
+        let mut n = 0;
+        for &v in slots {
+            if !matches!(v, Value::Void) {
+                few[n] = v;
+                n += 1;
+            }
+        }
+        &few[..n]
+    } else {
+        many = slots
+            .iter()
+            .copied()
+            .filter(|v| !matches!(v, Value::Void))
+            .collect();
+        &many
+    };
     ctx.baseline = ctx.state.heap.used();
-    let v = ctx.call_native(m, f, new_bp, &args)?;
+    let v = ctx.call_native(m, f, new_bp, args)?;
     let s = &mut ctx.thread.slots;
     let mut top = new_bp;
     match m.ret {

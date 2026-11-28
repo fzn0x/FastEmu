@@ -28,7 +28,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::code::Chunk;
-use crate::class::MethodId;
+use crate::class::{MethodBody, MethodId};
 use crate::ctx::{Ctx, Throw};
 use crate::heap::{KIND_BITS, NO_CLASS};
 use crate::interp::{Fault, Insn, exec};
@@ -449,6 +449,12 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(),
     // The receiver, which the interpreter's selection checks.
     if !m.is_static() && ctx.thread.slots[sp - m.arg_slots as usize].obj().is_none() {
         return Err(Fault::NullPointer);
+    }
+    // A native runs straight away, as the interpreter's call runs it.
+    if let (MethodBody::Native(f), Some(new_bp)) = (&m.body, sp.checked_sub(m.arg_slots as usize)) {
+        exec::run_native(ctx, m, f, new_bp, &mut sp)?;
+        exec::after_native(ctx, fi, sp)?;
+        return Ok(());
     }
     let called = exec::call(ctx, fi, m, &mut sp).and_then(|pushed| {
         if !pushed {
