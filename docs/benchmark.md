@@ -724,6 +724,10 @@ The bench clears folders such as `data` and `logs` in it, so it refuses
 a folder that holds other files.
 
 - `--fastemu-only` measures FastEmu alone, with no MicroEmulator.
+- `--interpreted` runs FastEmu's kernels a second time with compiling
+  off, `FASTEMU_JIT=0`, right after the first. `bench.md` then has a
+  table of each CPU and memory kernel compiled and interpreted, and
+  flags a kernel whose check differs between them.
 - `--runs N` changes the number of runs.
 - If MicroEmulator rejects a class with `VerifyError`, add
   `--me-jvm-arg -XX:+UnlockDiagnosticVMOptions --me-jvm-arg
