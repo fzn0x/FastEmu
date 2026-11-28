@@ -329,9 +329,9 @@ const MAX_CODE: usize = 16 * 1024;
 const MAX_SLOTS: u32 = 1024;
 
 /// The most work the check does on one method: slots read, copied and
-/// compared, and descriptor bytes walked. A method of 8 KiB of bytecode
-/// takes a few hundred thousand. Past it the check refuses the method,
-/// so a crafted one costs a few milliseconds at most.
+/// compared, and descriptor bytes walked. The test games' methods take 21
+/// thousand at most. Past it the check refuses the method, so a crafted
+/// one costs a few milliseconds at most.
 const MAX_WORK: usize = 1 << 22;
 
 /// The work the check may still do on a method.

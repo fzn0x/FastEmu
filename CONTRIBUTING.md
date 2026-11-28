@@ -193,6 +193,18 @@ window waited on a game. Run it on an
 otherwise idle machine: other work that starts or stops between the two
 runs moves the ratios too.
 
+### The type check on real games
+
+`crates/fastemu-midp/tests/type_check_games.rs` runs the type check, which
+decides which methods may compile, on every class of every JAR in the same
+folder. It is ignored by default too. It prints how many methods of each
+game pass and why the others are refused, and fails on a refusal that code
+a verifier accepts cannot earn:
+
+```sh
+FASTEMU_GAMES_DIR=/path/to/jars cargo test -p fastemu-midp --test type_check_games -- --ignored --nocapture
+```
+
 ## Commits
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org),
