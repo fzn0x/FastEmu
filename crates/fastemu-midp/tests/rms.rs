@@ -732,3 +732,44 @@ fn a_machine_that_stops_ends_a_save_that_waits() {
     let heavy = read_store(&disk::rms_dir(dir.path()), "heavy");
     assert_eq!((heavy.records.len(), heavy.records[&1][0]), (1, 0));
 }
+
+/// SECURITY.md, known limits: each save rewrites the whole store file, so
+/// filling a store one record at a time costs time by the square of its
+/// size. 32 records of 1 KiB make a store of 33 KB, but each add saves the
+/// whole file again, about 540 KB in all. At 512 KiB a second past a burst
+/// of 4 KiB the fill waits about a second, where one save of the whole
+/// store would wait a sixteenth of that.
+#[test]
+fn filling_a_store_one_record_at_a_time_costs_time_by_the_square_of_its_size() {
+    const COUNT: u64 = 32;
+    const SIZE: u64 = 1024;
+    const BURST: u64 = 4 << 10;
+    const RATE: u64 = 512 << 10;
+    let Some(classes) = programs() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (count, size) = (COUNT.to_string(), SIZE.to_string());
+    let started = Instant::now();
+    let output = run(
+        classes,
+        "RmsFill",
+        &[count.as_str(), size.as_str()],
+        InstanceEnv::for_tests(dir.path()),
+        |ctx| fastemu_midp::rms::set_write_limit(ctx, BURST, RATE),
+    );
+    let took = started.elapsed();
+    check(&output, &format!("records {COUNT}"));
+    // The k-th add writes the k records the store then holds, at least,
+    // and every save before the last is paid for before the last one is
+    // made. A bound from below only: the refill is real time, so no
+    // machine is quicker, and a loaded one takes longer.
+    let before_last = SIZE * COUNT * (COUNT - 1) / 2;
+    let least = Duration::from_secs_f64((before_last - BURST) as f64 / RATE as f64);
+    assert!(took >= least, "the fill took {took:?}, less than {least:?}");
+    assert!(
+        output.warnings.iter().any(|w| w.contains(SLOWED)),
+        "{:?}",
+        output.warnings
+    );
+    let fill = read_store(&disk::rms_dir(dir.path()), "fill");
+    assert_eq!(fill.records.len(), COUNT as usize);
+}
