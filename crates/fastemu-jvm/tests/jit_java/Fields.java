@@ -158,6 +158,33 @@ public class Fields {
         return out.toString();
     }
 
+    static Object[] keep;
+
+    // An array read, then dropped, a collection, and a shorter array in
+    // the freed one's slot: the index past its end throws. The objects
+    // kept fill every free slot first, so the dropped array is the last
+    // slot of FastEmu's heap, and the next one takes its place.
+    static String reuse(int k) {
+        keep = null;
+        System.gc();
+        keep = new Object[20000];
+        for (int n = 0; n < keep.length; n++) {
+            keep[n] = new Object();
+        }
+        int[] a = new int[10 + k];
+        a[7] = 7;
+        int seen = a[7];
+        a = null;
+        System.gc();
+        a = new int[5];
+        try {
+            seen += a[7];
+            return "read " + seen;
+        } catch (ArrayIndexOutOfBoundsException e) {
+            return "aioobe " + seen;
+        }
+    }
+
     public static void main(String[] args) {
         for (int round = 0; round < 3; round++) {
             Fields x = new Fields();
@@ -171,6 +198,7 @@ public class Fields {
             for (int k = -1; k <= 3; k++) {
                 System.out.println(faults(k));
             }
+            System.out.println(reuse(round));
         }
     }
 }

@@ -341,6 +341,13 @@ struct Lower<'a, 'b> {
     /// Backward branches of the block just ended, whose blocks are still
     /// empty.
     edges: Vec<Edge>,
+    /// The last view checked for each kind of body, which counts
+    /// `byte[]` and `boolean[]` as one, in variables: the handle, the
+    /// body's address, its length and its kind. A body never moves while
+    /// its object lives, and only a helper can free an object, so the
+    /// entries hold until the next helper call, which empties them. An
+    /// empty entry has handle 0 and length 0, which fails every index.
+    cache: Vec<[Variable; 4]>,
     safepoint: Option<SigRef>,
     known: Option<SigRef>,
     frem: Option<SigRef>,
@@ -380,6 +387,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             blocks: HashMap::new(),
             stack: Vec::new(),
             edges: Vec::new(),
+            cache: Vec::new(),
             safepoint: None,
             known: None,
             frem: None,
@@ -677,6 +685,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .call_indirect(sig, helper, &[self.env, pc, top]);
             let status = self.b.inst_results(call)[0];
             self.reload_base();
+            // A collection there may have freed an object.
+            self.forget_views();
             let stop = self.b.create_block();
             self.b.set_cold_block(stop);
             self.b.ins().brif(status, stop, &[], target, &[]);
@@ -739,6 +749,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(on);
         self.reload_base();
         self.reload_budget();
+        self.forget_views();
     }
 
     /// Runs instruction `at` in the interpreter's own paths, through the
@@ -818,11 +829,54 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().band_imm_u(meta, (1 << KIND_BITS) - 1)
     }
 
+    /// The entry of [`Lower::cache`] for bodies of `kind`.
+    fn cached(&self, kind: BodyKind) -> [Variable; 4] {
+        // `boolean[]` shares the entry of `byte[]`.
+        let group = if kind == BodyKind::Booleans {
+            BodyKind::Bytes
+        } else {
+            kind
+        };
+        self.cache[group as usize]
+    }
+
+    /// Empties [`Lower::cache`]: in the entry block, and after anything
+    /// that may have freed an object.
+    fn forget_views(&mut self) {
+        if self.cache.is_empty() {
+            for _ in 0..=BodyKind::Refs as usize {
+                let vars = [
+                    self.b.declare_var(types::I32),
+                    self.b.declare_var(self.ptr),
+                    self.b.declare_var(types::I32),
+                    self.b.declare_var(types::I32),
+                ];
+                self.cache.push(vars);
+            }
+        }
+        let zero = self.int(0);
+        let null = self.b.ins().iconst(self.ptr, 0);
+        for [h, data, len, kind] in self.cache.clone() {
+            self.b.def_var(h, zero);
+            self.b.def_var(data, null);
+            self.b.def_var(len, zero);
+            self.b.def_var(kind, zero);
+        }
+    }
+
     /// Checks that handle `h` names a live object whose body is of kind
     /// `kind`, or for `byte[]` either `byte[]` or `boolean[]`, and that
     /// `index` is below its length; else leaves for the interpreter at
-    /// `at`. Returns the body's address and the view's kind.
+    /// `at`. Returns the body's address and the view's kind. The handle
+    /// checked last for the kind needs only the index checked again.
     fn checked_body(&mut self, h: Value, kind: BodyKind, index: Value, at: u32) -> (Value, Value) {
+        let [vh, vdata, vlen, vkind] = self.cached(kind);
+        let last = self.b.use_var(vh);
+        let hit = self.b.ins().icmp(IntCC::Equal, h, last);
+        let miss = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(hit, join, &[], miss, &[]);
+        self.b.switch_to_block(miss);
         let view = self.view(h, at);
         let k = self.view_kind(view);
         let wrong = if kind == BodyKind::Bytes {
@@ -835,12 +889,23 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         self.exit_if(wrong, at);
         let len = self.b.ins().load(types::I32, self.flags, view, VIEW_LEN);
+        let data = self.b.ins().load(self.ptr, self.flags, view, VIEW_DATA);
+        self.b.def_var(vh, h);
+        self.b.def_var(vdata, data);
+        self.b.def_var(vlen, len);
+        self.b.def_var(vkind, k);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        let (data, len, k) = (
+            self.b.use_var(vdata),
+            self.b.use_var(vlen),
+            self.b.use_var(vkind),
+        );
         let past = self
             .b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
         self.exit_if(past, at);
-        let data = self.b.ins().load(self.ptr, self.flags, view, VIEW_DATA);
         (data, k)
     }
 
@@ -1285,6 +1350,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// start of the method or one of its loops, as `entry` says.
     fn prologue(&mut self, headers: &[u32]) -> Result<(), Unfit> {
         self.reload_base();
+        self.forget_views();
         let budget = self
             .b
             .ins()
