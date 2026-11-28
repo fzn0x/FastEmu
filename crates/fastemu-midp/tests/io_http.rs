@@ -463,3 +463,64 @@ fn a_body_that_trickles_in_ends_when_the_game_stops() {
     let server = Hostile::start(drip_body);
     stop_during(classes, &server, "bulk");
 }
+
+#[test]
+fn the_runtime_s_connection_classes_made_with_new_reach_nothing() {
+    let Some(classes) = io_support::classes() else {
+        return;
+    };
+    // Connector.open is where the network policy and the limits are
+    // checked. A connection object that a game makes with new has no
+    // connection behind it, whatever the policy says.
+    let not_opened = "java.io.IOException: the connection was not opened with Connector.open";
+    let closed = "java.io.IOException: stream closed";
+    let expected = format!(
+        "socket input -> {not_opened}
+socket output -> {not_opened}
+secure input -> {not_opened}
+http code -> {not_opened}
+http input -> {not_opened}
+http output -> {not_opened}
+https code -> {not_opened}
+server accept -> {not_opened}
+datagram port -> {not_opened}
+stream read -> {closed}
+stream write -> {closed}
+done"
+    );
+    for network in [NetworkPolicy::Deny, NetworkPolicy::Allow] {
+        let output = io_support::run(classes, "NetBypass", &[], network);
+        io_support::assert_output(&output, &expected);
+    }
+}
+
+#[test]
+#[ignore = "waits out the head timeout of 60 s"]
+fn a_head_that_trickles_in_ends_at_the_head_timeout() {
+    let Some(classes) = io_support::classes() else {
+        return;
+    };
+    // One byte every 10 ms keeps the head far under its 64 KiB for the
+    // whole minute, so only the timeout can end the wait.
+    let server = Hostile::start(drip_head);
+    let started = Instant::now();
+    let program = start_hostile(classes, &server, "head");
+    let finished = program.vm.wait_finished(Some(Duration::from_secs(90)));
+    server.script.done.store(true, Ordering::Relaxed);
+    program.vm.stop();
+    let output = program.output();
+    assert!(
+        finished,
+        "the wait for the head outlived its timeout; it printed:\n{}\n{}",
+        output.out, output.err
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+    io_support::assert_output(
+        &output,
+        "asking\nfailed java.io.InterruptedIOException: timed out\ndone",
+    );
+}

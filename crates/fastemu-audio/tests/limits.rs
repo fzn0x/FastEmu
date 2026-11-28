@@ -8,8 +8,9 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use common::{constant_wav, engine, kinds, midi, wav};
+use common::{constant_wav, controller_midi, engine, kinds, midi, wav};
 use fastemu_audio::{
     AudioError, MAX_QUEUED, MAX_STARTED_PER_GROUP, MAX_STARTED_TOTAL, PlayerEventKind, PlayerState,
 };
@@ -257,4 +258,31 @@ fn only_32_players_of_a_game_and_128_of_all_games_play_at_once() {
     }
     assert_eq!(engine.playing_count(), MAX_STARTED_TOTAL);
     assert_eq!(first_refusal, Some((4, 0)));
+}
+
+/// A seek replays every controller before the new place with the mixer
+/// held, and only the cap on a file's events keeps it short. SECURITY.md
+/// lists it as a known limit: up to 65536 events, about a millisecond
+/// each time. A game that seeks in a loop makes every game's sound
+/// stutter; fairness.rs shows it cannot stop that sound. The bounds here
+/// are far looser than a millisecond, for debug builds and busy runners.
+#[test]
+fn a_seek_replays_up_to_65536_events_in_a_moment() {
+    let engine = engine(48_000);
+    let group = engine.create_group();
+    // Nearly the most events a file may hold, all before the place sought.
+    let player = group.create_player(&controller_midi(65_000), None).unwrap();
+    player.start().unwrap();
+    let (mut total, mut fastest) = (Duration::ZERO, Duration::MAX);
+    for i in 0..20 {
+        let began = Instant::now();
+        // Inside the note that follows the controllers, 0.3 s in.
+        player.set_media_time(300_000 + i * 1000).unwrap();
+        let took = began.elapsed();
+        total += took;
+        fastest = fastest.min(took);
+    }
+    println!("20 seeks past 65000 controllers took {total:?}, the fastest {fastest:?}");
+    assert!(fastest < Duration::from_millis(50), "{fastest:?}");
+    assert!(total < Duration::from_secs(2), "{total:?}");
 }

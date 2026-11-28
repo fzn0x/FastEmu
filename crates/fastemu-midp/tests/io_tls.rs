@@ -254,3 +254,50 @@ fn a_tls_record_that_trickles_in_ends_when_the_game_stops() {
     let server = Dripper::start(true);
     stop_during_drip(classes, &server, 100);
 }
+
+/// A TLS server like [`start_server`] that listens on `bind`, or `None`
+/// when this host cannot listen there.
+fn start_server_at(bind: &str, serve: fn(&mut TlsStream)) -> Option<u16> {
+    let config = server_config();
+    let listener = TcpListener::bind(bind).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(socket) = socket else { continue };
+            let config = Arc::clone(&config);
+            std::thread::spawn(move || {
+                let conn = ServerConnection::new(config).unwrap();
+                serve(&mut StreamOwned::new(conn, socket));
+            });
+        }
+    });
+    Some(port)
+}
+
+#[test]
+fn a_certificate_for_another_name_is_refused() {
+    let Some(classes) = io_support::classes() else {
+        return;
+    };
+    // The test certificate names 127.0.0.1 and localhost, and the VM
+    // trusts its authority. ::1 is this host under a name the
+    // certificate does not have, so only the name check can refuse it.
+    let Some(port) = start_server_at("[::1]:0", https) else {
+        eprintln!("skipping: this host has no IPv6 loopback");
+        return;
+    };
+    let url = format!("https://[::1]:{port}/secure");
+    let output = io_support::run_with(classes, "TlsName", &[&url], NetworkPolicy::Allow, |ctx| {
+        ctx.set_extension(TrustedCertificates(vec![data("ca.der")]));
+    });
+    assert_eq!(output.err, "", "the program wrote to System.err");
+    let lines: Vec<&str> = output.out.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", output.out);
+    assert!(
+        lines[0].starts_with("java.io.IOException: TLS handshake with ::1 failed")
+            && lines[0].contains("certificate not valid for name"),
+        "{}",
+        output.out
+    );
+    assert_eq!(lines[1], "done");
+}

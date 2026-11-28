@@ -5,8 +5,8 @@
 mod io_support;
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
 
 use fastemu_core::NetworkPolicy;
 
@@ -140,4 +140,66 @@ server closed opened
 done"
     );
     io_support::assert_output(&output, &expected);
+}
+
+/// The address the runtime reports for a listener bound to every
+/// interface: the local address of the host's route to the network, or
+/// 127.0.0.1 when it has none. Connecting a UDP socket sends nothing.
+fn route_address() -> String {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("192.0.2.1:9")?;
+            s.local_addr()
+        })
+        .map_or_else(|_| "127.0.0.1".to_owned(), |a| a.ip().to_string())
+}
+
+/// Connects to the game's listener at `host` and `port` and reads the one
+/// line it sends.
+fn greeting(host: &str, port: u16) -> String {
+    let ip: IpAddr = host.parse().expect("an address");
+    let client = TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_secs(10))
+        .unwrap_or_else(|e| panic!("connecting to the game's listener at {host}:{port}: {e}"));
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&client).read_line(&mut line).unwrap();
+    line
+}
+
+#[test]
+fn a_game_listens_on_every_interface_and_learns_the_host_address() {
+    let Some(classes) = io_support::classes() else {
+        return;
+    };
+    let program =
+        io_support::Program::start(classes, "SocketReach", &[], NetworkPolicy::Allow, |_| {});
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (address, port) = loop {
+        let out = program.output().out;
+        let listening = out
+            .lines()
+            .find_map(|l| l.strip_prefix("listening "))
+            .and_then(|rest| rest.split_once(' '));
+        if let Some((address, port)) = listening
+            && let Ok(port) = port.parse::<u16>()
+        {
+            break (address.to_owned(), port);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the program never listened:\n{out}\n{}",
+            program.output().err
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // SECURITY.md, known limits: a game allowed on the network learns the
+    // address of the computer on the local network, and accepts
+    // connections on every network interface, not only on loopback.
+    assert_eq!(address, route_address());
+    assert_eq!(greeting(&address, port), "hello 0\n");
+    assert_eq!(greeting("127.0.0.1", port), "hello 1\n");
+    let output = program.finish();
+    io_support::assert_output(&output, &format!("listening {address} {port}\ndone"));
 }

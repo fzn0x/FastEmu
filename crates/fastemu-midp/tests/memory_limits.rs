@@ -25,7 +25,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use fastemu_core::{Frame, Key, default_profile};
+use fastemu_core::{Frame, Instance, InstanceStatus, Key, default_profile};
 use support::{Running, rgb, scratch, zip};
 
 /// The bytes the process holds now, and the most it held since a test
@@ -790,4 +790,75 @@ fn threads_that_read_sound_streams_at_once_share_the_heap() {
     // Their bytes count on the heap, so together they hold about twice
     // the heap at most. Eight threads held 4 MiB each beside it: 32 MiB.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+}
+
+/// A suite whose one MIDlet is `m.TimerTasks`.
+const TIMER_MANIFEST: &str = "Manifest-Version: 1.0\r\n\
+MIDlet-Name: Timers\r\n\
+MIDlet-Vendor: FastEmu\r\n\
+MIDlet-Version: 1.0\r\n\
+MIDlet-1: TimerTasks, , m.TimerTasks\r\n";
+
+/// Packs the MIDlets into a JAR with `manifest`, in a scratch folder of
+/// its own.
+fn suite_with(name: &str, manifest: &str) -> Option<PathBuf> {
+    let classes = classes()?;
+    let mut entries = vec![(
+        "META-INF/MANIFEST.MF".to_owned(),
+        manifest.as_bytes().to_vec(),
+    )];
+    let mut files: Vec<PathBuf> = std::fs::read_dir(classes.join("m"))
+        .expect("the compiled MIDlets")
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    files.sort();
+    for file in files {
+        let name = format!("m/{}", file.file_name().unwrap().to_string_lossy());
+        entries.push((name, std::fs::read(&file).expect("a class file")));
+    }
+    let path = scratch(name).join("memory.jar");
+    std::fs::write(&path, zip(&entries, true)).expect("writing the JAR");
+    Some(path)
+}
+
+/// SECURITY.md, known limits: the heap counts memory the way a phone
+/// does, so a game made of very many tiny objects uses several times its
+/// heap limit in real memory, about ten times in a test with many small
+/// timer tasks. This is that test. The tasks fill the heap and the game
+/// gets `OutOfMemoryError`; the host holds about ten times what the heap
+/// counted for them, and the bound leaves room for the moment a list of
+/// the host doubles.
+#[test]
+fn tiny_timer_tasks_that_fill_the_heap_hold_about_ten_times_their_count() {
+    let _alone = Alone::new();
+    let Some(jar) = suite_with("timer-tasks", TIMER_MANIFEST) else {
+        return;
+    };
+    let mut run = launch(&jar, 0, HEAP);
+    run.wait_log("ready");
+    // The measure starts here, so what the running game held before it
+    // made a task is not counted as the tasks' cost.
+    let base = LIVE.load(Relaxed);
+    PEAK.store(base, Relaxed);
+    // The startApp after a pause and a resume makes the tasks.
+    run.instance.pause();
+    run.wait_status(|s| *s == InstanceStatus::Paused);
+    run.instance.resume();
+    let line = run.wait_log("timer tasks ");
+    let held = PEAK.load(Relaxed).saturating_sub(base);
+    let log = run.dump();
+    assert!(line.contains(" then OutOfMemoryError counted "), "{log}");
+    let counts = numbers(&line, "timer tasks ");
+    let (made, counted) = (counts[0], counts[1] as usize);
+    // The tasks took most of the heap before it refused one more.
+    assert!(counted > (HEAP / 2) as usize, "{counted} bytes; {log}");
+    let times = held as f64 / counted as f64;
+    println!(
+        "{made} tasks counted {counted} bytes, and the host held {held} bytes for them: \
+         {times:.1} times"
+    );
+    assert!(
+        times < 16.0,
+        "{made} tasks counted {counted} bytes but the host held {held}: {times:.1} times"
+    );
 }

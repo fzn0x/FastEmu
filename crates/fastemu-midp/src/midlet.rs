@@ -591,4 +591,28 @@ mod tests {
         let long = format!("http://example.com/{}", "a".repeat(MAX_LINK_BYTES));
         assert_eq!(web_link(&long), None, "too long");
     }
+
+    /// SECURITY.md, known limits: links to `localhost`, private addresses
+    /// and downloads other than a `.jad` or `.jar` are still offered. Each
+    /// reaches the app as the game wrote it, and the app asks the user
+    /// before it opens one.
+    #[test]
+    fn links_to_this_computer_its_network_and_other_downloads_are_still_offered() {
+        for url in [
+            "http://localhost:8080/admin",
+            "http://127.0.0.1/",
+            "http://[::1]:8000/",
+            "http://10.0.0.1/",
+            "http://192.168.0.1/reboot",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://example.com/setup.exe",
+            "https://example.com/game.apk",
+        ] {
+            assert_eq!(web_link(url).as_deref(), Some(url), "{url}");
+        }
+        // The one kind of download that is not offered: a suite.
+        for url in ["http://example.com/game.jad", "http://example.com/game.jar"] {
+            assert_eq!(web_link(url), None, "{url}");
+        }
+    }
 }
