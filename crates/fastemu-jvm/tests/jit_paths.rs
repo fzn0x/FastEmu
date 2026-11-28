@@ -204,3 +204,11 @@ fn calls_natives_synchronized_methods_and_exceptions_give_the_interpreters_resul
         compiled_some(&eager);
     }
 }
+
+#[test]
+fn allocation_casts_throws_monitors_and_constants_give_the_interpreters_results() {
+    if let Some((hot, eager)) = agrees("Objects") {
+        compiled_some(&hot);
+        compiled_some(&eager);
+    }
+}

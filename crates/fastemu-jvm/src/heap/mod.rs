@@ -17,7 +17,7 @@ mod payload;
 #[cfg(feature = "jit")]
 mod view;
 #[cfg(feature = "jit")]
-pub(crate) use view::{BodyKind, KIND_BITS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
+pub(crate) use view::{BodyKind, KIND_BITS, NO_CLASS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
 
 use std::any::Any;
 use std::collections::HashMap;

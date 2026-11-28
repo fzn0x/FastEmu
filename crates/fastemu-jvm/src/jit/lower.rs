@@ -49,7 +49,7 @@ use super::enter::{
 use crate::class::{InitState, RtPool};
 use crate::classfile::Constant;
 use crate::descriptor::Kind;
-use crate::heap::{BodyKind, KIND_BITS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
+use crate::heap::{BodyKind, KIND_BITS, NO_CLASS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
 use crate::interp::{Code, Insn, Switch};
 use crate::interp::{FieldRes, Resolved};
 use crate::thread::YIELD_INTERVAL;
@@ -961,6 +961,82 @@ impl<'a, 'b> Lower<'a, 'b> {
         Ok(())
     }
 
+    /// `checkcast` and `instanceof` of class entry `index` at `at`. `null`
+    /// passes `checkcast` and is no instance. An object whose class is the
+    /// one named, resolved already, is decided here; any other goes
+    /// through the interpreter's path, which knows every class.
+    fn cast(&mut self, at: u32, index: u16, check: bool) {
+        let len = self.stack.len();
+        let obj = self.peek(len - 1, K::Ref);
+        let class = match self.resolved(index) {
+            Some(&Resolved::Class(c)) if c.0 < NO_CLASS => Some(c),
+            _ => None,
+        };
+        let done = self.b.create_block();
+        let slow = self.b.create_block();
+        let yes = self.b.create_block();
+        let no = self.b.create_block();
+        self.b.ins().brif(obj, slow, &[], no, &[]);
+        if let Some(c) = class {
+            // `slow` first checks the class from the view.
+            let decided = self.b.create_block();
+            self.b.switch_to_block(slow);
+            let index = self.b.ins().iadd_imm_s(obj, -1);
+            let table_len = self
+                .b
+                .ins()
+                .load(types::I32, self.flags, self.env, ENV_VIEWS_LEN);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, table_len);
+            let full = self.b.create_block();
+            self.b.ins().brif(inside, decided, &[], full, &[]);
+            self.b.switch_to_block(decided);
+            let table = self.b.ins().load(self.ptr, self.flags, self.env, ENV_VIEWS);
+            let i = self.b.ins().uextend(self.ptr, index);
+            let offset = self.b.ins().imul_imm_u(i, i64::from(VIEW_BYTES));
+            let addr = self.b.ins().iadd(table, offset);
+            let meta = self.b.ins().load(types::I32, self.flags, addr, VIEW_META);
+            let own = self.b.ins().ushr_imm_u(meta, i64::from(KIND_BITS));
+            let same = self.b.ins().icmp_imm_u(IntCC::Equal, own, i64::from(c.0));
+            self.b.ins().brif(same, yes, &[], full, &[]);
+            self.b.switch_to_block(full);
+        } else {
+            self.b.switch_to_block(slow);
+        }
+        // The interpreter's path decides, and throws for a failed cast.
+        let before = self.stack.clone();
+        self.step(at);
+        if !check {
+            // The answer goes to the variable of the slot the object was
+            // in, as on the other two paths.
+            self.drop_slots(1);
+            self.take(K::Int, at);
+            self.stack = before;
+        }
+        self.b.ins().jump(done, &[]);
+        let result = if check {
+            None
+        } else {
+            Some(self.var(self.stack_slot(len - 1), K::Int))
+        };
+        self.b.switch_to_block(yes);
+        if let Some(r) = result {
+            let one = self.int(1);
+            self.b.def_var(r, one);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(no);
+        if let Some(r) = result {
+            let zero = self.int(0);
+            self.b.def_var(r, zero);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        if !check {
+            self.drop_slots(1);
+            self.stack.push(Entry::Value(K::Int));
+        }
+    }
+
     /// What pool entry `index` resolved to, if it has.
     fn resolved(&self, index: u16) -> Option<&'a Resolved> {
         self.machine.pool.cache.get(index as usize)?.get()
@@ -1520,9 +1596,63 @@ impl<'a, 'b> Lower<'a, 'b> {
             I::InvokeVirtual(i) | I::InvokeSpecial(i) | I::InvokeInterface(i) => {
                 self.invoke(at, i, true)?;
             }
+            I::LdcString(i) => match self.resolved(i) {
+                // An interned string lives as long as the machine.
+                Some(&Resolved::String(s)) => {
+                    let v = self.int(s.to_raw() as i32);
+                    self.push(K::Ref, v);
+                }
+                _ => {
+                    self.step(at);
+                    self.take(K::Ref, at);
+                }
+            },
+            I::LdcClass(_) | I::New(_) => {
+                self.step(at);
+                self.take(K::Ref, at);
+            }
+            I::NewArray(_) | I::ANewArray(_) => {
+                self.step(at);
+                self.drop_slots(1);
+                self.take(K::Ref, at);
+            }
+            I::MultiANewArray(_, dims) => {
+                if usize::from(dims) > self.stack.len() {
+                    return Err(Unfit::Refused);
+                }
+                self.step(at);
+                self.drop_slots(usize::from(dims));
+                self.take(K::Ref, at);
+            }
+            I::CheckCast(i) => self.cast(at, i, true),
+            I::InstanceOf(i) => self.cast(at, i, false),
+            I::MonitorEnter | I::MonitorExit => {
+                self.step(at);
+                self.drop_slots(1);
+            }
+            I::Athrow => {
+                // The helper always throws, and its status, THROWN or
+                // PANICKED, is the function's.
+                self.spill();
+                self.store_budget();
+                let sig = self.safepoint_sig();
+                let helper = self.b.ins().iconst(
+                    self.ptr,
+                    (enter::step as *const ()).expose_provenance() as i64,
+                );
+                let pc = self.int(at as i32);
+                let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+                let call = self
+                    .b
+                    .ins()
+                    .call_indirect(sig, helper, &[self.env, pc, top]);
+                let status = self.b.inst_results(call)[0];
+                self.b.ins().return_(&[status]);
+                return Ok(false);
+            }
 
-            // Allocation, casts, throws, monitors and constants of the
-            // pool: the interpreter runs them.
+            // What the type check refuses, `jsr`, `ret` and what FastEmu
+            // does not run: the interpreter takes it.
             _ => {
                 self.exit(at);
                 return Ok(false);
