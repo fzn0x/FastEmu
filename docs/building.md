@@ -29,6 +29,11 @@ CI and the release builds use the same release.
 | `gpui_android`   | GPUI's Android backend                        |
 | `xtask`          | Repository tasks, run as `cargo xtask`        |
 
+`fastemu-jvm` has one feature, `jit`, on by default: the compiler of hot
+methods, built on Cranelift. `cargo test -p fastemu-jvm
+--no-default-features` builds and tests the virtual machine with the
+interpreter alone.
+
 ## Windows
 
 Install Visual Studio Build Tools with the C++ workload and the Windows

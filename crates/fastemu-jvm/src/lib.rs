@@ -23,6 +23,8 @@ mod interp;
 #[cfg(test)]
 mod inventory;
 mod io;
+#[cfg(feature = "jit")]
+mod jit;
 mod lang;
 mod limits;
 mod monitor;
