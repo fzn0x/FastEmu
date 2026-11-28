@@ -534,9 +534,6 @@ pub(crate) fn call(
     if !has_room(ctx) {
         return Ok(true);
     }
-    // As for a native: the heap is judged after the call, against what it
-    // held before it.
-    ctx.baseline = ctx.state.heap.used();
     match enter::run(ctx, code, 0) {
         Ok(Outcome::Returned) => {
             // The result is where a return puts it: at the callee's first
@@ -546,13 +543,25 @@ pub(crate) fn call(
                 let _ = ctx.monitor_exit(obj);
             }
             *sp = new_bp + m.ret.slots();
+            // The call answers as a native's does, and the check after it
+            // runs a safepoint. The heap is not judged there, as it is not
+            // after an interpreted method returns: what the method made,
+            // its allocations judged it already.
+            ctx.baseline = ctx.state.heap.used();
             Ok(false)
         }
         Ok(Outcome::Exited) => {
             ctx.shared.jit.count_exit();
             Ok(true)
         }
-        Err(fault) => Err(fault),
+        // The callee's frame is still on top, and took its arguments off
+        // the caller's stack as a pushed frame does: a handler of the
+        // callee may take the fault, and its return then puts the result
+        // where the arguments were.
+        Err(fault) => {
+            *sp = new_bp;
+            Err(fault)
+        }
     }
 }
 

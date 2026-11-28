@@ -25,7 +25,7 @@ use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
 use crate::jit::{self, Heat};
 use crate::lang;
-use crate::thread::YIELD_INTERVAL;
+use crate::thread::{ThreadStack, YIELD_INTERVAL};
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
 
@@ -86,10 +86,11 @@ fn unsupported(op: u8) -> Fault {
     ))
 }
 
-/// The safepoint when the budget runs out on a call.
+/// The safepoint when the budget runs out on a call, from the run loop
+/// or from compiled code.
 #[cold]
 #[inline(never)]
-fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
+pub(crate) fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
     charge_loop(ctx);
     ctx.safepoint()
 }
@@ -1728,33 +1729,38 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                     ctx.thread.locals.truncate(locals_mark);
                     return Ok(v);
                 }
-                let t = &mut *ctx.thread;
-                let caller = t
-                    .frames
-                    .last_mut()
-                    .expect("a caller below the returning frame");
-                let at = caller.sp as usize;
-                // As many slots as the callee declares, whatever it
-                // returned: the caller's stack walk counted on that, and
-                // bytecode can load a long as one slot or the second half
-                // of one.
-                match method.ret.slots() {
-                    0 => {}
-                    2 => {
-                        t.slots[at] = v;
-                        t.slots[at + 1] = Value::Void;
-                        caller.sp += 2;
-                    }
-                    _ => {
-                        t.slots[at] = v;
-                        caller.sp += 1;
-                    }
-                }
+                give_result(&mut ctx.thread, method.ret, v);
             }
             Err(fault) => {
                 sync!();
                 throw_fault(ctx, base, fault, locals_mark)?;
             }
+        }
+    }
+}
+
+/// Puts `v`, which a method that returns `ret` returned, on the operand
+/// stack of the frame on top, its caller's, as a return does. It takes as
+/// many slots as the method declares, whatever it returned: the caller's
+/// stack walk counted on that, and bytecode can load a long as one slot
+/// or the second half of one.
+#[inline]
+pub(crate) fn give_result(t: &mut ThreadStack, ret: Kind, v: Value) {
+    let caller = t
+        .frames
+        .last_mut()
+        .expect("a caller below the returning frame");
+    let at = caller.sp as usize;
+    match ret.slots() {
+        0 => {}
+        2 => {
+            t.slots[at] = v;
+            t.slots[at + 1] = Value::Void;
+            caller.sp += 2;
+        }
+        _ => {
+            t.slots[at] = v;
+            caller.sp += 1;
         }
     }
 }

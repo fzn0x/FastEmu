@@ -196,3 +196,11 @@ fn fields_statics_and_arrays_give_the_interpreters_values_and_exceptions() {
         compiled_some(&eager);
     }
 }
+
+#[test]
+fn calls_natives_synchronized_methods_and_exceptions_give_the_interpreters_results() {
+    if let Some((hot, eager)) = agrees("Calls") {
+        compiled_some(&hot);
+        compiled_some(&eager);
+    }
+}

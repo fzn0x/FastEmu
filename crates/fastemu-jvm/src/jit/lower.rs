@@ -937,6 +937,30 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ok_or(Unfit::Refused)
     }
 
+    /// A call of method entry `index` at `at`, `static` or not: through
+    /// the interpreter's call path, with the arguments in the slots where
+    /// the callee's frame starts, and the result where its return leaves
+    /// it.
+    fn invoke(&mut self, at: u32, index: u16, receiver: bool) -> Result<(), Unfit> {
+        let cp = &self.machine.pool.cp;
+        let Some(Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. }) = cp.get(index)
+        else {
+            return Err(Unfit::Refused);
+        };
+        let desc = cp.member_ref(index).map_err(|_| Unfit::Refused)?.descriptor;
+        let (params, ret) = crate::descriptor::method_shape(desc).ok_or(Unfit::Refused)?;
+        let args = params + usize::from(receiver);
+        if args > self.stack.len() {
+            return Err(Unfit::Refused);
+        }
+        self.step(at);
+        self.drop_slots(args);
+        if let Some(k) = K::of_kind(ret) {
+            self.take(k, at);
+        }
+        Ok(())
+    }
+
     /// What pool entry `index` resolved to, if it has.
     fn resolved(&self, index: u16) -> Option<&'a Resolved> {
         self.machine.pool.cache.get(index as usize)?.get()
@@ -1492,9 +1516,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             I::PutField(i) => self.field(at, i, false)?,
             I::GetStatic(i) => self.static_field(at, i, true)?,
             I::PutStatic(i) => self.static_field(at, i, false)?,
+            I::InvokeStatic(i) => self.invoke(at, i, false)?,
+            I::InvokeVirtual(i) | I::InvokeSpecial(i) | I::InvokeInterface(i) => {
+                self.invoke(at, i, true)?;
+            }
 
-            // Calls, allocation, casts, throws, monitors and constants of
-            // the pool: the interpreter runs them.
+            // Allocation, casts, throws, monitors and constants of the
+            // pool: the interpreter runs them.
             _ => {
                 self.exit(at);
                 return Ok(false);

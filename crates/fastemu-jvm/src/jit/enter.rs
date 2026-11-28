@@ -28,7 +28,8 @@ use std::ptr;
 
 use super::code::Chunk;
 use crate::ctx::{Ctx, Throw};
-use crate::interp::{Fault, exec};
+use crate::interp::{Fault, Insn, exec};
+use crate::thread::YIELD_INTERVAL;
 
 /// The method returned.
 pub(crate) const RETURNED: u32 = 0;
@@ -307,7 +308,39 @@ fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
         unreachable!("compiled code runs in a frame of decoded bytecode")
     };
     let insn = code.insns[pc as usize].plain();
-    exec::step(ctx, fi, pool, insn, &mut sp)?;
+    let call = matches!(
+        insn,
+        Insn::InvokeVirtual(_)
+            | Insn::InvokeSpecial(_)
+            | Insn::InvokeStatic(_)
+            | Insn::InvokeInterface(_)
+    );
+    if call {
+        // A call counts in the budget, as the interpreter's invoke does.
+        let t = &mut *ctx.thread;
+        t.budget -= 1;
+        if t.budget == 0 {
+            t.budget = YIELD_INTERVAL;
+            exec::safepoint(ctx)?;
+        }
+    }
+    let pushed = match exec::step(ctx, fi, pool, insn, &mut sp) {
+        Ok(pushed) => pushed,
+        // A compiled callee threw, and its frame is still on top: its
+        // handlers come first, as in the interpreter.
+        Err(fault) if ctx.thread.frames.len() > fi + 1 => {
+            ctx.thread.pending = Some(Box::new(fault));
+            true
+        }
+        Err(fault) => return Err(fault),
+    };
+    if pushed {
+        // The callee runs in the interpreter, from where its frame stands,
+        // until it returns into this one.
+        let callee = shared.methods.method(ctx.thread.frames[fi + 1].method);
+        let v = crate::interp::resume(ctx, fi + 1).map_err(Fault::Throw)?;
+        exec::give_result(&mut ctx.thread, callee.ret, v);
+    }
     Ok(())
 }
 
