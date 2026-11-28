@@ -1303,7 +1303,15 @@ without runs in the interpreter until it returns. Its result comes back
 where its return leaves it. A known target is called without being
 selected again: a static method of a class that was initialized when
 the caller compiled, the method an `invokespecial` selected, and a final
-or private method.
+or private method. Every other virtual or interface call site keeps,
+in a cell of the method's code, the receiver's view and the method it
+took for that receiver: a method depends on the receiver's class alone,
+and a class never changes. A receiver whose view is the one the site saw
+goes to that method without a selection, and any other is selected as
+in the interpreter and kept. A native that compiled code calls runs from
+the helper at once, with the same arguments, frame and result as from
+the interpreter's call. So a call of a library method costs less from
+compiled code than from the interpreter.
 
 Compiled code that calls compiled code recurses on the thread's own
 stack, through the helper and the interpreter's call. So compiled code
@@ -1404,36 +1412,38 @@ release build alternating, with `FASTEMU_JIT=0` and with the default:
 
 | Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted |
 | --- | ---: | ---: | ---: |
-| `cpu.int` | 256.38 | 14.33 | 0.056 |
-| `cpu.call` | 89.19 | 58.20 | 0.65 |
-| `cpu.sieve` | 106.17 | 11.32 | 0.11 |
-| `cpu.sort` | 121.46 | 19.02 | 0.16 |
-| `cpu.actors` | 144.45 | 61.05 | 0.42 |
-| `cpu.long` | 151.38 | 6.86 | 0.045 |
-| `cpu.float` | 173.35 | 9.07 | 0.052 |
-| `cpu.string` | 113.07 | 131.05 | 1.16 |
-| `cpu.collections` | 125.27 | 140.37 | 1.12 |
-| `mem.small` | 163.38 | 147.09 | 0.90 |
-| `mem.arrays` | 31.07 | 30.85 | 0.99 |
-| `mem.gc` | 2.48 | 2.48 | 1.00 |
+| `cpu.int` | 252.00 | 14.55 | 0.058 |
+| `cpu.call` | 90.09 | 59.49 | 0.66 |
+| `cpu.sieve` | 110.29 | 11.33 | 0.10 |
+| `cpu.sort` | 122.14 | 18.94 | 0.16 |
+| `cpu.actors` | 145.84 | 65.25 | 0.45 |
+| `cpu.long` | 150.03 | 6.95 | 0.046 |
+| `cpu.float` | 173.92 | 9.23 | 0.053 |
+| `cpu.string` | 110.50 | 100.76 | 0.91 |
+| `cpu.collections` | 121.77 | 110.69 | 0.91 |
+| `mem.small` | 164.62 | 144.86 | 0.88 |
+| `mem.arrays` | 30.27 | 28.01 | 0.93 |
+| `mem.gc` | 2.47 | 2.31 | 0.94 |
 
 `cpu.int`, `cpu.long` and `cpu.float` are loops of arithmetic on locals.
 Their loop compiles in its first repetition and is entered from the
-interpreter, and they run 18, 22 and 19 times faster. `cpu.sieve` and
+interpreter, and they run 17, 22 and 19 times faster. `cpu.sieve` and
 `cpu.sort` are loops over an array, which compiled code reads and
-writes in place with only the index checked, and run 9.4 and 6.4 times
-faster. `cpu.actors` reads fields and calls small methods, 2.4 times
-faster, and `cpu.call`'s recursion calls through the helper, 1.5 times
-faster. `mem.small` allocates through the helper, a tenth faster.
-`mem.arrays` and `mem.gc` spend their time allocating and collecting,
-which is the same Rust code either way.
+writes in place with only the index checked, and run 9.7 and 6.4 times
+faster. `cpu.actors` reads fields and calls small methods, 2.2 times
+faster, and `cpu.call`'s recursion, 1.5 times.
 
-`cpu.string` and `cpu.collections` run slower compiled, by 16 and 12
-percent. They spend their time in library natives that they call in a
-loop, and a call from compiled code costs more than the interpreter's
-own: the stack written back, the helper's entry and exit, the addresses
-read again. Calling natives directly, and fast paths for the library's
-own classes, are for after this.
+The kernels that gain least spend their time in code that is the same
+Rust code compiled or not. `cpu.string` and `cpu.collections` call
+library natives, `StringBuffer`, `Hashtable` and `Vector`, on every
+pass, and run a tenth faster: compiled code saves the interpreter's
+instructions between the calls and the selection of each method, but
+the natives themselves do the same work. `mem.small`, `mem.arrays` and
+`mem.gc` allocate and collect, which the helper runs as the interpreter
+does, and gain 6 to 12 percent. Every call still pushes a frame, which
+is most of what is left of `cpu.call`. Calling natives without a frame,
+fast paths for the library's own classes and allocation in compiled code
+are for after this.
 
 The two columns come from one build, so the layout noise of [Where the
 time goes](#where-the-time-goes) is the same on both sides; the
