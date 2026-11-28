@@ -86,9 +86,9 @@ impl Drop for Chunk<'_> {
 
 #[cfg(test)]
 mod inject {
-    // Clippy asks for a `const` initializer on Android, where it misreads
-    // the one below.
-    #![allow(clippy::missing_const_for_thread_local)]
+    // The initializer is `const` already; see `descriptor::counts` for why
+    // Clippy asks for it on Android.
+    #![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
 
     thread_local! {
         /// The step that fails for machines this test thread makes.

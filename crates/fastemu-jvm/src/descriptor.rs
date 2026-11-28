@@ -81,10 +81,19 @@ pub fn is_field_descriptor(desc: &str) -> bool {
 }
 
 #[cfg(test)]
-thread_local! {
-    static SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+mod counts {
+    // The initializers are `const` already. On Android, where the standard
+    // library keeps thread locals without the system's native support,
+    // the macro drops that, and Clippy asks for `const` all the same.
+    #![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+
+    thread_local! {
+        pub(super) static SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 }
+#[cfg(test)]
+use counts::{SHAPES, WALKS};
 
 /// How many texts [`is_field_descriptor`] has walked on this thread since
 /// the last call, which starts the count again.
