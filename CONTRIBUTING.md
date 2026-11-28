@@ -89,7 +89,13 @@ cargo xtask changelog --check                       # the changelog fragments
 ```
 
 Before you open a pull request, run the first, second and fifth commands
-for the crates you touched. CI runs Clippy and the emulator crates' tests
+for the crates you touched.
+
+The virtual machine compiles hot methods to machine code. A change to
+it, or to code it runs, is tested both ways: `FASTEMU_JIT=0 cargo test`
+interprets everything, and `FASTEMU_JIT=eager FASTEMU_JIT_STRICT=1 cargo
+test -p fastemu-jvm -p fastemu-midp` compiles every method at its first
+call, as CI does. CI runs Clippy and the emulator crates' tests
 on Linux, Windows and macOS, builds and lints the desktop app on all
 three, checks the format and the changelog fragments, and checks that no
 em-dash or en-dash is in the tree. Use a comma, a colon, a period or a

@@ -121,10 +121,10 @@ of every one against [deny.toml](deny.toml).
 
 The virtual machine compiles hot game methods to machine code with
 Cranelift 0.137.1, <https://github.com/bytecodealliance/wasmtime/tree/main/cranelift>,
-its register allocator regalloc2 and the crates they bring
-(`cranelift-*`, `regalloc2`, `target-lexicon`, `wasmtime-internal-core`),
-by the Bytecode Alliance. They are under the Apache License, Version
-2.0, with the LLVM exception:
+its register allocator regalloc2 and the crates they bring: the
+`cranelift-*` crates, `regalloc2`, `target-lexicon` and
+`wasmtime-internal-core`, all by the Bytecode Alliance. They are under
+the Apache License, Version 2.0, with the LLVM exception:
 <https://github.com/bytecodealliance/wasmtime/blob/main/LICENSE>. None
 of them ships a notice file.
 
