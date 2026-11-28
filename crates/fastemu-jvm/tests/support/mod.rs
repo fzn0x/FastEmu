@@ -146,6 +146,35 @@ impl ClassBuilder {
         code: &[u8],
         handlers: &[Handler],
     ) -> &mut Self {
+        self.method_with(
+            access,
+            name,
+            desc,
+            max_stack,
+            max_locals,
+            code,
+            handlers,
+            &[],
+        )
+    }
+
+    /// [`ClassBuilder::method`] whose `Code` attribute holds the attributes
+    /// `attrs`, each a name and a body, such as a `StackMapTable`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the arguments are the fields of a method and its Code attribute"
+    )]
+    pub fn method_with(
+        &mut self,
+        access: u16,
+        name: &str,
+        desc: &str,
+        max_stack: u16,
+        max_locals: u16,
+        code: &[u8],
+        handlers: &[Handler],
+        attrs: &[(&str, &[u8])],
+    ) -> &mut Self {
         let n = self.utf8(name);
         let d = self.utf8(desc);
         let code_name = self.utf8("Code");
@@ -160,7 +189,13 @@ impl ClassBuilder {
                 attr.extend(v.to_be_bytes());
             }
         }
-        attr.extend(0u16.to_be_bytes());
+        attr.extend((attrs.len() as u16).to_be_bytes());
+        for &(attr_name, body) in attrs {
+            let index = self.utf8(attr_name);
+            attr.extend(index.to_be_bytes());
+            attr.extend((body.len() as u32).to_be_bytes());
+            attr.extend(body);
+        }
         let mut m = Vec::new();
         m.extend(access.to_be_bytes());
         m.extend(n.to_be_bytes());

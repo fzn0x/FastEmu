@@ -61,6 +61,8 @@ const CODE_BYTE: usize = 1 + 16 + 4;
 const HANDLER: usize = 8 + 16;
 /// A line number entry.
 const LINE: usize = 4;
+/// A byte of a stack map, which the code keeps as the class file has it.
+const MAP_BYTE: usize = 1;
 /// A class id in a list of superclasses or interfaces.
 const CLASS_ID: usize = size_of::<ClassId>();
 /// An interface a class file names: the `Arc` of its name that the class
@@ -197,6 +199,7 @@ impl ClassTable {
                 sum.add(code.code.len(), CODE_BYTE);
                 sum.add(code.handlers.len(), HANDLER);
                 sum.add(code.lines.len(), LINE);
+                sum.add(code.stack_map.bytes().len(), MAP_BYTE);
             }
             if is_virtual(m.access, &m.name) {
                 overridable += 1;
@@ -249,7 +252,7 @@ impl ClassTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classfile::{CodeAttr, ConstantPool, ExceptionHandler, Utf8};
+    use crate::classfile::{CodeAttr, ConstantPool, ExceptionHandler, StackMap, Utf8};
     use crate::native::NativeClass;
     use crate::source::MemorySource;
 
@@ -334,6 +337,7 @@ mod tests {
             code: vec![0; len],
             handlers: vec![handler; handlers],
             lines: vec![(0, 0); lines],
+            stack_map: StackMap::None,
         })
     }
 
@@ -411,6 +415,28 @@ mod tests {
         }
         // The static value of one, and the slots of two in the template.
         assert_eq!(cost(&mut t, &with_fields) - base, 3 * FIELD + 3 * SLOT);
+    }
+
+    #[test]
+    fn a_stack_map_counts_a_byte_a_byte() {
+        let mut t = table();
+        let with_map = |map: StackMap| {
+            let MethodSrc::Code(mut attr) = code(10, 0, 0) else {
+                unreachable!("code() makes code");
+            };
+            attr.stack_map = map;
+            let mut def = def();
+            def.methods
+                .push(method("m", access::PRIVATE, MethodSrc::Code(attr)));
+            def
+        };
+        let none = cost(&mut t, &with_map(StackMap::None));
+        let table = cost(&mut t, &with_map(StackMap::Table(vec![0; 5000].into())));
+        let cldc = cost(&mut t, &with_map(StackMap::Cldc(vec![0; 300].into())));
+        assert_eq!(table - none, 5000 * MAP_BYTE);
+        assert_eq!(cldc - none, 300 * MAP_BYTE);
+        // Two maps keep no bytes, so they cost what none does.
+        assert_eq!(cost(&mut t, &with_map(StackMap::Several)), none);
     }
 
     #[test]

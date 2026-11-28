@@ -5,8 +5,8 @@ runs its game in: class file parsing, linking, the bytecode interpreter,
 the heap and its collector, Java threads, and the CLDC 1.1 class library
 (`java.lang`, `java.io`, `java.util`, with MIDP's `Timer`) implemented in
 Rust. It runs real J2ME games: class versions 45.3
-(javac 1.1) to 52 (Java 8), ProGuard-obfuscated, preverified (StackMap
-attributes are skipped), with `jsr` and `ret`.
+(javac 1.1) to 52 (Java 8), ProGuard-obfuscated, preverified or not, with
+`jsr` and `ret`.
 
 This page is for the people building on it, the MIDP crate first. It
 describes the design, the threading and garbage collection rules native
@@ -58,6 +58,7 @@ code must follow, and how to define a Java class in Rust.
 | `descriptor` | Field and method descriptors. Public. |
 | `class` | Runtime classes, fields and methods; the class table; linking (field layout, vtables, interface maps); the arena of every method by id. |
 | `interp` | Decoding bytecode to instructions (typed loads and stores, fused sequences), lazy constant pool resolution, the interpreter loop. |
+| `typecheck` | The type check that decides which methods may compile: stack maps in both formats, and the kinds of values. Public. |
 | `heap`, `gc` | The object slab, payloads, the mark and sweep collector and its roots. |
 | `thread`, `monitor`, `init` | Java threads, monitors and `wait`/`notify`, class initialization. |
 | `ctx` | The `Ctx` API for natives. |
@@ -893,8 +894,8 @@ machine:
 | a field | 64, and 16 for its static value or its slot in the instance template |
 | the instance slots a subclass copies | 16 each, inherited ones included |
 | a string constant of a static field | 16 and 2 per character, once however many fields name it |
-| a method | 216 and the lengths of its name and descriptor |
-| a method with code, besides | 184, 21 per byte of code, 24 per exception handler, 4 per line number |
+| a method | 240 and the lengths of its name and descriptor |
+| a method with code, besides | 208, 21 per byte of code, 24 per exception handler, 4 per line number, 1 per byte of its stack map |
 | an entry of a method table | 32: the superclass's entries, a slot for each method a subclass could override, and the methods of interfaces the superclass does not implement |
 | an interface the class names | 16 each time it names it, for the name it holds until it links |
 | a class on its lists of superclasses, itself included, and of all its interfaces | 4 each, so a chain of interfaces loaded from its root takes memory by the square of its length |
@@ -905,7 +906,9 @@ bytes and its offset 4, and the shortest instruction is one byte. Real
 code has two or three bytes to an instruction, so the model counts about
 twice what real code takes. The code of every method is counted when the
 class links, whether the method ever runs, so the interpreter needs no
-hook.
+hook. A method keeps the bytes of its stack map as the class file has
+them, for [the type check](#the-type-check). Code with two map attributes
+keeps neither.
 
 The estimate is not exact. Methods that all have names of their own fill
 the table of selectors fastest, and a set of classes of 60000 such
@@ -1041,6 +1044,122 @@ crashed. No other game is affected. The report of an uncaught exception
 has its own guard, so a thread whose exception has a plain `Object` as
 its cause still ends, releases its monitors and wakes the threads that
 join it.
+
+## The type check
+
+Compiled code, which [#78](https://github.com/fzn0x/FastEmu/issues/78)
+adds, will keep values in registers, without the type each of the
+interpreter's slots carries. So before a method compiles, FastEmu must
+know which kind of value each local and each operand stack entry holds at
+each instruction. The class file says so in the method's stack map, and
+`typecheck` proves the code keeps to it. Nothing compiles yet: the check
+only decides which methods may, and says why it refuses the others. The
+interpreter never calls it, so it changes nothing a game does, and a map
+it refuses never stops a class from loading or a method from running. It
+never throws and never panics.
+
+It checks kinds, not classes: `int`, `float`, `long`, `double` and
+reference. A `boolean`, `byte`, `char` or `short` is an `int`. `null`, an
+object of any class and an object not yet initialized are all references.
+So the check loads no class and makes one pass over the instructions, in
+order. Compiled code needs no more, since it will reach the heap through
+views that check each access and call through the interpreter's own
+paths.
+
+**The maps.** A method keeps the bytes of its map as the class file has
+them, and the check reads both formats:
+
+- The CLDC `StackMap`, which the CLDC preverifier writes into classes of
+  versions 45 to 49. Every frame is whole, at an absolute offset, and
+  every count and offset takes two bytes.
+- The `StackMapTable` of JVMS 4.7.4, which classes of version 50 and later
+  carry. Each frame is a change to the one before it, and the first one
+  changes the frame the method starts with. The bench MIDlet's classes,
+  built for Java 8, have these.
+
+In both, a `long` or a `double` is one entry for two locals or two stack
+slots. Code without a map has the empty map: straight-line code passes,
+and code with a branch does not. The check refuses a map that is cut
+short or has bytes after its last frame, has a tag the formats do not
+define or a `StackMapTable` frame type JVMS reserves, or names an offset
+where no instruction starts. It refuses a CLDC frame that does not follow
+the frame before it, an `Object` that is not a class, and an
+`Uninitialized` object that no `new` made. It refuses a frame with more
+locals or stack slots than the method declares, and a chop of more locals
+than the frame has. Code with two map attributes keeps neither and is
+refused.
+
+**The walk.** The method starts with `this` and its parameters in its
+first locals, Top in the rest, and an empty stack. Each instruction takes
+the kinds it needs off the stack, as JVMS 6.5 lists them, and pushes the
+kinds it makes. Field and method descriptors in the constant pool give the
+kinds of fields, arguments and results. A store gives its local the kind it
+stores, and a store into either half of a `long` or a `double` leaves the
+other half Top. Where an instruction has a frame, the kinds that fall into
+it must match the frame, and then the frame's kinds hold. A branch or a
+switch must go to an instruction with a frame, with kinds that match it.
+Every instruction an exception handler covers must have the locals of the
+handler's frame, and that frame's stack holds the exception alone. Kinds
+match when the stacks are as deep and each kind is the frame's, or the
+frame has Top there. Classes are not compared. Fused instructions read as
+the first instruction of their sequence, which they stand in place of, so
+the check sees the class file's code.
+
+Nothing falls into the instruction after a `goto`, a return, `athrow` or a
+switch. With no frame, nothing else reaches it either: a branch, a switch
+or a handler that went there would need a frame. So the walk passes over
+such dead code until the next frame, as phones accept the dead code that
+obfuscators leave. Code that a frame starts but no path reaches, which the
+decoder does not walk, is checked as any other: it must not pop an empty
+stack, grow the stack past `max_stack`, run past the end of the code or
+name constant pool entries of the wrong kind.
+
+**What it refuses.** A refused method stays interpreted, and its
+`typecheck::Refusal` says why:
+
+- a map that is not sound, as above;
+- a branch, a switch or a handler that goes to an instruction without a
+  frame, and the refusal says when that instruction follows a `goto`, a
+  return, `athrow` or a switch;
+- an operand, an argument, a field's value or a result of another kind
+  than its use takes: an `iadd` of a float, an `iaload` whose array is an
+  int, a `getfield` on an int, an `astore` of an int, a return of another
+  kind than the method's;
+- a read of a Top local, or of half of a `long` or a `double`;
+- a `pop`, `dup` or `swap` that would split a `long` or a `double`;
+- kinds that do not match a frame;
+- `jsr`, `jsr_w` or `ret` anywhere in the method, and an instruction
+  FastEmu does not run, such as `invokedynamic`;
+- bytecode over 16 KiB, or locals and stack that declare over 1024 slots
+  together, which bounds the time and memory a compile takes;
+- `<clinit>`, which runs once;
+- a method that would take the check more than about four million steps,
+  counted in slots read, copied and compared and descriptor bytes walked.
+  The test games' methods take 21 thousand at most, so only a crafted
+  method meets the limit, and it costs a few milliseconds.
+
+**What it does not check, and why that is safe.** Classes, protected
+access, object initialization and final classes. Compiled code does not
+rely on them. A crafted class that passes the check but would fail a real
+verifier throws the same `VerifyError`, `IncompatibleClassChangeError` or
+`ClassCastException` compiled as interpreted, from the same code. Values
+that come into compiled code from memory, such as arguments, fields and
+the results of calls, will be read at the kind the checked code expects,
+as the interpreter's typed loads read them. So a bug in the check can give
+a game a wrong value of its own, not a read or a write outside its
+objects.
+
+**Results.** Every method of the differential programs and of the bench
+MIDlet's kernels passes: 314 methods in 102 classes, besides their 19
+class initializers. They pass with their maps rewritten in the CLDC format
+too. Of the 6056 methods of the 20 test games, 5912 pass. The others are
+143 class initializers and Shooter's `ObjectMap.getMapSetup`, 26.6 KB of
+code that runs once. A class that was never preverified has no maps, so
+its methods with a branch stay interpreted. Phones refuse such classes,
+and FastEmu's interpreter runs them.
+
+`typecheck::check_class` gives the verdict on each method of a parsed
+class file, decoding it as the interpreter would. Tools and tests use it.
 
 ## Where the time goes
 
@@ -1295,6 +1414,18 @@ What natives and games can rely on:
   reaches every implicit conversion.
 - `tests/old_bytecode.rs` runs `jsr`/`ret` and a version 45.3 class built
   with the small assembler in `tests/support`.
+- `tests/stack_maps.rs` runs methods with one stack map of each format,
+  with two, and with bytes that are no map: all run as without one.
+- `tests/type_check.rs` checks every method of the differential programs
+  and of the kernels, with their maps as javac wrote them and rewritten
+  in the CLDC format, and then mutations of them: bit flips, tags, local
+  indices, branches, limits and handlers, seeded, which are refused or
+  pass and never panic. An ignored test runs as many rounds as
+  `FASTEMU_MUTATIONS` says, a million in 11 seconds in release. The unit
+  tests in `src/typecheck`
+  cover each format rule, each instruction group and each refusal.
+  `crates/fastemu-midp/tests/type_check_games.rs`, ignored too, checks the
+  games in `FASTEMU_GAMES_DIR`.
 - `tests/bad_bytecode.rs` runs methods a damaged or crafted class could
   hold: bad stack heights and constant pool operands, returns of the
   wrong width (called a thousand times, so a leak shows), virtual calls

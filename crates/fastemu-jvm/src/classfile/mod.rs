@@ -2,8 +2,8 @@
 //!
 //! The parser accepts versions 45.3 (javac 1.1) to 52.0 (Java 8), keeps the
 //! attributes the virtual machine uses (`Code`, `LineNumberTable`,
-//! `ConstantValue`, `SourceFile`) and skips the rest, including the
-//! `StackMap` and `StackMapTable` attributes of preverified classes.
+//! `ConstantValue`, `SourceFile`, and the `StackMap` or `StackMapTable` of
+//! a method's code) and skips the rest.
 
 mod constant;
 mod reader;
@@ -73,6 +73,37 @@ pub struct ExceptionHandler {
     pub catch_type: u16,
 }
 
+/// The stack map of a method's code, as its class file holds it: the kinds
+/// of the locals and the operand stack at the start of some instructions.
+/// The interpreter does not read it. The type check, which decides which
+/// methods may compile, does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StackMap {
+    /// The code has no map, which is the empty map.
+    #[default]
+    None,
+    /// The body of a `StackMap` attribute, which the CLDC preverifier
+    /// writes into classes of versions 45 to 49.
+    Cldc(Box<[u8]>),
+    /// The body of a `StackMapTable` attribute, as JVMS 4.7.4 defines it,
+    /// which classes of version 50 and later carry.
+    Table(Box<[u8]>),
+    /// The code has more than one map attribute. None of them is kept, and
+    /// the type check refuses the method. The class loads as it would
+    /// without them.
+    Several,
+}
+
+impl StackMap {
+    /// The bytes of the map, empty when there is none.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            StackMap::Cldc(bytes) | StackMap::Table(bytes) => bytes,
+            StackMap::None | StackMap::Several => &[],
+        }
+    }
+}
+
 /// A method's `Code` attribute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeAttr {
@@ -82,6 +113,7 @@ pub struct CodeAttr {
     pub handlers: Vec<ExceptionHandler>,
     /// `(start_pc, line)` pairs from every `LineNumberTable`.
     pub lines: Vec<(u16, u16)>,
+    pub stack_map: StackMap,
 }
 
 impl CodeAttr {
@@ -310,15 +342,28 @@ fn parse_code(body: &[u8], cp: &ConstantPool) -> Result<CodeAttr, FormatError> {
     // of a list that doubled as it grew. Code can have many tables, so
     // the list grows as usual and is cut to its length once.
     let mut lines = Vec::new();
+    let mut stack_map = StackMap::None;
     for _ in 0..r.u16()? {
         let (attr_name, attr) = attribute(&mut r, cp)?;
-        if attr_name == "LineNumberTable" {
-            let mut lr = Reader::new(attr);
-            let count = lr.u16()?;
-            lines.reserve(usize::from(count));
-            for _ in 0..count {
-                lines.push((lr.u16()?, lr.u16()?));
+        match attr_name {
+            "LineNumberTable" => {
+                let mut lr = Reader::new(attr);
+                let count = lr.u16()?;
+                lines.reserve(usize::from(count));
+                for _ in 0..count {
+                    lines.push((lr.u16()?, lr.u16()?));
+                }
             }
+            // The map is kept as bytes, exactly as long as the attribute:
+            // the class memory counts it at a byte a byte.
+            "StackMap" | "StackMapTable" => {
+                stack_map = match stack_map {
+                    StackMap::None if attr_name == "StackMap" => StackMap::Cldc(attr.into()),
+                    StackMap::None => StackMap::Table(attr.into()),
+                    _ => StackMap::Several,
+                };
+            }
+            _ => {}
         }
     }
     lines.shrink_to_fit();
@@ -328,6 +373,7 @@ fn parse_code(body: &[u8], cp: &ConstantPool) -> Result<CodeAttr, FormatError> {
         code,
         handlers,
         lines,
+        stack_map,
     })
 }
 
@@ -437,6 +483,88 @@ mod tests {
         b.extend(2u32.to_be_bytes());
         b.extend(1u16.to_be_bytes());
         b
+    }
+
+    /// [`tiny_class`] of version 50 whose code has the attributes `attrs`,
+    /// each a name and a body.
+    fn class_with_code_attrs(attrs: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut texts = vec!["f", "()I", "Code"];
+        texts.extend(attrs.iter().map(|&(name, _)| name));
+        let mut b = class_head(&texts);
+        b[6..8].copy_from_slice(&50u16.to_be_bytes());
+        b.extend(0x0021u16.to_be_bytes());
+        b.extend(2u16.to_be_bytes());
+        b.extend(4u16.to_be_bytes());
+        b.extend(0u16.to_be_bytes()); // interfaces
+        b.extend(0u16.to_be_bytes()); // fields
+        b.extend(1u16.to_be_bytes()); // methods
+        b.extend(0x0008u16.to_be_bytes());
+        b.extend(5u16.to_be_bytes());
+        b.extend(6u16.to_be_bytes());
+        b.extend(1u16.to_be_bytes());
+        b.extend(7u16.to_be_bytes());
+        let mut body = Vec::new();
+        for (i, &(_, bytes)) in attrs.iter().enumerate() {
+            body.extend((8 + i as u16).to_be_bytes());
+            body.extend((bytes.len() as u32).to_be_bytes());
+            body.extend(bytes);
+        }
+        let code = [0x10, 7, 0xAC]; // bipush 7; ireturn
+        let code_attr_len = 2 + 2 + 4 + code.len() + 2 + 2 + body.len();
+        b.extend((code_attr_len as u32).to_be_bytes());
+        b.extend(1u16.to_be_bytes());
+        b.extend(0u16.to_be_bytes());
+        b.extend((code.len() as u32).to_be_bytes());
+        b.extend(code);
+        b.extend(0u16.to_be_bytes());
+        b.extend((attrs.len() as u16).to_be_bytes());
+        b.extend(body);
+        b.extend(0u16.to_be_bytes()); // class attributes
+        b
+    }
+
+    fn stack_map_of(bytes: &[u8]) -> StackMap {
+        let class = ClassFile::parse(bytes).unwrap();
+        class.methods[0].code.as_ref().unwrap().stack_map.clone()
+    }
+
+    #[test]
+    fn the_code_keeps_its_stack_map() {
+        let table = [0, 1, 0];
+        let cldc = [0, 0];
+        assert_eq!(stack_map_of(&class_with_code_attrs(&[])), StackMap::None);
+        let kept = stack_map_of(&class_with_code_attrs(&[("StackMapTable", &table)]));
+        assert_eq!(kept, StackMap::Table(table.into()));
+        assert_eq!(kept.bytes(), table);
+        let kept = stack_map_of(&class_with_code_attrs(&[("StackMap", &cldc)]));
+        assert_eq!(kept, StackMap::Cldc(cldc.into()));
+        // Other attributes of the code leave it alone.
+        let kept = stack_map_of(&class_with_code_attrs(&[
+            ("Other", &[1, 2, 3]),
+            ("StackMap", &cldc),
+            ("Another", &[]),
+        ]));
+        assert_eq!(kept, StackMap::Cldc(cldc.into()));
+    }
+
+    #[test]
+    fn code_with_two_stack_maps_keeps_neither() {
+        // A second map is no error: the class loads as before, and the type
+        // check refuses the method.
+        for maps in [
+            [("StackMapTable", &[0u8, 0][..]), ("StackMapTable", &[0, 0])],
+            [("StackMap", &[0, 0]), ("StackMapTable", &[0, 0])],
+            [("StackMapTable", &[0, 0]), ("StackMap", &[0, 0])],
+        ] {
+            let kept = stack_map_of(&class_with_code_attrs(&maps));
+            assert_eq!(kept, StackMap::Several, "{maps:?}");
+            assert!(kept.bytes().is_empty());
+        }
+        let three = [("StackMap", &[0u8, 0][..]); 3];
+        assert_eq!(
+            stack_map_of(&class_with_code_attrs(&three)),
+            StackMap::Several
+        );
     }
 
     #[test]
