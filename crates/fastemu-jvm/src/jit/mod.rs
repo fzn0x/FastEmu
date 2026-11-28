@@ -488,6 +488,7 @@ fn lower_method<'m>(
     let machine = lower::Machine {
         pool: &bytecode.pool,
         state: &ctx.state,
+        methods: &ctx.shared.methods,
     };
     let lowered = lower::lower(&**compiler.isa, code, &kinds, &machine)?;
     Ok((lowered, code))

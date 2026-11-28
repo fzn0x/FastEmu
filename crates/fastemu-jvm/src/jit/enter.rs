@@ -27,6 +27,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 
 use super::code::Chunk;
+use crate::class::MethodId;
 use crate::ctx::{Ctx, Throw};
 use crate::interp::{Fault, Insn, exec};
 use crate::thread::YIELD_INTERVAL;
@@ -296,14 +297,8 @@ pub(crate) extern "C" fn step(env: *mut JitEnv, pc: u32, top: u32) -> u32 {
 
 fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
     let shared = ctx.shared;
-    let fi = ctx.thread.frames.len() - 1;
-    let frame = &mut ctx.thread.frames[fi];
-    // As the interpreter has the frame while it runs instruction `pc`: a
-    // trace names `pc`, and a collection sees the whole stack.
-    frame.pc = pc + 1;
-    frame.sp = frame.bp + top;
-    let mut sp = frame.sp as usize;
-    let m = shared.methods.method(frame.method);
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    let m = shared.methods.method(ctx.thread.frames[fi].method);
     let (Some(Ok(code)), Some(pool)) = (m.code(), m.pool()) else {
         unreachable!("compiled code runs in a frame of decoded bytecode")
     };
@@ -316,15 +311,41 @@ fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
             | Insn::InvokeInterface(_)
     );
     if call {
-        // A call counts in the budget, as the interpreter's invoke does.
-        let t = &mut *ctx.thread;
-        t.budget -= 1;
-        if t.budget == 0 {
-            t.budget = YIELD_INTERVAL;
-            exec::safepoint(ctx)?;
-        }
+        count_call(ctx)?;
     }
-    let pushed = match exec::step(ctx, fi, pool, insn, &mut sp) {
+    let called = exec::step(ctx, fi, pool, insn, &mut sp);
+    after_call(ctx, fi, called)
+}
+
+/// Writes the frame on top back at instruction `pc` with `top` slots,
+/// as the interpreter has it while it runs the instruction: a trace names
+/// `pc`, and a collection sees the whole stack. Returns the frame's index
+/// and where its stack ends.
+fn write_back(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> (usize, usize) {
+    let fi = ctx.thread.frames.len() - 1;
+    let frame = &mut ctx.thread.frames[fi];
+    frame.pc = pc + 1;
+    frame.sp = frame.bp + top;
+    (fi, frame.sp as usize)
+}
+
+/// Counts a call in the budget, as the interpreter's invoke does.
+fn count_call(ctx: &mut Ctx<'_>) -> Result<(), Fault> {
+    let t = &mut *ctx.thread;
+    t.budget -= 1;
+    if t.budget == 0 {
+        t.budget = YIELD_INTERVAL;
+        exec::safepoint(ctx)?;
+    }
+    Ok(())
+}
+
+/// What follows a call from compiled frame `fi`, which `called` says
+/// whether it pushed a frame for: the interpreter runs a pushed callee
+/// until it returns into this frame, and puts its result where the
+/// return leaves it.
+fn after_call(ctx: &mut Ctx<'_>, fi: usize, called: Result<bool, Fault>) -> Result<(), Fault> {
+    let pushed = match called {
         Ok(pushed) => pushed,
         // A compiled callee threw, and its frame is still on top: its
         // handlers come first, as in the interpreter.
@@ -335,13 +356,48 @@ fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
         Err(fault) => return Err(fault),
     };
     if pushed {
-        // The callee runs in the interpreter, from where its frame stands,
-        // until it returns into this one.
+        let shared = ctx.shared;
         let callee = shared.methods.method(ctx.thread.frames[fi + 1].method);
         let v = crate::interp::resume(ctx, fi + 1).map_err(Fault::Throw)?;
         exec::give_result(&mut ctx.thread, callee.ret, v);
     }
     Ok(())
+}
+
+/// Calls `method`, which instruction `pc` of the frame on top calls
+/// without a choice: a static method of a class that is initialized, the
+/// method an `invokespecial` selected once, or a final or private one.
+/// It runs as the interpreter's call does once it has selected the
+/// method, so the stack is as for `step`. Returns 0 to go on, or
+/// [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn call(env: *mut JitEnv, pc: u32, top: u32, method: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        call_in(ctx, pc, top, MethodId::from_raw(method))
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(method);
+    // The receiver, which the interpreter's selection checks.
+    if !m.is_static() && ctx.thread.slots[sp - m.arg_slots as usize].obj().is_none() {
+        return Err(Fault::NullPointer);
+    }
+    let called = exec::call(ctx, fi, m, &mut sp).and_then(|pushed| {
+        if !pushed {
+            exec::after_native(ctx, fi, sp)?;
+        }
+        Ok(pushed)
+    });
+    after_call(ctx, fi, called)
 }
 
 /// `frem`: Java's remainder of floats is Rust's.

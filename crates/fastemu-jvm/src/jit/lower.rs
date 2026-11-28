@@ -46,10 +46,11 @@ use super::enter::{
     self, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC, ENV_SLOTS, ENV_STATICS, ENV_STATICS_LEN,
     ENV_VIEWS, ENV_VIEWS_LEN, EXITED, RETURNED,
 };
-use crate::class::{InitState, RtPool};
+use crate::class::{InitState, MethodArena, MethodId, RtPool};
 use crate::classfile::Constant;
 use crate::descriptor::Kind;
 use crate::heap::{BodyKind, KIND_BITS, NO_CLASS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
+use crate::interp::Insn as I;
 use crate::interp::{Code, Insn, Switch};
 use crate::interp::{FieldRes, Resolved};
 use crate::thread::YIELD_INTERVAL;
@@ -219,6 +220,7 @@ pub(crate) struct Machine<'a> {
     /// The constant pool of the method's class.
     pub(crate) pool: &'a RtPool,
     pub(crate) state: &'a VmState,
+    pub(crate) methods: &'a MethodArena,
 }
 
 /// Translates `code`, whose kinds `kinds` the type check proved, and
@@ -340,6 +342,7 @@ struct Lower<'a, 'b> {
     /// empty.
     edges: Vec<Edge>,
     safepoint: Option<SigRef>,
+    known: Option<SigRef>,
     frem: Option<SigRef>,
     drem: Option<SigRef>,
 }
@@ -378,6 +381,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             stack: Vec::new(),
             edges: Vec::new(),
             safepoint: None,
+            known: None,
             frem: None,
             drem: None,
         }
@@ -720,6 +724,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ins()
             .call_indirect(sig, helper, &[self.env, pc, top]);
         let status = self.b.inst_results(call)[0];
+        self.after_helper(status);
+    }
+
+    /// Returns a helper's `status` from the function unless it is 0, and
+    /// reads again what the helper may have changed.
+    fn after_helper(&mut self, status: Value) {
         let out = self.b.create_block();
         let on = self.b.create_block();
         self.b.set_cold_block(out);
@@ -937,11 +947,69 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ok_or(Unfit::Refused)
     }
 
+    /// The method call `insn` of method entry `index` calls, when nothing
+    /// is left to choose: a static method of a class that is initialized,
+    /// the method an `invokespecial` selected once, or a final or private
+    /// one. A call of another kind of the entry throws
+    /// `IncompatibleClassChangeError` on the interpreter's path.
+    fn known_target(&self, insn: Insn, index: u16) -> Option<MethodId> {
+        let Some(Resolved::Method(res)) = self.resolved(index) else {
+            return None;
+        };
+        match insn {
+            I::InvokeStatic(_) if res.is_static => {
+                let m = res.target(self.machine.methods);
+                let init = self.machine.state.classes.init.get(m.class.index());
+                (init == Some(&InitState::Done)).then_some(m.id)
+            }
+            I::InvokeSpecial(_) if !res.is_static => res.special.get().copied(),
+            I::InvokeVirtual(_) if !res.is_static && res.direct => Some(res.method),
+            _ => None,
+        }
+    }
+
+    /// Calls `method` for instruction `at`, through the `call` helper, as
+    /// [`Lower::call_helper`] calls `step`.
+    fn call_known(&mut self, method: MethodId, at: u32) {
+        self.spill();
+        self.store_budget();
+        let sig = self.known_sig();
+        let helper = self.b.ins().iconst(
+            self.ptr,
+            (enter::call as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+        let id = self.int(method.to_raw() as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.env, pc, top, id]);
+        let status = self.b.inst_results(call)[0];
+        self.after_helper(status);
+    }
+
+    fn known_sig(&mut self) -> SigRef {
+        if let Some(s) = self.known {
+            return s;
+        }
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(self.ptr));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let s = self.b.import_signature(sig);
+        self.known = Some(s);
+        s
+    }
+
     /// A call of method entry `index` at `at`, `static` or not: through
     /// the interpreter's call path, with the arguments in the slots where
     /// the callee's frame starts, and the result where its return leaves
-    /// it.
-    fn invoke(&mut self, at: u32, index: u16, receiver: bool) -> Result<(), Unfit> {
+    /// it. A known target is called without being selected again.
+    fn invoke(&mut self, at: u32, insn: Insn, index: u16, receiver: bool) -> Result<(), Unfit> {
         let cp = &self.machine.pool.cp;
         let Some(Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. }) = cp.get(index)
         else {
@@ -953,7 +1021,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         if args > self.stack.len() {
             return Err(Unfit::Refused);
         }
-        self.step(at);
+        match self.known_target(insn, index) {
+            Some(method) => self.call_known(method, at),
+            None => self.step(at),
+        }
         self.drop_slots(args);
         if let Some(k) = K::of_kind(ret) {
             self.take(k, at);
@@ -1592,9 +1663,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             I::PutField(i) => self.field(at, i, false)?,
             I::GetStatic(i) => self.static_field(at, i, true)?,
             I::PutStatic(i) => self.static_field(at, i, false)?,
-            I::InvokeStatic(i) => self.invoke(at, i, false)?,
+            I::InvokeStatic(i) => self.invoke(at, insn, i, false)?,
             I::InvokeVirtual(i) | I::InvokeSpecial(i) | I::InvokeInterface(i) => {
-                self.invoke(at, i, true)?;
+                self.invoke(at, insn, i, true)?;
             }
             I::LdcString(i) => match self.resolved(i) {
                 // An interned string lives as long as the machine.
