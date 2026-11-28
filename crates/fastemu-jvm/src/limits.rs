@@ -38,6 +38,10 @@ pub struct VmLimits {
     /// `Display.callSerially` throws `OutOfMemoryError` past it. Enforced
     /// by #30.
     pub max_posted: usize,
+    /// Bytes of machine code, with its tables, that the machine may
+    /// compile from the game's methods; past it the machine compiles no
+    /// more, and the interpreter runs what is left. Enforced by #114.
+    pub max_code_bytes: usize,
 }
 
 impl Default for VmLimits {
@@ -49,6 +53,7 @@ impl Default for VmLimits {
             max_log_line_bytes: 4096,
             max_reported: 256,
             max_posted: 10_000,
+            max_code_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -141,6 +146,7 @@ mod tests {
         assert_eq!(limits.max_log_line_bytes, 4096);
         assert_eq!(limits.max_reported, 256);
         assert_eq!(limits.max_posted, 10_000);
+        assert_eq!(limits.max_code_bytes, 8 << 20);
     }
 
     #[test]

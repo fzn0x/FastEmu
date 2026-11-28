@@ -17,6 +17,7 @@ use crate::class::{ArrayType, ClassId, ClassKind, InitState, Method, MethodBody,
 use crate::ctx::{Ctx, JResult, Throw};
 use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
+use crate::jit::Heat;
 use crate::lang;
 use crate::thread::YIELD_INTERVAL;
 use crate::value::{ObjRef, Value};
@@ -79,10 +80,26 @@ fn unsupported(op: u8) -> Fault {
     ))
 }
 
+/// The safepoint when the budget runs out on a backward branch or a
+/// call. It charges the method of the frame that ran out, which is how the
+/// compiler finds the methods whose loops are hot.
 #[cold]
 #[inline(never)]
 fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
+    if let Some(frame) = ctx.thread.frames.last() {
+        let m = ctx.shared.methods.method(frame.method);
+        if m.jit.count_loop() {
+            ctx.shared.jit.became_hot(&m.jit, Heat::Loops);
+        }
+    }
     ctx.safepoint()
+}
+
+/// The call that made `m` hot.
+#[cold]
+#[inline(never)]
+fn hot_by_calls(ctx: &Ctx<'_>, m: &Method) {
+    ctx.shared.jit.became_hot(&m.jit, Heat::Calls);
 }
 
 #[cold]
@@ -461,6 +478,9 @@ fn call(ctx: &mut Ctx<'_>, fi: usize, m: &Method, sp: &mut usize) -> Result<bool
     };
     match &m.body {
         MethodBody::Bytecode(_) => {
+            if m.jit.count_call() {
+                hot_by_calls(ctx, m);
+            }
             ctx.thread.frames[fi].sp = new_bp as u32;
             if let Err(f) = push_frame(ctx, m, new_bp) {
                 ctx.thread.frames[fi].sp = *sp as u32;

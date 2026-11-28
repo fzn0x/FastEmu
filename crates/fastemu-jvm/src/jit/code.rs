@@ -576,7 +576,7 @@ mod tests {
     use fastemu_core::{LogLevel, LogLine};
 
     use super::*;
-    use crate::{MemorySource, Value, Vm, VmConfig};
+    use crate::{JitConfig, JitMode, MemorySource, Value, Vm, VmConfig};
 
     const SMALL: usize = 1 << 20;
 
@@ -705,6 +705,11 @@ mod tests {
             let sink = Arc::clone(&lines);
             let config = VmConfig {
                 log: Arc::new(move |line| sink.lock().unwrap().push(line)),
+                // `FASTEMU_JIT=0` must not keep the arena from being tried.
+                jit: JitConfig {
+                    mode: JitMode::On,
+                    ..JitConfig::default()
+                },
                 ..VmConfig::default()
             };
             let mut source = MemorySource::new();
@@ -716,6 +721,7 @@ mod tests {
                     .map(Value::int)
             });
             assert_eq!(sum, Ok(49_995_000), "{step:?}");
+            assert_eq!(vm.jit_stats().mode, JitMode::Off, "{step:?}");
             let lines = lines.lock().unwrap();
             assert!(
                 lines.iter().any(|l| l.level == LogLevel::Warn

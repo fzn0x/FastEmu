@@ -131,6 +131,9 @@ vm.spawn("main", |ctx| {
   holds the status) or throws `SecurityException`, as MIDP requires.
 - `limits`: a `VmLimits`, the limits on what a game can make the VM use
   besides the heap (see [Limits](#limits)).
+- `jit`: a `JitConfig`, whether and when the machine compiles hot methods
+  to machine code (see [Compiled code](#compiled-code)). Its default
+  follows the `FASTEMU_JIT` environment variable.
 
 `Vm` methods:
 
@@ -147,6 +150,7 @@ vm.spawn("main", |ctx| {
 | `clock()` | The machine's run time, a `VmClock` (see [Run time](#run-time)). |
 | `activity()` | What the threads are doing now: an `Activity` with the live threads, those waiting for something to happen (a sleep, `Object.wait`, `Thread.join`, posted work, a pause, or a wait marked with `Ctx::wait_without_lock`), those waiting for a lock (a monitor, or a class another thread initializes), and the posted tasks. `is_idle()` holds when there are threads, every one waits, and no task is posted. For tools that tell a game waiting on a still screen from a stuck one. |
 | `thread_count`, `exit_code`, `heap_stats`, `flush_output` | Status. |
+| `jit_stats()` | What the compiler has done: a `JitStats` with the mode the machine runs in and the methods that became hot by their calls and by their loops. Takes no lock. |
 | `downgrade()` | A `WeakVm`, which does not keep the machine alive. `WeakVm::upgrade` gives a `Vm` while anything holds the machine; `WeakVm::is_freed` says whether nothing does, without holding it. |
 
 `Vm` methods take the VM lock, so they are for host threads only. Native
@@ -425,6 +429,7 @@ the fields are only read while the VM runs.
 | `max_log_line_bytes` | 4096 | bytes of one log line | #30 |
 | `max_reported` | 256 | different diagnostics reported | #30 |
 | `max_posted` | 10000 | posted tasks not yet run | #30 |
+| `max_code_bytes` | 8 MiB | machine code and its tables compiled from one game | #114 |
 
 [SECURITY.md](../../SECURITY.md#limits-a-game-cannot-pass) lists these
 with every other limit a game meets, and the
@@ -905,7 +910,7 @@ machine:
 | a field | 64, and 16 for its static value or its slot in the instance template |
 | the instance slots a subclass copies | 16 each, inherited ones included |
 | a string constant of a static field | 16 and 2 per character, once however many fields name it |
-| a method | 240 and the lengths of its name and descriptor |
+| a method | 248 and the lengths of its name and descriptor, with the compiler's 12 bytes of counts |
 | a method with code, besides | 208, 21 per byte of code, 24 per exception handler, 4 per line number, 1 per byte of its stack map |
 | an entry of a method table | 32: the superclass's entries, a slot for each method a subclass could override, and the methods of interfaces the superclass does not implement |
 | an interface the class names | 16 each time it names it, for the name it holds until it links |
@@ -1199,6 +1204,30 @@ of the process logs `compiling to machine code is off` with the reason,
 and the interpreter runs everything. A process under Windows' Arbitrary
 Code Guard, or a Linux with SELinux's `deny_execmem`, gets this.
 
+`VmConfig::jit` is a `JitConfig`:
+
+| Field | Default | What it sets |
+| --- | --- | --- |
+| `mode` | `FASTEMU_JIT`, else `On` | `Off` compiles nothing, `On` compiles hot methods, `Eager` compiles every method at its first call, for tests |
+| `call_threshold` | 1000 | calls that make a method hot |
+| `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot |
+
+`FASTEMU_JIT` is read once per process. `0` or `off` turns compiling
+off and `eager` makes it eager; anything else, or no variable, leaves it
+on. It is the only switch: the apps have no setting for it, and every
+host and test that builds its `VmConfig` from the default follows it. A
+machine with `Off` never maps the memory for code.
+
+Each method keeps the compiler's counts, 12 bytes: the calls and the
+runs of the budget left before it is hot, and whether it is. A call
+from bytecode or from native code takes one off its calls. When the
+safepoint budget runs out, every 4096 backward branches or calls, the
+method of the frame that ran it out loses one of its runs, so its loops
+are sampled and the interpreter's loop does nothing more. A method whose
+count reaches 0 becomes hot, and both counts stop. Every Java thread
+holds the VM lock, so the counts take plain loads and stores. Nothing
+compiles yet: `Vm::jit_stats` counts the hot methods.
+
 ## Where the time goes
 
 `cargo test -p fastemu-jvm --release --test kernels -- --ignored
@@ -1477,6 +1506,9 @@ What natives and games can rely on:
   resume and stop, diagnostics.
 - `tests/nested_budget.rs` checks that a native that calls a short Java
   loop again and again reaches safepoints, where a pause parks it.
+- `tests/jit_counts.rs` checks when a method becomes hot: at its
+  thousandth call, from bytecode or from native code, once its loop ran
+  the safepoint budget out twice, and at its first call when eager.
 - `tests/timing.rs` measures how late sleeps and timed waits wake (run
   it with `--nocapture`) and how quickly an interrupt or a stop ends
   them.

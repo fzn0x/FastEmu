@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::budget::ClassBudget;
 use super::{ArrayType, Class, ClassId, ClassKind, Field, Method, MethodArena, MethodId, Selector};
 use crate::classfile::{ClassFile, access};
+use crate::jit::Counts;
 use crate::native::NativeClass;
 use crate::source::ClassSource;
 use crate::thread::ThreadId;
@@ -125,6 +126,8 @@ pub(crate) struct ClassTable {
     /// The eight primitive array classes, once loaded, by
     /// [`ArrayType`] in declaration order: a `newarray` names one.
     prim_arrays: [Option<ClassId>; 8],
+    /// The compiler's counts each new method starts with.
+    pub(super) jit_counts: Counts,
 }
 
 impl ClassTable {
@@ -150,7 +153,15 @@ impl ClassTable {
             budget: ClassBudget::new(max_class_bytes),
             arena: Arc::new(MethodArena::new()),
             prim_arrays: [None; 8],
+            jit_counts: Counts::default(),
         }
+    }
+
+    /// Sets the counts the methods linked from now on start with, which
+    /// tell the compiler when each is hot. A table starts with none, so
+    /// nothing counts.
+    pub(crate) fn set_jit_counts(&mut self, counts: Counts) {
+        self.jit_counts = counts;
     }
 
     /// Every method of the classes, by id.
