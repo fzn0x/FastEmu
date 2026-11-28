@@ -97,6 +97,9 @@ enum Timing {
     },
 }
 
+/// The variable that turns FastEmu's compiler off when it is `0`.
+const JIT_SWITCH: &str = "FASTEMU_JIT";
+
 /// One process of a measurement, and the index of its first game.
 struct Proc {
     command: Command,
@@ -384,6 +387,12 @@ impl<'a> Bench<'a> {
                 ));
             }
         }
+        if self.options.interpreted {
+            facts.push((
+                "FastEmu, interpreted".into(),
+                "the kernels again with compiling off, FASTEMU_JIT=0".into(),
+            ));
+        }
         facts.push((
             "Sampler".into(),
             format!(
@@ -484,8 +493,8 @@ impl<'a> Bench<'a> {
             end,
             wait_end: true,
         };
-        let me = side != Side::FastEmu;
-        let (procs, games, timing) = match work {
+        let me = !side.is_fastemu();
+        let (mut procs, games, timing) = match work {
             Work::Kernels => {
                 let seconds = KERNEL_LIMIT.as_secs_f64();
                 let proc = if me {
@@ -584,6 +593,17 @@ impl<'a> Bench<'a> {
                 )
             }
         };
+        // FastEmu compiles unless its side turns compiling off. The bench's
+        // own environment does not choose for it.
+        if side.is_fastemu() {
+            for proc in &mut procs {
+                if side == Side::FastEmuInterpreted {
+                    proc.command.env(JIT_SWITCH, "0");
+                } else {
+                    proc.command.env_remove(JIT_SWITCH);
+                }
+            }
+        }
         Plan {
             work: work.clone(),
             side,
@@ -1004,6 +1024,10 @@ pub fn run(options: &Options, built: &Built, root: &Path) -> Result<Report, Stri
             sides.extend(me.iter().copied());
             if !fastemu_first {
                 sides.push(Side::FastEmu);
+            }
+            if options.interpreted && *work == Work::Kernels {
+                let at = sides.iter().position(|&s| s == Side::FastEmu).unwrap_or(0);
+                sides.insert(at + 1, Side::FastEmuInterpreted);
             }
             let first_side = sides[0];
             if !options.fastemu_only {

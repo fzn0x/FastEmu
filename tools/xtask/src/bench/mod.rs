@@ -51,6 +51,9 @@ pub struct Options {
     pub me_no_headless_awt: bool,
     /// Adds rows of MicroEmulator capped at this frame rate.
     pub me_max_fps: Option<u32>,
+    /// Runs FastEmu's kernels a second time with compiling off,
+    /// `FASTEMU_JIT=0`, to compare compiled and interpreted code.
+    pub interpreted: bool,
     /// Measures FastEmu's app against J2ME Loader on an Android emulator
     /// instead: `--android`.
     pub android: Option<android::AndroidOptions>,
@@ -73,6 +76,7 @@ impl Options {
             me_jvm_args: Vec::new(),
             me_no_headless_awt: false,
             me_max_fps: None,
+            interpreted: false,
             android: None,
         };
         let mut android = false;
@@ -116,6 +120,7 @@ impl Options {
                             .ok_or_else(|| format!("bad frame rate {n}"))?,
                     );
                 }
+                "--interpreted" => options.interpreted = true,
                 "--android" => android = true,
                 "--fastemu-apk" => fastemu_apk = Some(value(arg)?.into()),
                 "--j2meloader-apk" => j2ml_apk = Some(value(arg)?.into()),
@@ -126,10 +131,14 @@ impl Options {
             }
         }
         if android {
-            if options.windows || options.fastemu_only || options.microemu.is_some() {
+            if options.windows
+                || options.fastemu_only
+                || options.microemu.is_some()
+                || options.interpreted
+            {
                 return Err(
                     "--android measures FastEmu's app against J2ME Loader: not with \
-                     --windows, --fastemu-only or --microemu"
+                     --windows, --fastemu-only, --microemu or --interpreted"
                         .into(),
                 );
             }
@@ -171,6 +180,9 @@ impl Options {
         }
         if options.windows && options.app.is_none() {
             return Err("--windows needs --app PATH, the desktop app to start".into());
+        }
+        if options.windows && options.interpreted {
+            return Err("--interpreted runs the kernels, so not --windows".into());
         }
         if options.windows && options.build_only {
             return Err("--build-only runs nothing, so not --windows".into());
@@ -311,6 +323,26 @@ mod tests {
         assert!(Options::parse(&args("--fastemu-only --runs 0"), out.clone()).is_err());
         assert!(Options::parse(&args("--fastemu-only --what"), out.clone()).is_err());
         assert!(Options::parse(&args("--fastemu-only --me-max-fps x"), out.clone()).is_err());
+        // --interpreted adds a run of the kernels, so not with the windows
+        // or Android, which run no kernels on FastEmu's VM in this process.
+        assert!(
+            Options::parse(&args("--microemu me --interpreted"), out.clone())
+                .unwrap()
+                .interpreted
+        );
+        assert!(
+            !Options::parse(&args("--microemu me"), out.clone())
+                .unwrap()
+                .interpreted
+        );
+        assert!(
+            Options::parse(
+                &args("--microemu me --windows --games g --app a.exe --interpreted"),
+                out.clone()
+            )
+            .is_err()
+        );
+        assert!(Options::parse(&args("--android --interpreted"), out.clone()).is_err());
         let o = Options::parse(
             &args(
                 "--microemu me --games g --runs 2 --out o --me-jvm-arg -XX:-BytecodeVerificationRemote \
