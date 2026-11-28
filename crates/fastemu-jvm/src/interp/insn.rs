@@ -36,6 +36,21 @@ impl IntOp {
         })
     }
 
+    /// The plain instruction of the operation.
+    pub(crate) fn insn(self) -> Insn {
+        match self {
+            IntOp::Add => Insn::Iadd,
+            IntOp::Sub => Insn::Isub,
+            IntOp::Mul => Insn::Imul,
+            IntOp::And => Insn::Iand,
+            IntOp::Or => Insn::Ior,
+            IntOp::Xor => Insn::Ixor,
+            IntOp::Shl => Insn::Ishl,
+            IntOp::Shr => Insn::Ishr,
+            IntOp::Ushr => Insn::Iushr,
+        }
+    }
+
     /// `a op b`, as the instruction computes it.
     #[inline]
     pub(crate) fn apply(self, a: i32, b: i32) -> i32 {
@@ -77,6 +92,17 @@ impl LongOp {
         })
     }
 
+    pub(crate) fn insn(self) -> Insn {
+        match self {
+            LongOp::Add => Insn::Ladd,
+            LongOp::Sub => Insn::Lsub,
+            LongOp::Mul => Insn::Lmul,
+            LongOp::And => Insn::Land,
+            LongOp::Or => Insn::Lor,
+            LongOp::Xor => Insn::Lxor,
+        }
+    }
+
     #[inline]
     pub(crate) fn apply(self, a: i64, b: i64) -> i64 {
         match self {
@@ -112,6 +138,23 @@ impl FloatOp {
             (Insn::Frem, false) | (Insn::Drem, true) => FloatOp::Rem,
             _ => return None,
         })
+    }
+
+    /// The plain instruction of the operation, the `double` one when
+    /// `double` is true.
+    pub(crate) fn insn(self, double: bool) -> Insn {
+        match (self, double) {
+            (FloatOp::Add, false) => Insn::Fadd,
+            (FloatOp::Sub, false) => Insn::Fsub,
+            (FloatOp::Mul, false) => Insn::Fmul,
+            (FloatOp::Div, false) => Insn::Fdiv,
+            (FloatOp::Rem, false) => Insn::Frem,
+            (FloatOp::Add, true) => Insn::Dadd,
+            (FloatOp::Sub, true) => Insn::Dsub,
+            (FloatOp::Mul, true) => Insn::Dmul,
+            (FloatOp::Div, true) => Insn::Ddiv,
+            (FloatOp::Rem, true) => Insn::Drem,
+        }
     }
 
     #[inline]
@@ -157,6 +200,16 @@ impl Cmp {
             Insn::Dcmpg => Cmp::DoubleG,
             _ => return None,
         })
+    }
+
+    pub(crate) fn insn(self) -> Insn {
+        match self {
+            Cmp::Long => Insn::Lcmp,
+            Cmp::FloatL => Insn::Fcmpl,
+            Cmp::FloatG => Insn::Fcmpg,
+            Cmp::DoubleL => Insn::Dcmpl,
+            Cmp::DoubleG => Insn::Dcmpg,
+        }
     }
 }
 
@@ -408,6 +461,32 @@ pub(crate) enum Insn {
     /// An instruction FastEmu does not run (`invokedynamic`, `ldc` of a
     /// method handle); executing it throws `IncompatibleClassChangeError`.
     Unsupported(u8),
+}
+
+impl Insn {
+    /// The instruction the class file has at this one's place. A fused
+    /// instruction stands in the place of the first of its sequence, so
+    /// that is the one it gives; the others are still behind it. Any other
+    /// instruction is its own. The type check reads code this way, as it
+    /// was before it fused.
+    pub(crate) fn plain(self) -> Insn {
+        match self {
+            Insn::ILoadConstOp(a, ..)
+            | Insn::ILoadLoadOp(a, ..)
+            | Insn::IfLocals(a, ..)
+            | Insn::IfLocalConst(a, ..) => Insn::ILoad(a),
+            Insn::OpIStore(op, _) => op.insn(),
+            Insn::IincGoto(a, k, _) => Insn::Iinc(a, k),
+            Insn::LLoadConstOp(a, ..) => Insn::LLoad(a),
+            Insn::OpLStore(op, _) => op.insn(),
+            Insn::FLoadConstOp(a, ..) => Insn::FLoad(a),
+            Insn::OpFStore(op, _) => op.insn(false),
+            Insn::DLoadConstOp(a, ..) => Insn::DLoad(a),
+            Insn::OpDStore(op, _) => op.insn(true),
+            Insn::CmpIf(cmp, ..) => cmp.insn(),
+            other => other,
+        }
+    }
 }
 
 /// A `tableswitch` or `lookupswitch`, with instruction-index targets.

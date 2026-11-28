@@ -699,6 +699,38 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_instruction_gives_back_the_first_of_its_sequence() {
+        use Insn as I;
+        let sequences: &[&[Insn]] = &[
+            &[I::ILoad(0), I::ILoad(1), I::IfIcmplt(0)],
+            &[I::ILoad(0), I::ILoad(1), I::Ishl],
+            &[I::ILoad(2), I::Iconst(5), I::IfIcmpge(0)],
+            &[I::ILoad(2), I::Iconst(5), I::Iushr],
+            &[I::LLoad(0), I::Lconst(3), I::Lxor],
+            &[I::FLoad(0), I::Fconst(2.0), I::Frem],
+            &[I::DLoad(0), I::Dconst(1.0), I::Ddiv],
+            &[I::Iinc(1, -1), I::Goto(0)],
+            &[I::Isub, I::IStore(3)],
+            &[I::Lmul, I::LStore(3)],
+            &[I::Fadd, I::FStore(3)],
+            &[I::Dsub, I::DStore(3)],
+            &[I::Lcmp, I::Ifle(0)],
+            &[I::Fcmpl, I::Ifeq(0)],
+            &[I::Fcmpg, I::Ifne(0)],
+            &[I::Dcmpl, I::Iflt(0)],
+            &[I::Dcmpg, I::Ifgt(0)],
+        ];
+        for &plain in sequences {
+            let mut code = plain.to_vec();
+            fuse(&mut code, &[], &[]);
+            assert_ne!(code[0], plain[0], "{plain:?} fuses");
+            let back: Vec<Insn> = code.iter().map(|i| i.plain()).collect();
+            assert_eq!(back, plain);
+        }
+        assert_eq!(I::Iadd.plain(), I::Iadd);
+    }
+
+    #[test]
     fn a_sequence_something_enters_in_the_middle_is_not_fused() {
         let code = [
             Insn::ILoad(0),

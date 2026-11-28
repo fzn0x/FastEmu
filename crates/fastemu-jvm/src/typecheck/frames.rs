@@ -45,7 +45,6 @@ impl Bounds<'_> {
 
 /// A decoded frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "the kind check reads the frames")]
 pub(super) struct Frame<'a> {
     /// The kinds of the first locals, one for each slot: a `long` is
     /// [`Slot::Long`] and then [`Slot::LongSecond`]. Every local after
@@ -57,7 +56,6 @@ pub(super) struct Frame<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code, reason = "the kind check reads the frames")]
 struct Span {
     start: u32,
     locals: u16,
@@ -74,7 +72,6 @@ pub(super) struct Frames {
     kinds: Vec<Slot>,
 }
 
-#[allow(dead_code, reason = "the kind check reads the frames")]
 impl Frames {
     /// How many frames there are.
     pub(super) fn len(&self) -> usize {
