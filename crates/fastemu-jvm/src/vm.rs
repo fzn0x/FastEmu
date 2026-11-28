@@ -498,6 +498,15 @@ impl Vm {
             this: this.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         });
+        // The first machine of the process maps the memory for compiled
+        // code and runs its self-test.
+        #[cfg(feature = "jit")]
+        if let Err(why) = crate::jit::code::arena() {
+            shared.log(
+                LogLevel::Warn,
+                format!("compiling to machine code is off: {why}; the interpreter runs everything"),
+            );
+        }
         Vm { shared }
     }
 

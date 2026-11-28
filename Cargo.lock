@@ -2223,6 +2223,7 @@ dependencies = [
  "encoding_rs",
  "fastemu-core",
  "jiff",
+ "libc",
  "parking_lot",
  "smallvec",
  "windows-sys 0.61.2",

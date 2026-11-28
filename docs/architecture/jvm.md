@@ -65,6 +65,7 @@ code must follow, and how to define a Java class in Rust.
 | `native` | `NativeClass`, the builder for classes defined in Rust. |
 | `vm` | `Vm`, `VmConfig`, the shared state. |
 | `limits` | `VmLimits`, the limits on what a game can make the VM use. |
+| `jit` | The compiler of hot methods, with the `jit` feature: Cranelift's settings for this machine, and the executable memory that the code of every machine of the process shares. Its `code` module, which maps that memory and runs its self-test, holds the compiler's only `unsafe` code outside its tests. |
 | `lang` | `java.lang` in Rust, and the helpers the other library modules share. |
 | `io` | `java.io` in Rust. |
 | `util` | `java.util` in Rust, with MIDP's `Timer` and `TimerTask`. |
@@ -1170,6 +1171,33 @@ and FastEmu's interpreter runs them.
 
 `typecheck::check_class` gives the verdict on each method of a parsed
 class file, decoding it as the interpreter would. Tools and tests use it.
+
+## Compiled code
+
+With the `jit` feature, on by default, hot methods will compile to
+machine code with Cranelift 0.137.1. FastEmu maps the memory for that
+code itself, in one arena for every machine of the process. The first
+machine reserves 256 MiB of address space, of which nothing is memory
+until code needs it, and hands out whole pages. Code is copied in while
+its pages are writable and not executable, and then they become
+executable and not writable until the code is freed. A freed chunk is
+made inaccessible before its pages are handed out again, except on
+macOS on Apple silicon, where the mapping never changes and the system
+keeps each thread from writing and running it at once.
+
+| System | Mapping |
+| --- | --- |
+| Windows | `VirtualAlloc` reserves and commits, `VirtualProtect` makes pages executable, `FlushInstructionCache` follows |
+| Linux and Android | `mmap` reserves, `mprotect` makes pages writable and then executable; on arm64 the caches are cleaned and invalidated by hand, as LLVM's `__clear_cache` does |
+| macOS on Apple silicon | one `mmap` with `MAP_JIT`; the thread that copies code in turns writing on for itself alone with `pthread_jit_write_protect_np`, and `sys_icache_invalidate` follows |
+| macOS on Intel | as Linux |
+
+The first machine also runs a self-test: Cranelift compiles `x + 1`,
+the arena loads it, and it must return 42 for 41. When Cranelift does
+not compile for the machine, or the system refuses a step, every machine
+of the process logs `compiling to machine code is off` with the reason,
+and the interpreter runs everything. A process under Windows' Arbitrary
+Code Guard, or a Linux with SELinux's `deny_execmem`, gets this.
 
 ## Where the time goes
 
