@@ -322,6 +322,14 @@ impl Machine {
         self.counts
     }
 
+    /// Whether the machine compiles methods: its mode is not
+    /// [`JitMode::Off`], from the configuration or because the system
+    /// refused compiling.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn compiles(&self) -> bool {
+        self.mode != JitMode::Off
+    }
+
     /// Marks `slot`'s method hot, the first time only. Neither count goes
     /// on once it is.
     fn mark_hot(&self, slot: &JitSlot, heat: Heat) -> bool {

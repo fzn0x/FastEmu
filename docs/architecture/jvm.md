@@ -337,7 +337,9 @@ objects. The heap sets a slot's view when it places an object there,
 clears it when a collection frees the object, and cuts the table with
 the slab. A body never moves or changes size once it is placed. Debug
 builds compare every live object with its view at each collection. A
-build without the `jit` feature keeps no views.
+machine that compiles nothing keeps no views: one with `FASTEMU_JIT=0`,
+one whose system refused compiling, and every machine of a build
+without the `jit` feature.
 
 The collector is a precise, non-moving mark and sweep. Its roots:
 

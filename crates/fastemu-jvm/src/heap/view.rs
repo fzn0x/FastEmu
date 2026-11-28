@@ -199,9 +199,13 @@ mod tests {
     const BOOLEANS: ClassId = ClassId(100);
 
     fn heap() -> Heap {
-        let mut heap = Heap::new(1 << 20);
-        heap.views.set_booleans(BOOLEANS);
-        heap
+        Heap::new(1 << 20).with_views(BOOLEANS)
+    }
+
+    impl Heap {
+        fn v(&self) -> &Views {
+            self.views.as_ref().expect("the heap keeps views")
+        }
     }
 
     /// One object of each kind of body, with two elements or fields, of
@@ -253,9 +257,9 @@ mod tests {
     /// Every slot's view describes what the slot holds, and the table is
     /// as long as the slab.
     fn assert_views_agree(heap: &Heap) {
-        assert_eq!(heap.views.table.len(), heap.objects.len());
+        assert_eq!(heap.v().table.len(), heap.objects.len());
         for (index, slot) in heap.objects.iter().enumerate() {
-            let view = heap.views.table[index];
+            let view = heap.v().table[index];
             let Some(obj) = slot else {
                 assert_eq!(view, ObjView::FREE, "slot {index} is free");
                 continue;
@@ -309,7 +313,7 @@ mod tests {
         assert_eq!(heap.objects.len(), 1);
         assert_views_agree(&heap);
         heap.collect(|_| {}, &mut HashMap::new());
-        assert!(heap.views.table.is_empty());
+        assert!(heap.v().table.is_empty());
     }
 
     #[test]
@@ -338,7 +342,7 @@ mod tests {
             for kind in kinds {
                 for index in [0, 1, u32::MAX] {
                     assert_eq!(
-                        heap.views.check(handle, kind, index),
+                        heap.v().check(handle, kind, index),
                         None,
                         "{handle} {kind:?}"
                     );
@@ -347,7 +351,7 @@ mod tests {
         }
         // The last object's slot is cut from the table once it is freed.
         heap.collect(|_| {}, &mut HashMap::new());
-        assert_eq!(heap.views.check(last.to_raw(), BodyKind::Refs, 0), None);
+        assert_eq!(heap.v().check(last.to_raw(), BodyKind::Refs, 0), None);
     }
 
     #[test]
@@ -365,7 +369,7 @@ mod tests {
         ));
         let empty = heap.alloc(HeapObject::new(ClassId(3), Body::Refs(Box::new([])), None));
         let booleans = heap.alloc(HeapObject::new(BOOLEANS, Body::Bytes(Box::new([1])), None));
-        let v = &heap.views;
+        let v = heap.v();
         for index in 0..3 {
             assert!(v.check(ints.to_raw(), BodyKind::Ints, index).is_some());
         }
@@ -406,10 +410,10 @@ mod tests {
         ));
         assert_eq!(new, old, "the freed slot is reused");
         // The old handle no longer passes as the array of longs it was.
-        assert_eq!(heap.views.check(old.to_raw(), BodyKind::Longs, 0), None);
-        assert_eq!(heap.views.check(old.to_raw(), BodyKind::Ints, 2), None);
+        assert_eq!(heap.v().check(old.to_raw(), BodyKind::Longs, 0), None);
+        assert_eq!(heap.v().check(old.to_raw(), BodyKind::Ints, 2), None);
         let view = heap
-            .views
+            .v()
             .check(old.to_raw(), BodyKind::Ints, 1)
             .expect("the new array");
         let Body::Ints(body) = &heap.get(new).body else {
@@ -454,25 +458,51 @@ mod tests {
         assert!((16 * 1000..=2 * 16 * 1000).contains(&bytes), "{bytes}");
     }
 
-    #[test]
-    fn a_machine_tells_boolean_arrays_from_byte_arrays() {
+    fn machine(mode: crate::JitMode) -> crate::Vm {
         use std::sync::Arc;
 
-        use crate::class::ArrayType;
-        use crate::{MemorySource, Vm, VmConfig};
+        use crate::{JitConfig, MemorySource, Vm, VmConfig};
 
-        let vm = Vm::new(
-            VmConfig::default(),
-            Arc::new(MemorySource::new()),
-            Vec::new(),
-        );
+        let config = VmConfig {
+            jit: JitConfig {
+                mode,
+                ..JitConfig::default()
+            },
+            ..VmConfig::default()
+        };
+        Vm::new(config, Arc::new(MemorySource::new()), Vec::new())
+    }
+
+    #[test]
+    fn a_machine_that_compiles_tells_boolean_arrays_from_byte_arrays() {
+        use crate::class::ArrayType;
+
+        let vm = machine(crate::JitMode::On);
+        if vm.jit_stats().mode == crate::JitMode::Off {
+            // This system refused compiling, and the machine keeps no views.
+            assert_eq!(vm.heap_stats().view_bytes, 0);
+            return;
+        }
         vm.attach("test", |ctx| {
             let booleans = ctx.new_array(ArrayType::Boolean, 4).expect("boolean[4]");
             let bytes = ctx.new_array(ArrayType::Byte, 4).expect("byte[4]");
-            let views = &ctx.state.heap.views;
+            let views = ctx.state.heap.v();
             let kind = |r: ObjRef| views.table[r.index()].kind();
             assert_eq!(kind(booleans), BodyKind::Booleans as u32);
             assert_eq!(kind(bytes), BodyKind::Bytes as u32);
         });
+        assert!(vm.heap_stats().view_bytes > 0);
+    }
+
+    #[test]
+    fn a_machine_that_compiles_nothing_keeps_no_views() {
+        use crate::class::ArrayType;
+
+        let vm = machine(crate::JitMode::Off);
+        vm.attach("test", |ctx| {
+            ctx.new_array(ArrayType::Boolean, 4).expect("boolean[4]");
+            assert!(ctx.state.heap.views.is_none());
+        });
+        assert_eq!(vm.heap_stats().view_bytes, 0);
     }
 }

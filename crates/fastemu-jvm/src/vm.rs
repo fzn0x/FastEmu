@@ -469,8 +469,13 @@ impl Vm {
         .collect();
         properties.extend(config.properties.iter().cloned());
         let heap = Heap::new(config.heap_bytes);
+        // Only a machine that compiles keeps views of its objects.
         #[cfg(feature = "jit")]
-        let heap = heap.with_boolean_arrays(classes.prim_array(crate::class::ArrayType::Boolean));
+        let heap = if jit.compiles() {
+            heap.with_views(classes.prim_array(crate::class::ArrayType::Boolean))
+        } else {
+            heap
+        };
         let state = VmState {
             classes,
             heap,

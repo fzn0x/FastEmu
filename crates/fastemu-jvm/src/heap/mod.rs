@@ -154,7 +154,7 @@ pub struct HeapStats {
     pub freed_objects: u64,
     /// Host bytes of the views compiled code reads objects through: 16
     /// for each slot the table of views has room for, beside the slots
-    /// themselves. 0 in a build without the compiler. Not counted in
+    /// themselves. 0 when the machine compiles nothing. Not counted in
     /// `used_bytes`, which counts as a phone would.
     pub view_bytes: usize,
 }
@@ -172,9 +172,10 @@ pub(crate) struct Heap {
     live: usize,
     collections: u64,
     freed: u64,
-    /// The view of each slot of `objects`, for compiled code.
+    /// The view of each slot of `objects`, for compiled code. None when
+    /// the machine compiles nothing, so that it pays nothing for them.
     #[cfg(feature = "jit")]
-    views: view::Views,
+    views: Option<view::Views>,
 }
 
 impl Heap {
@@ -193,15 +194,18 @@ impl Heap {
             collections: 0,
             freed: 0,
             #[cfg(feature = "jit")]
-            views: view::Views::default(),
+            views: None,
         }
     }
 
-    /// This heap, told the class of `boolean[]`, whose views compiled code
-    /// tells from those of `byte[]`. Set before the first allocation.
+    /// This heap with a view of each object for compiled code. `booleans`
+    /// is the class of `boolean[]`, whose views compiled code tells from
+    /// those of `byte[]`. Set before the first allocation.
     #[cfg(feature = "jit")]
-    pub(crate) fn with_boolean_arrays(mut self, class: ClassId) -> Self {
-        self.views.set_booleans(class);
+    pub(crate) fn with_views(mut self, booleans: ClassId) -> Self {
+        let mut views = view::Views::default();
+        views.set_booleans(booleans);
+        self.views = Some(views);
         self
     }
 
@@ -221,7 +225,7 @@ impl Heap {
             collections: self.collections,
             freed_objects: self.freed,
             #[cfg(feature = "jit")]
-            view_bytes: self.views.bytes(),
+            view_bytes: self.views.as_ref().map_or(0, view::Views::bytes),
             #[cfg(not(feature = "jit"))]
             view_bytes: 0,
         }
@@ -272,7 +276,7 @@ impl Heap {
             self.gc_requested = true;
         }
         #[cfg(feature = "jit")]
-        let view = self.views.of(&mut obj);
+        let view = self.views.as_ref().map(|views| views.of(&mut obj));
         let index = match self.free.pop() {
             Some(index) => {
                 let index = index as usize;
@@ -285,7 +289,9 @@ impl Heap {
             }
         };
         #[cfg(feature = "jit")]
-        self.views.set(index, view);
+        if let (Some(views), Some(view)) = (&mut self.views, view) {
+            views.set(index, view);
+        }
         ObjRef::from_index(index)
     }
 
@@ -441,7 +447,9 @@ impl Heap {
                 *slot = None;
                 self.free.push(index as u32);
                 #[cfg(feature = "jit")]
-                self.views.free(index);
+                if let Some(views) = &mut self.views {
+                    views.free(index);
+                }
                 freed += 1;
             } else {
                 // Only a payload can change size after allocation; fields
@@ -450,7 +458,9 @@ impl Heap {
                     obj.counted = obj.measure();
                 }
                 #[cfg(all(feature = "jit", debug_assertions))]
-                self.views.assert_agrees(index, obj);
+                if let Some(views) = &self.views {
+                    views.assert_agrees(index, obj);
+                }
                 used += obj.counted as usize;
                 live += 1;
             }
@@ -461,7 +471,9 @@ impl Heap {
             self.objects.pop();
         }
         #[cfg(feature = "jit")]
-        self.views.truncate(self.objects.len());
+        if let Some(views) = &mut self.views {
+            views.truncate(self.objects.len());
+        }
         // The slots past the shrunk slab are at the list's end. The rest
         // go highest first, so that allocation takes the lowest one.
         let len = self.objects.len() as u32;
