@@ -5,7 +5,7 @@
 //! Rust recursion happens only when native code calls back into Java.
 
 mod decode;
-mod exec;
+pub(crate) mod exec;
 mod flow;
 mod insn;
 mod resolve;

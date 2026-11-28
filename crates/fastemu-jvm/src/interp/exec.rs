@@ -5,6 +5,11 @@
 //! that can look at the frame from outside: a call, a collection, a wait,
 //! creating an exception (its stack trace reads the frame) or running a
 //! static initializer (which pushes frames above this one).
+//!
+//! Compiled code shares the interpreter's paths for what it does not do
+//! itself. [`invoke`], [`call`] and [`after_native`] make calls, and
+//! [`new_object`] and the array functions allocate. Both run the same
+//! Rust code, so they count, limit and throw the same way.
 
 use std::sync::atomic::Ordering;
 
@@ -199,7 +204,7 @@ fn instance_field(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<(usize
 
 /// `new`: resolves and initializes the class, and allocates the object.
 #[inline(never)]
-fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fault> {
+pub(crate) fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fault> {
     let cid = class_res(ctx, pool, index)?;
     if ctx.state.classes.init[cid.index()] != InitState::Done {
         initialize(ctx, cid)?;
@@ -218,7 +223,7 @@ fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fa
 
 /// `newarray`: an array of `n` primitives of type `atype`.
 #[inline(never)]
-fn new_prim_array(ctx: &mut Ctx<'_>, atype: u8, n: i32) -> Result<ObjRef, Fault> {
+pub(crate) fn new_prim_array(ctx: &mut Ctx<'_>, atype: u8, n: i32) -> Result<ObjRef, Fault> {
     if n < 0 {
         return Err(Fault::NegativeSize(n));
     }
@@ -232,7 +237,12 @@ fn new_prim_array(ctx: &mut Ctx<'_>, atype: u8, n: i32) -> Result<ObjRef, Fault>
 
 /// `anewarray`: an array of `n` references to the class of entry `index`.
 #[inline(never)]
-fn new_ref_array(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16, n: i32) -> Result<ObjRef, Fault> {
+pub(crate) fn new_ref_array(
+    ctx: &mut Ctx<'_>,
+    pool: &RtPool,
+    index: u16,
+    n: i32,
+) -> Result<ObjRef, Fault> {
     let elem = class_res(ctx, pool, index)?;
     if n < 0 {
         return Err(Fault::NegativeSize(n));
@@ -249,7 +259,7 @@ fn new_ref_array(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16, n: i32) -> Result
 /// `counts`.
 #[cold]
 #[inline(never)]
-fn new_multi_array(
+pub(crate) fn new_multi_array(
     ctx: &mut Ctx<'_>,
     pool: &RtPool,
     index: u16,
@@ -501,10 +511,54 @@ fn select<'vm>(
     }
 }
 
+/// Runs invoke instruction `insn` of frame `fi`, whose operand stack ends
+/// at `sp`: picks the method with [`select`] and calls it with [`call`].
+/// A method that pushes no frame, a native or an empty one, has run when
+/// this returns, and [`after_native`] has made the check after it.
+/// Returns whether a callee frame was pushed.
+///
+/// The frame is written back and the call counted in the thread's budget
+/// before this, by the interpreter's invoke instruction and by compiled
+/// code alike.
+#[inline]
+pub(crate) fn invoke(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    pool: &RtPool,
+    insn: Insn,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
+    let target = select(ctx, pool, insn, *sp)?;
+    let pushed = call(ctx, fi, target, sp)?;
+    if !pushed {
+        after_native(ctx, fi, *sp)?;
+    }
+    Ok(pushed)
+}
+
+/// The check after a native or an empty method returned into frame `fi`,
+/// whose operand stack now ends at `sp`: a collection the heap asked for,
+/// a stop or a pause runs now, at [`Ctx::safepoint_after_native`], which
+/// also judges what the native allocated.
+#[inline]
+pub(crate) fn after_native(ctx: &mut Ctx<'_>, fi: usize, sp: usize) -> JResult<()> {
+    if ctx.state.heap.gc_requested() || ctx.shared.is_stopping() || ctx.shared.is_paused() {
+        // The result is on the stack now, and the collection must see it.
+        ctx.thread.frames[fi].sp = sp as u32;
+        return safepoint_after_native(ctx);
+    }
+    Ok(())
+}
+
 /// Calls `m` with its arguments on top of frame `fi`'s operand stack.
 /// Returns whether a callee frame was pushed; for natives, runs them and
 /// leaves the result on the stack.
-fn call(ctx: &mut Ctx<'_>, fi: usize, m: &Method, sp: &mut usize) -> Result<bool, Fault> {
+pub(crate) fn call(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    m: &Method,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
     // The stack walk counted these arguments, so this holds for code that
     // passed it. A release build would wrap on a bug and run far off the
     // frame.
@@ -1426,26 +1480,9 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                     // Selecting can run a static initializer, and a call a
                     // native that calls Java, so after them the thread's
                     // budget is the one to count on.
-                    let target = match select(ctx, pool, *insn, sp) {
-                        Ok(m) => m,
-                        Err(f) => {
-                            budget = ctx.thread.budget;
-                            break Err(f);
-                        }
-                    };
-                    match call(ctx, fi, target, &mut sp) {
+                    match invoke(ctx, fi, pool, *insn, &mut sp) {
                         Ok(true) => break Ok(Flow::Call),
-                        Ok(false) => {
-                            if ctx.state.heap.gc_requested()
-                                || ctx.shared.is_stopping()
-                                || ctx.shared.is_paused()
-                            {
-                                budget = ctx.thread.budget;
-                                sync!();
-                                tri!(safepoint_after_native(ctx));
-                            }
-                            again!();
-                        }
+                        Ok(false) => again!(),
                         Err(f) => {
                             budget = ctx.thread.budget;
                             break Err(f);
