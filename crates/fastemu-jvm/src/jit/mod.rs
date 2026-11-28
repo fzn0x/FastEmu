@@ -244,6 +244,7 @@ fn count_down(left: &AtomicU32) -> bool {
 /// the machine may hold.
 #[cfg(feature = "jit")]
 struct Compiler {
+    mode: JitMode,
     isa: &'static cranelift_codegen::isa::OwnedTargetIsa,
     arena: &'static code::Arena,
     max_code_bytes: usize,
@@ -369,6 +370,7 @@ fn start(mode: JitMode, max_code_bytes: usize) -> Result<Option<Compiler>, Strin
     let arena = code::arena()?;
     let isa = isa::shared()?;
     Ok(Some(Compiler {
+        mode,
         isa,
         arena,
         max_code_bytes,
@@ -471,7 +473,10 @@ fn lower_method<'m>(
     };
     let kinds = check_kinds(&sig, &bytecode.attr, code, &bytecode.pool.cp)
         .map_err(|_| lower::Unfit::Refused)?;
-    let lowered = lower::lower(&**compiler.isa, code, &kinds)?;
+    // In eager mode every method compiles, so tests run as much compiled
+    // code as they can.
+    let gainful = compiler.mode == JitMode::On;
+    let lowered = lower::lower(&**compiler.isa, code, &kinds, gainful)?;
     Ok((lowered, code))
 }
 

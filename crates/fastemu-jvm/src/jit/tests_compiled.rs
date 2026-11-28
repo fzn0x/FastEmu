@@ -419,6 +419,18 @@ fn a_panic_in_a_helper_ends_only_its_own_game() {
 }
 
 #[test]
+fn a_method_with_no_loop_that_would_leave_stays_interpreted_when_hot() {
+    let vm = vm_with(JitMode::On, 2, None);
+    for _ in 0..3 {
+        assert!(call(&vm, "nullLoad", "()I", &[]).is_err());
+        call(&vm, "div", "(II)I", &[Value::Int(9), Value::Int(3)]).unwrap();
+    }
+    let stats = vm.jit_stats();
+    // `div` leaves only for a zero divisor, so it compiles.
+    assert_eq!((stats.compiled, stats.refused), (1, 1), "{stats:?}");
+}
+
+#[test]
 fn methods_compile_once_hot_and_not_before() {
     let vm = vm_with(JitMode::On, 3, None);
     for _ in 0..2 {

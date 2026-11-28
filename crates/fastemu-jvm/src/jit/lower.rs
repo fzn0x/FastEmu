@@ -143,8 +143,21 @@ enum Moved {
 
 /// Translates `code`, whose kinds `kinds` the type check proved, and
 /// compiles it for `isa`.
-pub(crate) fn lower(isa: &dyn TargetIsa, code: &Code, kinds: &Kinds) -> Result<Lowered, Unfit> {
+///
+/// With `gainful`, a method whose every path from its start leaves for
+/// the interpreter before it returns or loops is refused: the entry and
+/// the exit cost more than the few instructions between. Constructors and
+/// methods that call before anything else are such methods.
+pub(crate) fn lower(
+    isa: &dyn TargetIsa,
+    code: &Code,
+    kinds: &Kinds,
+    gainful: bool,
+) -> Result<Lowered, Unfit> {
     let headers = headers(code)?;
+    if gainful && !gains(code) {
+        return Err(Unfit::Refused);
+    }
     let mut sig = Signature::new(isa.default_call_conv());
     sig.params.push(AbiParam::new(isa.pointer_type()));
     sig.params.push(AbiParam::new(types::I32));
@@ -170,6 +183,114 @@ pub(crate) fn lower(isa: &dyn TargetIsa, code: &Code, kinds: &Kinds) -> Result<L
         code: compiled.code_buffer().to_vec(),
         headers,
     })
+}
+
+/// Whether compiled code leaves for the interpreter before `insn`, which
+/// is plain. The `_` arm of [`Lower::insn`] is these.
+fn leaves(insn: Insn) -> bool {
+    use Insn as I;
+    matches!(
+        insn,
+        I::LdcString(_)
+            | I::LdcClass(_)
+            | I::Iaload
+            | I::Laload
+            | I::Faload
+            | I::Daload
+            | I::Aaload
+            | I::Baload
+            | I::Caload
+            | I::Saload
+            | I::Iastore
+            | I::Lastore
+            | I::Fastore
+            | I::Dastore
+            | I::Aastore
+            | I::Bastore
+            | I::Castore
+            | I::Sastore
+            | I::GetStatic(_)
+            | I::PutStatic(_)
+            | I::GetField(_)
+            | I::PutField(_)
+            | I::InvokeVirtual(_)
+            | I::InvokeSpecial(_)
+            | I::InvokeStatic(_)
+            | I::InvokeInterface(_)
+            | I::New(_)
+            | I::NewArray(_)
+            | I::ANewArray(_)
+            | I::MultiANewArray(..)
+            | I::ArrayLength
+            | I::Athrow
+            | I::CheckCast(_)
+            | I::InstanceOf(_)
+            | I::MonitorEnter
+            | I::MonitorExit
+    )
+}
+
+/// Whether some path from the start of `code` returns or takes a backward
+/// branch before an instruction compiled code leaves at.
+fn gains(code: &Code) -> bool {
+    let n = code.insns.len();
+    let mut seen = vec![false; n];
+    let mut work = vec![0u32];
+    while let Some(i) = work.pop() {
+        let Some(slot) = seen.get_mut(i as usize) else {
+            continue;
+        };
+        if std::mem::replace(slot, true) {
+            continue;
+        }
+        let insn = code.insns[i as usize].plain();
+        if leaves(insn) {
+            continue;
+        }
+        let mut go = |t: u32| -> bool {
+            if t <= i {
+                return true;
+            }
+            work.push(t);
+            false
+        };
+        let found = match insn {
+            Insn::Return | Insn::Return1 | Insn::Return2 => true,
+            Insn::Goto(t) => go(t),
+            Insn::Ifeq(t)
+            | Insn::Ifne(t)
+            | Insn::Iflt(t)
+            | Insn::Ifge(t)
+            | Insn::Ifgt(t)
+            | Insn::Ifle(t)
+            | Insn::IfIcmpeq(t)
+            | Insn::IfIcmpne(t)
+            | Insn::IfIcmplt(t)
+            | Insn::IfIcmpge(t)
+            | Insn::IfIcmpgt(t)
+            | Insn::IfIcmple(t)
+            | Insn::IfAcmpeq(t)
+            | Insn::IfAcmpne(t)
+            | Insn::IfNull(t)
+            | Insn::IfNonNull(t) => go(t) || go(i + 1),
+            Insn::TableSwitch(s) | Insn::LookupSwitch(s) => match code.switches.get(s as usize) {
+                Some(
+                    Switch::Table {
+                        targets, default, ..
+                    }
+                    | Switch::Lookup {
+                        targets, default, ..
+                    },
+                ) => go(*default) || targets.iter().any(|&t| go(t)),
+                None => false,
+            },
+            _ => go(i + 1),
+        };
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 /// The targets of backward branches and switches, where the interpreter
