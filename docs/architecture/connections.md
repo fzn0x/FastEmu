@@ -379,6 +379,15 @@ no alarm having been set before.
   stubs of the javax.microedition classes in `tests/io_java/stubs`;
   without a JDK the tests print why and pass, unless
   `FASTEMU_REQUIRE_JAVA=1` is set.
+- Three probes of the security audit stay as guards of its fixes. The
+  runtime's connection classes, made with `new` instead of opened with
+  `Connector.open`, reach nothing under either policy (`io_http.rs`). A
+  certificate for another name is refused (`io_tls.rs`, on `[::1]`,
+  skipped on a host without it). A game's listener on every interface
+  reports the host's address and takes a connection there
+  (`io_socket.rs`); that address is this computer's own, so nothing
+  leaves it. A head that trickles in until the 60 s head timeout is
+  ignored by default; `--ignored` runs it.
 - Until the CLDC library has `java.io.DataInput` and `DataOutput`, the
   tests add stand-ins for both, so `Datagram` loads; the
   `openDataInputStream` case runs once `java.io.DataInputStream` exists

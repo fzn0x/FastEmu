@@ -314,6 +314,9 @@ the enumeration, as in the reference implementation.
   stores that survive a restart of the virtual machine, records added from
   several threads at once, other suites' stores, damaged files, the
   quota, the limit of 64 stores and a game that is made to wait for the
-  write budget, with a lower bound on the time and none above it.
+  write budget, with a lower bound on the time and none above it. One
+  more asserts the known limit that filling a store a record at a time
+  costs time by the square of its size: 32 records of 1 KiB wait about
+  a second under a small budget.
   Without a JDK they pass with a note, unless `FASTEMU_REQUIRE_JAVA=1`
   is set.
