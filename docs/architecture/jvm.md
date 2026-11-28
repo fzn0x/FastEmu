@@ -210,7 +210,10 @@ VM lock) and one wait queue, which works as a condition variable
   branches or calls (a safepoint) with a fair handoff of the lock. An
   exception that a handler catches counts as 16 of them, so a loop of
   nothing but throws and handlers, which has no branch and no call,
-  reaches a safepoint every 256 passes.
+  reaches a safepoint every 256 passes. The count is the thread's own:
+  Java that a native calls counts on from where its caller was, so a
+  native that calls a short loop again and again still reaches
+  safepoints.
 - Blocking operations wait on the wait queue, which releases the lock:
   `Thread.sleep`, `Object.wait`, `Thread.join`, a contended
   `monitorenter`, class initialization another thread is running,
@@ -1437,6 +1440,8 @@ What natives and games can rely on:
 - `tests/native_api.rs` covers this page's API: native classes extended
   by bytecode, threads, posted tasks, global roots, waiting, pause,
   resume and stop, diagnostics.
+- `tests/nested_budget.rs` checks that a native that calls a short Java
+  loop again and again reaches safepoints, where a pause parks it.
 - `tests/timing.rs` measures how late sleeps and timed waits wake (run
   it with `--nocapture`) and how quickly an interrupt or a stop ends
   them.
