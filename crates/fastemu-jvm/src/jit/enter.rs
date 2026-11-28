@@ -90,6 +90,12 @@ impl Compiled {
             slots: u32::from(max_locals) + u32::from(max_stack),
         }
     }
+
+    /// The entry of the loop that starts at instruction `insn`, if the
+    /// code has one.
+    pub(crate) fn loop_entry(&self, insn: u32) -> Option<u32> {
+        self.headers.binary_search(&insn).ok().map(|k| k as u32 + 1)
+    }
 }
 
 /// How compiled code ended, when it did not throw.

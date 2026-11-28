@@ -80,12 +80,33 @@ fn unsupported(op: u8) -> Fault {
     ))
 }
 
-/// The safepoint when the budget runs out on a backward branch or a call.
+/// The safepoint when the budget runs out on a call.
 #[cold]
 #[inline(never)]
 fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
     charge_loop(ctx);
     ctx.safepoint()
+}
+
+/// The safepoint when the budget runs out on a backward branch, with the
+/// frame at the branch's target. When the frame's method has compiled
+/// code for the loop there, it answers `Fault::Osr`, and `run` goes on in
+/// that code.
+#[cold]
+#[inline(never)]
+fn branch_safepoint(ctx: &mut Ctx<'_>) -> Result<(), Fault> {
+    charge_loop(ctx);
+    ctx.safepoint()?;
+    let shared: &VmShared = ctx.shared;
+    let frame = ctx.thread.frames.last().expect("the frame that branched");
+    let m = shared.methods.method(frame.method);
+    if m.jit
+        .compiled()
+        .is_some_and(|c| c.loop_entry(frame.pc).is_some())
+    {
+        return Err(Fault::Osr);
+    }
+    Ok(())
 }
 
 /// Charges the method of the frame that ran the budget out, which is how
@@ -105,6 +126,18 @@ fn charge_loop(ctx: &Ctx<'_>) {
 #[inline(never)]
 fn hot_by_calls(ctx: &Ctx<'_>, m: &Method) {
     jit::hot(ctx.shared, m, Heat::Calls);
+}
+
+/// Goes on in the compiled code of the loop the frame on top is at.
+#[cold]
+#[inline(never)]
+fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Flow, Fault> {
+    match jit::resume_loop(ctx) {
+        Ok(jit::Resumed::Returned(v)) => Ok(Flow::Return(v)),
+        // The frame is written back: go on with it.
+        Ok(jit::Resumed::Exited) => Ok(Flow::Call),
+        Err(t) => Err(Fault::Throw(t)),
+    }
 }
 
 #[cold]
@@ -727,7 +760,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                         budget = YIELD_INTERVAL;
                         pc = t;
                         sync!();
-                        tri!(safepoint(ctx));
+                        tri!(branch_safepoint(ctx));
                         again!();
                     }
                 }
@@ -1627,6 +1660,15 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
             }
         };
 
+        // A backward branch found its loop compiled.
+        let outcome = match outcome {
+            Err(Fault::Osr) => {
+                let resumed = resume_loop(ctx);
+                budget = ctx.thread.budget;
+                resumed
+            }
+            other => other,
+        };
         match outcome {
             // The call wrote the budget back with the frame.
             Ok(Flow::Call) => {}

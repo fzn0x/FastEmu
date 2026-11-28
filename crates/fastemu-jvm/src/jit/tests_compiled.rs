@@ -335,6 +335,24 @@ fn compiled_methods_answer_as_the_interpreter_does() {
     assert_eq!(interpreted.jit_stats().compiled, 0);
 }
 
+#[test]
+fn a_loop_entered_from_the_interpreter_finishes_in_compiled_code() {
+    // Calls never make `sum` hot; its loop does, at its second run of the
+    // budget, and the interpreter goes on in the compiled loop at the
+    // third.
+    let vm = vm_with(JitMode::On, 0, None);
+    let n = 100_000;
+    let got = call(&vm, "sum", "(I)I", &[Value::Int(n)]);
+    let want = (0..i64::from(n)).sum::<i64>() as i32;
+    assert_eq!(got, Ok(Value::Int(want)));
+    let stats = vm.jit_stats();
+    assert_eq!(
+        (stats.hot_by_loops, stats.compiled, stats.loops_entered),
+        (1, 1, 1),
+        "{stats:?}"
+    );
+}
+
 /// Waits until `vm`'s threads all wait, as a pause leaves them.
 fn parks(vm: &Vm) -> bool {
     let start = Instant::now();

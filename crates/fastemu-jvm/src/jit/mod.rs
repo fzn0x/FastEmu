@@ -22,7 +22,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::class::Method;
-use crate::ctx::{Ctx, JResult};
+use crate::ctx::{Ctx, JResult, Throw};
 use crate::interp::Fault;
 use crate::value::Value;
 use crate::vm::VmShared;
@@ -56,6 +56,13 @@ use enter::Outcome;
 pub(crate) use enter::Compiled;
 #[cfg(not(feature = "jit"))]
 pub(crate) enum Compiled {}
+
+#[cfg(not(feature = "jit"))]
+impl Compiled {
+    pub(crate) fn loop_entry(&self, _insn: u32) -> Option<u32> {
+        match *self {}
+    }
+}
 
 /// When a virtual machine compiles methods to machine code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +155,9 @@ pub struct JitStats {
     /// Times compiled code left a method for the interpreter, before an
     /// instruction it does not run.
     pub exits: u64,
+    /// Times the interpreter went on in the compiled code of a loop it was
+    /// running.
+    pub loops_entered: u64,
     /// Bytes of compiled code the machine holds, in whole pages.
     pub code_bytes: u64,
     /// Time spent compiling, in microseconds.
@@ -257,6 +267,7 @@ pub(crate) struct Machine {
     refused: AtomicU64,
     failed: AtomicU64,
     exits: AtomicU64,
+    loops_entered: AtomicU64,
     compile_nanos: AtomicU64,
 }
 
@@ -299,6 +310,7 @@ impl Machine {
             refused: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             exits: AtomicU64::new(0),
+            loops_entered: AtomicU64::new(0),
             compile_nanos: AtomicU64::new(0),
         };
         (machine, refused)
@@ -335,6 +347,7 @@ impl Machine {
             refused: get(&self.refused),
             failed: get(&self.failed),
             exits: get(&self.exits),
+            loops_entered: get(&self.loops_entered),
             code_bytes: self.code_bytes.load(Ordering::Relaxed) as u64,
             compile_micros: get(&self.compile_nanos) / 1000,
         }
@@ -557,6 +570,44 @@ pub(crate) fn invoke(
     _base: usize,
 ) -> JResult<Value> {
     match *code {}
+}
+
+/// How a loop entered from the interpreter ended. A build without the
+/// compiler enters none.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) enum Resumed {
+    /// The method returned this.
+    Returned(Value),
+    /// The method goes on in the interpreter, at the frame's `pc`.
+    Exited,
+}
+
+/// Goes on in the compiled code of the frame on top of the thread's
+/// stack, at the loop its `pc` is the header of, which
+/// [`Compiled::loop_entry`] has. The frame is written back.
+#[cfg(feature = "jit")]
+pub(crate) fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Resumed, Throw> {
+    let shared: &VmShared = ctx.shared;
+    let frame = ctx.thread.frames.last().expect("a frame runs");
+    let (bp, pc) = (frame.bp as usize, frame.pc);
+    let m = shared.methods.method(frame.method);
+    let code = m.jit.compiled().expect("the method is compiled");
+    let entry = code
+        .loop_entry(pc)
+        .expect("the frame is at a loop's header");
+    shared.jit.loops_entered.fetch_add(1, Ordering::Relaxed);
+    match enter::run(ctx, code, entry)? {
+        Outcome::Returned => Ok(Resumed::Returned(result(ctx, m, bp))),
+        Outcome::Exited => {
+            shared.jit.count_exit();
+            Ok(Resumed::Exited)
+        }
+    }
+}
+
+#[cfg(not(feature = "jit"))]
+pub(crate) fn resume_loop(_ctx: &mut Ctx<'_>) -> Result<Resumed, Throw> {
+    unreachable!("a build without the compiler has no compiled loops")
 }
 
 #[cfg(test)]
