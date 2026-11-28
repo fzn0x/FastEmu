@@ -31,6 +31,10 @@ pub enum Throw {
 /// The result of anything that can throw.
 pub type JResult<T> = Result<T, Throw>;
 
+/// The stack a thread the machine did not start, such as one that
+/// attaches, is taken to have below the point where it entered.
+const HOST_STACK: usize = 256 * 1024;
+
 /// A Java thread running with the VM lock held.
 ///
 /// Native methods get a `&mut Ctx` along with their arguments. Through it
@@ -53,6 +57,10 @@ pub struct Ctx<'vm> {
     pub(crate) baseline: usize,
     /// What the heap counted when this thread last gave up the VM lock.
     parked_used: usize,
+    /// The lowest address of the thread's own stack that Rust may reach,
+    /// as far as the machine knows it. Compiled code is entered only with
+    /// room above it ([`crate::jit::has_room`]).
+    pub(crate) stack_floor: usize,
 }
 
 impl<'vm> Ctx<'vm> {
@@ -76,6 +84,9 @@ impl<'vm> Ctx<'vm> {
             tid,
             baseline,
             parked_used: baseline,
+            // A stack the machine did not make, as an attached thread's,
+            // is taken to have this much left below where it entered.
+            stack_floor: crate::thread::stack_here().saturating_sub(HOST_STACK),
         }
     }
 

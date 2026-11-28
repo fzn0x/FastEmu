@@ -16,6 +16,8 @@
 mod payload;
 #[cfg(feature = "jit")]
 mod view;
+#[cfg(feature = "jit")]
+pub(crate) use view::{BodyKind, KIND_BITS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -196,6 +198,15 @@ impl Heap {
             #[cfg(feature = "jit")]
             views: None,
         }
+    }
+
+    /// The address of the table of views and how many it has, for
+    /// compiled code: 0 and 0 when the heap keeps none, which fails every
+    /// check. The table moves when it grows, so compiled code reads this
+    /// again after anything that can allocate.
+    #[cfg(feature = "jit")]
+    pub(crate) fn views_table(&self) -> (usize, u32) {
+        self.views.as_ref().map_or((0, 0), view::Views::table)
     }
 
     /// This heap with a view of each object for compiled code. `booleans`

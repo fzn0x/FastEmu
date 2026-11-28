@@ -109,6 +109,7 @@ fn branch_safepoint(ctx: &mut Ctx<'_>) -> Result<(), Fault> {
     if m.jit
         .compiled()
         .is_some_and(|c| c.loop_entry(frame.pc).is_some())
+        && jit::has_room(ctx)
     {
         return Err(Fault::Osr);
     }
@@ -122,7 +123,7 @@ fn charge_loop(ctx: &Ctx<'_>) {
     if let Some(frame) = ctx.thread.frames.last() {
         let m = shared.methods.method(frame.method);
         if m.jit.count_loop() {
-            jit::hot(shared, m, Heat::Loops);
+            jit::hot(ctx, m, Heat::Loops);
         }
     }
 }
@@ -131,7 +132,7 @@ fn charge_loop(ctx: &Ctx<'_>) {
 #[cold]
 #[inline(never)]
 fn hot_by_calls(ctx: &Ctx<'_>, m: &Method) {
-    jit::hot(ctx.shared, m, Heat::Calls);
+    jit::hot(ctx, m, Heat::Calls);
 }
 
 /// Goes on in the compiled code of the loop the frame on top is at.
@@ -142,7 +143,7 @@ fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Flow, Fault> {
         Ok(jit::Resumed::Returned(v)) => Ok(Flow::Return(v)),
         // The frame is written back: go on with it.
         Ok(jit::Resumed::Exited) => Ok(Flow::Call),
-        Err(t) => Err(Fault::Throw(t)),
+        Err(fault) => Err(fault),
     }
 }
 
@@ -1703,6 +1704,13 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
             Err(Fault::Osr) => {
                 let resumed = resume_loop(ctx);
                 budget = ctx.thread.budget;
+                if let Err(fault) = resumed {
+                    // Compiled code wrote the frame back at the
+                    // instruction that raised the fault, so it is not
+                    // written again from this loop's locals.
+                    throw_fault(ctx, base, fault, locals_mark)?;
+                    continue;
+                }
                 resumed
             }
             other => other,
@@ -1809,6 +1817,190 @@ fn throw_fault(ctx: &mut Ctx<'_>, base: usize, fault: Fault, locals_mark: usize)
             Ok(())
         }
     }
+}
+
+/// Runs instruction `insn` of frame `fi` for compiled code, as the run
+/// loop's arm for it does, through the same paths: resolution, class
+/// initialization, the heap's checks, allocation and its collections,
+/// monitors, calls. The frame is written back at the instruction, with
+/// its operand stack ending at `sp`. The results go to the slots, and
+/// `sp` past them. Returns whether a callee frame was pushed, which only
+/// a call does; the caller runs it.
+#[cfg(feature = "jit")]
+pub(crate) fn step(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    pool: &RtPool,
+    insn: Insn,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
+    match insn {
+        Insn::InvokeVirtual(_)
+        | Insn::InvokeSpecial(_)
+        | Insn::InvokeStatic(_)
+        | Insn::InvokeInterface(_) => return invoke(ctx, fi, pool, insn, sp),
+        Insn::GetStatic(i) | Insn::PutStatic(i) => {
+            let (class, index, wide) = match pool.cache[i as usize].get() {
+                Some(Resolved::Field(FieldRes::Static { class, index, wide })) => {
+                    (*class, *index, *wide)
+                }
+                _ => static_field(ctx, pool, i)?,
+            };
+            if ctx.state.classes.init[class.index()] != InitState::Done {
+                initialize(ctx, class)?;
+            }
+            let (index, width) = (index as usize, if wide { 2 } else { 1 });
+            let s = &mut ctx.thread.slots;
+            if matches!(insn, Insn::GetStatic(_)) {
+                s[*sp] = ctx.state.classes.statics[index];
+                if wide {
+                    s[*sp + 1] = Value::Void;
+                }
+                *sp += width;
+            } else {
+                *sp -= width;
+                ctx.state.classes.statics[index] = s[*sp];
+            }
+        }
+        Insn::GetField(i) | Insn::PutField(i) => {
+            let (slot, wide) = match pool.cache[i as usize].get() {
+                Some(Resolved::Field(FieldRes::Instance { slot, wide })) => (*slot as usize, *wide),
+                _ => instance_field(ctx, pool, i)?,
+            };
+            let width = if wide { 2 } else { 1 };
+            let s = &mut ctx.thread.slots;
+            if matches!(insn, Insn::GetField(_)) {
+                let Some(obj) = s[*sp - 1].obj() else {
+                    return Err(Fault::NullPointer);
+                };
+                let v = match &ctx.state.heap.get(obj).body {
+                    Body::Fields(f) => *f.get(slot).ok_or_else(wrong_field)?,
+                    _ => return Err(wrong_field()),
+                };
+                s[*sp - 1] = v;
+                if wide {
+                    s[*sp] = Value::Void;
+                }
+                *sp += width - 1;
+            } else {
+                let v = s[*sp - width];
+                let Some(obj) = s[*sp - width - 1].obj() else {
+                    return Err(Fault::NullPointer);
+                };
+                match &mut ctx.state.heap.get_mut(obj).body {
+                    Body::Fields(f) => *f.get_mut(slot).ok_or_else(wrong_field)? = v,
+                    _ => return Err(wrong_field()),
+                }
+                *sp -= width + 1;
+            }
+        }
+        Insn::Aastore => {
+            let s = &ctx.thread.slots;
+            let (value, index, arr) = (s[*sp - 1].obj(), s[*sp - 2].int(), s[*sp - 3].obj());
+            let Some(arr) = arr else {
+                return Err(Fault::NullPointer);
+            };
+            let st = &mut *ctx.state;
+            let len = st.heap.get(arr).body.array_len().unwrap_or(0);
+            if index < 0 || index as usize >= len {
+                return Err(Fault::ArrayIndex { index, len });
+            }
+            if let Some(v) = value {
+                let ClassKind::RefArray(elem) = st.classes.get(st.heap.class_of(arr)).kind else {
+                    return Err(wrong_array());
+                };
+                let vc = st.heap.class_of(v);
+                if vc != elem && !st.classes.is_assignable(vc, elem) {
+                    return Err(Fault::ArrayStore(vc));
+                }
+            }
+            match &mut st.heap.get_mut(arr).body {
+                Body::Refs(a) => a[index as usize] = value,
+                _ => return Err(wrong_array()),
+            }
+            *sp -= 3;
+        }
+        Insn::LdcString(i) => {
+            let r = match pool.cache[i as usize].get() {
+                Some(Resolved::String(r)) => *r,
+                _ => ldc_string(ctx, pool, i)?,
+            };
+            ctx.thread.slots[*sp] = Value::from(r);
+            *sp += 1;
+        }
+        Insn::LdcClass(i) => {
+            let mirror = ldc_class(ctx, pool, i)?;
+            ctx.thread.slots[*sp] = Value::from(mirror);
+            *sp += 1;
+        }
+        Insn::New(i) => {
+            let obj = new_object(ctx, pool, i)?;
+            ctx.thread.slots[*sp] = Value::from(obj);
+            *sp += 1;
+        }
+        Insn::NewArray(atype) => {
+            let n = ctx.thread.slots[*sp - 1].int();
+            let arr = new_prim_array(ctx, atype, n)?;
+            ctx.thread.slots[*sp - 1] = Value::from(arr);
+        }
+        Insn::ANewArray(i) => {
+            let n = ctx.thread.slots[*sp - 1].int();
+            let arr = new_ref_array(ctx, pool, i, n)?;
+            ctx.thread.slots[*sp - 1] = Value::from(arr);
+        }
+        Insn::MultiANewArray(i, dims) => {
+            let dims = dims as usize;
+            let counts: SmallVec<[i32; 4]> = ctx.thread.slots[*sp - dims..*sp]
+                .iter()
+                .map(|v| v.int())
+                .collect();
+            let arr = new_multi_array(ctx, pool, i, &counts)?;
+            *sp -= dims;
+            ctx.thread.slots[*sp] = Value::from(arr);
+            *sp += 1;
+        }
+        Insn::CheckCast(i) | Insn::InstanceOf(i) => {
+            let obj = ctx.thread.slots[*sp - 1].obj();
+            let is = match obj {
+                None => false,
+                Some(obj) => {
+                    let target = match pool.cache[i as usize].get() {
+                        Some(Resolved::Class(c)) => *c,
+                        _ => resolve_class(ctx, pool, i)?,
+                    };
+                    let oc = ctx.state.heap.class_of(obj);
+                    if oc == target || ctx.state.classes.is_assignable(oc, target) {
+                        true
+                    } else if matches!(insn, Insn::CheckCast(_)) {
+                        return Err(Fault::ClassCast {
+                            from: oc,
+                            to: target,
+                        });
+                    } else {
+                        false
+                    }
+                }
+            };
+            if matches!(insn, Insn::InstanceOf(_)) {
+                ctx.thread.slots[*sp - 1] = Value::Int(i32::from(is));
+            }
+        }
+        Insn::Athrow => {
+            let Some(e) = ctx.thread.slots[*sp - 1].obj() else {
+                return Err(Fault::NullPointer);
+            };
+            return Err(athrow(ctx, e));
+        }
+        Insn::MonitorEnter | Insn::MonitorExit => {
+            let Some(obj) = ctx.thread.slots[*sp - 1].obj() else {
+                return Err(Fault::NullPointer);
+            };
+            monitor(ctx, obj, matches!(insn, Insn::MonitorEnter))?;
+            *sp -= 1;
+        }
+        _ => unreachable!("compiled code runs no other instruction through the interpreter"),
+    }
+    Ok(false)
 }
 
 /// `fcmpl`/`fcmpg` and `dcmpl`/`dcmpg`: `nan` is the result when either

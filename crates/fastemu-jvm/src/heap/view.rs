@@ -47,7 +47,15 @@ pub(crate) enum BodyKind {
 
 /// The class bits of a view whose class id does not fit in them. No
 /// class compiled code compares with has this id.
-const NO_CLASS: u32 = (1 << 28) - 1;
+pub(crate) const NO_CLASS: u32 = (1 << 28) - 1;
+
+/// Where compiled code finds the parts of a view, and the size of one.
+pub(crate) const VIEW_DATA: i32 = std::mem::offset_of!(ObjView, data) as i32;
+pub(crate) const VIEW_LEN: i32 = std::mem::offset_of!(ObjView, len) as i32;
+pub(crate) const VIEW_META: i32 = std::mem::offset_of!(ObjView, meta) as i32;
+pub(crate) const VIEW_BYTES: i32 = size_of::<ObjView>() as i32;
+/// The bits of `meta` that hold the kind; the class is above them.
+pub(crate) const KIND_BITS: u32 = 4;
 
 /// What compiled code knows of one slot of the slab.
 ///
@@ -121,7 +129,7 @@ impl Views {
             // A Java array has at most `i32::MAX` elements. A length cut
             // here could only make the view shorter than its body.
             len: len as u32,
-            meta: kind as u32 | (obj.class.0.min(NO_CLASS) << 4),
+            meta: kind as u32 | (obj.class.0.min(NO_CLASS) << KIND_BITS),
         }
     }
 
@@ -145,6 +153,16 @@ impl Views {
     /// Cuts the table to the slab's `len` slots.
     pub(crate) fn truncate(&mut self, len: usize) {
         self.table.truncate(len);
+    }
+
+    /// The address of the first view, exposed for compiled code, and how
+    /// many views there are. The slab has fewer than 2^32 slots, since a
+    /// handle is a `u32`.
+    pub(crate) fn table(&self) -> (usize, u32) {
+        (
+            self.table.as_ptr().expose_provenance(),
+            self.table.len() as u32,
+        )
     }
 
     /// The host bytes the table takes.

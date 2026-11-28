@@ -22,9 +22,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::class::Method;
-use crate::ctx::{Ctx, JResult, Throw};
+use crate::ctx::{Ctx, JResult};
 use crate::interp::Fault;
 use crate::value::Value;
+#[cfg(feature = "jit")]
 use crate::vm::VmShared;
 
 // Mapping memory and running code in it takes foreign functions and raw
@@ -244,7 +245,6 @@ fn count_down(left: &AtomicU32) -> bool {
 /// the machine may hold.
 #[cfg(feature = "jit")]
 struct Compiler {
-    mode: JitMode,
     isa: &'static cranelift_codegen::isa::OwnedTargetIsa,
     arena: &'static code::Arena,
     max_code_bytes: usize,
@@ -378,7 +378,6 @@ fn start(mode: JitMode, max_code_bytes: usize) -> Result<Option<Compiler>, Strin
     let arena = code::arena()?;
     let isa = isa::shared()?;
     Ok(Some(Compiler {
-        mode,
         isa,
         arena,
         max_code_bytes,
@@ -387,25 +386,29 @@ fn start(mode: JitMode, max_code_bytes: usize) -> Result<Option<Compiler>, Strin
     }))
 }
 
-/// Notes that `m` became hot, and compiles it.
-pub(crate) fn hot(shared: &VmShared, m: &Method, heat: Heat) {
-    if shared.jit.mark_hot(&m.jit, heat) {
+/// Notes that `m` became hot, on the thread of `ctx`, and compiles it.
+pub(crate) fn hot(ctx: &Ctx<'_>, m: &Method, heat: Heat) {
+    if ctx.shared.jit.mark_hot(&m.jit, heat) {
         #[cfg(feature = "jit")]
-        compile(shared, m);
+        compile(ctx, m);
     }
 }
 
-/// Compiles `m`, which just became hot, and installs its code.
+/// Compiles `m`, which just became hot, and installs its code. The
+/// thread holds the VM lock, so what the code takes from the machine, the
+/// resolved entries of the pool and the classes initialized, stays as it
+/// is read.
 #[cfg(feature = "jit")]
-fn compile(shared: &VmShared, m: &Method) {
+fn compile(ctx: &Ctx<'_>, m: &Method) {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+    let shared = ctx.shared;
     let jit = &shared.jit;
     let Some(compiler) = &jit.compiler else {
         return;
     };
     let start = std::time::Instant::now();
-    let lowered = catch_unwind(AssertUnwindSafe(|| lower_method(compiler, m)));
+    let lowered = catch_unwind(AssertUnwindSafe(|| lower_method(compiler, m, ctx)));
     let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     jit.compile_nanos.fetch_add(nanos, Ordering::Relaxed);
     let (lowered, code) = match lowered {
@@ -464,6 +467,7 @@ fn compile(shared: &VmShared, m: &Method) {
 fn lower_method<'m>(
     compiler: &Compiler,
     m: &'m Method,
+    ctx: &Ctx<'_>,
 ) -> Result<(lower::Lowered, &'m crate::interp::Code), lower::Unfit> {
     use crate::class::MethodBody;
     use crate::typecheck::{Signature, check_kinds};
@@ -481,10 +485,11 @@ fn lower_method<'m>(
     };
     let kinds = check_kinds(&sig, &bytecode.attr, code, &bytecode.pool.cp)
         .map_err(|_| lower::Unfit::Refused)?;
-    // In eager mode every method compiles, so tests run as much compiled
-    // code as they can.
-    let gainful = compiler.mode == JitMode::On;
-    let lowered = lower::lower(&**compiler.isa, code, &kinds, gainful)?;
+    let machine = lower::Machine {
+        pool: &bytecode.pool,
+        state: &ctx.state,
+    };
+    let lowered = lower::lower(&**compiler.isa, code, &kinds, &machine)?;
     Ok((lowered, code))
 }
 
@@ -498,12 +503,26 @@ fn result(ctx: &Ctx<'_>, m: &Method, bp: usize) -> Value {
     }
 }
 
+/// The stack compiled code is entered with, at the least. Compiled code
+/// that calls a method goes through the interpreter's call path in Rust,
+/// and a compiled callee is entered from there, so each level of a
+/// compiled recursion takes some of the thread's own stack. With less left
+/// than this, the callee runs in the interpreter's loop, which takes no
+/// more stack for its own calls.
+const STACK_ROOM: usize = 128 * 1024;
+
+/// Whether this thread has the stack to enter compiled code.
+pub(crate) fn has_room(ctx: &Ctx<'_>) -> bool {
+    crate::thread::stack_here().saturating_sub(ctx.stack_floor) >= STACK_ROOM
+}
+
 /// The last step of the interpreter's call of `m`, which has compiled
 /// code `code`, once its frame is pushed with its arguments from
 /// `new_bp`: runs the code. Answers as the call does: `Ok(false)` when
 /// the method returned, with its result on the caller's stack and `sp`
-/// past it, as for a native; `Ok(true)` when it left for the interpreter,
-/// which goes on in its frame; an error with the frame still on top.
+/// past it, as for a native; `Ok(true)` when the interpreter goes on in
+/// its frame, because the code left it or the thread has not the stack
+/// to run it; an error with the frame still on top.
 #[cfg(feature = "jit")]
 pub(crate) fn call(
     ctx: &mut Ctx<'_>,
@@ -512,8 +531,11 @@ pub(crate) fn call(
     new_bp: usize,
     sp: &mut usize,
 ) -> Result<bool, Fault> {
+    if !has_room(ctx) {
+        return Ok(true);
+    }
     // As for a native: the heap is judged after the call, against what it
-    // held before it. Compiled code allocates nothing.
+    // held before it.
     ctx.baseline = ctx.state.heap.used();
     match enter::run(ctx, code, 0) {
         Ok(Outcome::Returned) => {
@@ -530,7 +552,7 @@ pub(crate) fn call(
             ctx.shared.jit.count_exit();
             Ok(true)
         }
-        Err(thrown) => Err(Fault::Throw(thrown)),
+        Err(fault) => Err(fault),
     }
 }
 
@@ -547,7 +569,8 @@ pub(crate) fn call(
 
 /// [`Ctx::invoke`]'s run of `m`, which has compiled code `code`, once its
 /// frame is pushed above `base` frames: runs the code, and the
-/// interpreter after it if the code leaves the method.
+/// interpreter after it if the code leaves the method or throws, so a
+/// handler of the method runs.
 #[cfg(feature = "jit")]
 pub(crate) fn invoke(
     ctx: &mut Ctx<'_>,
@@ -555,6 +578,9 @@ pub(crate) fn invoke(
     code: &Compiled,
     base: usize,
 ) -> JResult<Value> {
+    if !has_room(ctx) {
+        return crate::interp::resume(ctx, base);
+    }
     match enter::run(ctx, code, 0) {
         Ok(Outcome::Returned) => {
             let frame = ctx.thread.frames.pop().expect("the compiled frame");
@@ -568,9 +594,9 @@ pub(crate) fn invoke(
             ctx.shared.jit.count_exit();
             crate::interp::resume(ctx, base)
         }
-        Err(thrown) => {
-            ctx.thread.frames.truncate(base);
-            Err(thrown)
+        Err(fault) => {
+            ctx.thread.pending = Some(Box::new(fault));
+            crate::interp::resume(ctx, base)
         }
     }
 }
@@ -599,7 +625,7 @@ pub(crate) enum Resumed {
 /// stack, at the loop its `pc` is the header of, which
 /// [`Compiled::loop_entry`] has. The frame is written back.
 #[cfg(feature = "jit")]
-pub(crate) fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Resumed, Throw> {
+pub(crate) fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Resumed, Fault> {
     let shared: &VmShared = ctx.shared;
     let frame = ctx.thread.frames.last().expect("a frame runs");
     let (bp, pc) = (frame.bp as usize, frame.pc);
@@ -619,7 +645,7 @@ pub(crate) fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Resumed, Throw> {
 }
 
 #[cfg(not(feature = "jit"))]
-pub(crate) fn resume_loop(_ctx: &mut Ctx<'_>) -> Result<Resumed, Throw> {
+pub(crate) fn resume_loop(_ctx: &mut Ctx<'_>) -> Result<Resumed, Fault> {
     unreachable!("a build without the compiler has no compiled loops")
 }
 

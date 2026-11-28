@@ -14,6 +14,8 @@ mod resolve;
 pub(crate) use decode::decode;
 pub(crate) use exec::resume;
 pub(crate) use insn::{Code, Handler, Insn, Switch};
+#[cfg(feature = "jit")]
+pub(crate) use resolve::FieldRes;
 pub(crate) use resolve::Resolved;
 
 use crate::class::{ClassId, Method};

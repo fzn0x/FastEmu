@@ -65,7 +65,7 @@ impl Ctx<'_> {
         match &method.body {
             MethodBody::Bytecode(_) => {
                 if method.jit.count_call() {
-                    crate::jit::hot(self.shared, method, Heat::Calls);
+                    crate::jit::hot(self, method, Heat::Calls);
                 }
                 let base = self.thread.frames.len();
                 if let Err(fault) = interp::push_frame(self, method, top) {
