@@ -630,6 +630,7 @@ mod tests {
             code,
             handlers: Vec::new(),
             lines: Vec::new(),
+            stack_map: crate::classfile::StackMap::None,
         }
     }
 

@@ -894,7 +894,7 @@ machine:
 | the instance slots a subclass copies | 16 each, inherited ones included |
 | a string constant of a static field | 16 and 2 per character, once however many fields name it |
 | a method | 216 and the lengths of its name and descriptor |
-| a method with code, besides | 184, 21 per byte of code, 24 per exception handler, 4 per line number |
+| a method with code, besides | 208, 21 per byte of code, 24 per exception handler, 4 per line number, 1 per byte of its stack map |
 | an entry of a method table | 32: the superclass's entries, a slot for each method a subclass could override, and the methods of interfaces the superclass does not implement |
 | an interface the class names | 16 each time it names it, for the name it holds until it links |
 | a class on its lists of superclasses, itself included, and of all its interfaces | 4 each, so a chain of interfaces loaded from its root takes memory by the square of its length |
@@ -905,7 +905,8 @@ bytes and its offset 4, and the shortest instruction is one byte. Real
 code has two or three bytes to an instruction, so the model counts about
 twice what real code takes. The code of every method is counted when the
 class links, whether the method ever runs, so the interpreter needs no
-hook.
+hook. A method keeps the bytes of its stack map as the class file has
+them, for the type check. Code with two map attributes keeps neither.
 
 The estimate is not exact. Methods that all have names of their own fill
 the table of selectors fastest, and a set of classes of 60000 such
