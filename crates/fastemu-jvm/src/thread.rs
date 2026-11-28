@@ -16,6 +16,9 @@ use crate::vm::{VmShared, VmState};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThreadId(pub(crate) u32);
 
+/// Backward branches and calls between safepoints.
+pub(crate) const YIELD_INTERVAL: u32 = 4096;
+
 /// One activation on a thread's stack.
 pub(crate) struct Frame {
     pub(crate) method: MethodId,
@@ -46,6 +49,11 @@ pub(crate) struct ThreadStack {
     /// The most slots the thread may have ([`crate::VmLimits::max_stack_slots`]);
     /// `slots`, and the buffer that holds it, never grow past it.
     pub(crate) max_slots: usize,
+    /// Backward branches and calls left before the next safepoint, from 1
+    /// to [`YIELD_INTERVAL`]. The interpreter keeps it in a local while it
+    /// runs a frame and writes it back with the frame, so a run nested in
+    /// a native counts on from where its caller was.
+    pub(crate) budget: u32,
 }
 
 /// A frame asked for more slots than the thread may have.
@@ -61,6 +69,7 @@ impl ThreadStack {
             native_depth: 0,
             max_native_depth,
             max_slots,
+            budget: YIELD_INTERVAL,
         }
     }
 
@@ -73,6 +82,7 @@ impl ThreadStack {
             native_depth: 0,
             max_native_depth: 0,
             max_slots: 0,
+            budget: YIELD_INTERVAL,
         }
     }
 

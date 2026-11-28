@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::{Ctx, JResult, Throw};
 use crate::class::{ClassId, Method, MethodBody};
 use crate::interp;
+use crate::jit::Heat;
 use crate::thread::Frame;
 use crate::value::{ObjRef, Value};
 use crate::vm::Diagnostic;
@@ -63,13 +64,19 @@ impl Ctx<'_> {
         }
         match &method.body {
             MethodBody::Bytecode(_) => {
+                if method.jit.count_call() {
+                    crate::jit::hot(self.shared, method, Heat::Calls);
+                }
                 let base = self.thread.frames.len();
                 if let Err(fault) = interp::push_frame(self, method, top) {
                     return Err(fault.into_throw(self));
                 }
                 self.thread.native_depth += 1;
                 let result = match self.enter_synchronized(method, args) {
-                    Ok(()) => interp::run(self, base),
+                    Ok(()) => match method.jit.compiled() {
+                        Some(code) => crate::jit::invoke(self, method, code, base),
+                        None => interp::run(self, base),
+                    },
                     Err(e) => {
                         self.thread.frames.truncate(base);
                         Err(e)

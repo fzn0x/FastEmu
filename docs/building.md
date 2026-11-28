@@ -29,6 +29,24 @@ CI and the release builds use the same release.
 | `gpui_android`   | GPUI's Android backend                        |
 | `xtask`          | Repository tasks, run as `cargo xtask`        |
 
+`fastemu-jvm` has one feature, `jit`, on by default: the compiler of hot
+methods, built on Cranelift. `cargo test -p fastemu-jvm
+--no-default-features` builds and tests the virtual machine with the
+interpreter alone. What the compiler costs a release build on Windows, on
+the development machine, built clean with `cargo build --release -p
+fastemu -p xtask`:
+
+| | With `jit` | Without |
+| --- | ---: | ---: |
+| `fastemu.exe` | 26.5 MB | 21.2 MB |
+| `xtask.exe` | 19.1 MB | 13.8 MB |
+| Clean build | 157 s | 164 s |
+
+The release profile builds `cranelift-codegen` in 16 codegen units, so it
+adds about nothing to a clean build: in one unit, as every other crate is
+built, it alone took 110 s and the build 288 s. `FASTEMU_JIT=0` turns
+compiling off in a build that has it.
+
 ## Windows
 
 Install Visual Studio Build Tools with the C++ workload and the Windows

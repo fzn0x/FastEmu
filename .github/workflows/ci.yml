@@ -109,9 +109,53 @@ jobs:
       - name: Stubs
         shell: bash
         run: cargo xtask stubs
-      - name: Test
+      # The tests run interpreted, and then the virtual machine's, MIDP's
+      # and the conformance tests again with every method compiled at its
+      # first call, where the type check lets it. A method that passes the
+      # check and does not compile fails the run.
+      - name: Test, interpreted
         shell: bash
         run: cargo test $EMULATOR_CRATES --locked
+        env:
+          FASTEMU_JIT: "0"
+      - name: Test, compiled
+        shell: bash
+        run: cargo test -p fastemu-jvm -p fastemu-midp --locked
+        env:
+          FASTEMU_JIT: eager
+          FASTEMU_JIT_STRICT: "1"
+
+  # Compiled code on arm64: Cranelift's arm64 code and the cache
+  # maintenance it needs, which no other job runs. The tests run as the
+  # apps do, with hot methods compiled, and with every method compiled.
+  test-arm:
+    name: Test (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    env:
+      FASTEMU_REQUIRE_JAVA: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/linux-deps
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Stubs
+        shell: bash
+        run: cargo xtask stubs
+      - name: Test
+        shell: bash
+        run: cargo test -p fastemu-jvm -p fastemu-midp --locked
+      - name: Test, compiled
+        shell: bash
+        run: cargo test -p fastemu-jvm -p fastemu-midp --locked
+        env:
+          FASTEMU_JIT: eager
+          FASTEMU_JIT_STRICT: "1"
 
   # The GPUI desktop app builds, and the tests of the apps' crates pass, on
   # every system it ships for. The runner's tests compile a probe MIDlet.

@@ -39,7 +39,11 @@ impl Hasher for HandleHasher {
 /// reachable from a garbage collection root; see the rooting rules in
 /// `docs/architecture/jvm.md`. A handle is meaningful only to the virtual
 /// machine that made it.
+///
+/// Its layout is fixed, for compiled code: a handle is the `u32` of its
+/// index plus one, and `Option<ObjRef>` is that `u32` with 0 for `None`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct ObjRef(NonZeroU32);
 
 impl ObjRef {
@@ -73,24 +77,31 @@ impl fmt::Debug for ObjRef {
 ///
 /// `boolean`, `byte`, `char` and `short` are carried as [`Value::Int`], as
 /// the JVM does.
+///
+/// Its layout is fixed, so compiled code can read and write slots, fields
+/// and statics in place. A value is 16 bytes. Its first byte is the tag,
+/// the number each variant is given below. An `int`, a `float`, a
+/// reference or a return address is at byte 4, a `long` or a `double` at
+/// byte 8. The rest is padding, which nothing reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
 pub enum Value {
     /// No value: the second slot of a `long` or `double`, an unset local,
     /// or the result of a `void` method.
     #[default]
-    Void,
+    Void = 0,
     /// An `int`, or a `boolean`, `byte`, `char` or `short`.
-    Int(i32),
+    Int(i32) = 1,
     /// A `long`.
-    Long(i64),
+    Long(i64) = 2,
     /// A `float`.
-    Float(f32),
+    Float(f32) = 3,
     /// A `double`.
-    Double(f64),
+    Double(f64) = 4,
     /// A reference, `None` for `null`.
-    Ref(Option<ObjRef>),
+    Ref(Option<ObjRef>) = 5,
     /// A `jsr` return address: the instruction index to continue at.
-    RetAddr(u32),
+    RetAddr(u32) = 6,
 }
 
 impl Value {
@@ -258,8 +269,16 @@ mod tests {
     }
 
     #[test]
-    fn values_stay_small() {
-        assert_eq!(std::mem::size_of::<Value>(), 16);
+    fn values_and_handles_keep_their_size_and_alignment() {
+        use std::mem::{align_of, size_of};
+        // The tag and payload bytes themselves are checked where unsafe
+        // code may read them, in the compiler's tests.
+        assert_eq!((size_of::<Value>(), align_of::<Value>()), (16, 8));
+        assert_eq!((size_of::<ObjRef>(), align_of::<ObjRef>()), (4, 4));
+        assert_eq!(
+            (size_of::<Option<ObjRef>>(), align_of::<Option<ObjRef>>()),
+            (4, 4)
+        );
     }
 
     #[test]

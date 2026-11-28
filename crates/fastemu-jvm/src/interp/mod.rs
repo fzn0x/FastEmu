@@ -39,6 +39,9 @@ pub(crate) enum Fault {
     StackOverflow,
     /// Another VM error: the exception class and its message.
     Error(&'static str, String),
+    /// Not an exception: a backward branch goes to a loop that has
+    /// compiled code, and `run` goes on in it.
+    Osr,
 }
 
 impl From<Throw> for Fault {
@@ -79,6 +82,7 @@ impl Fault {
             }
             Fault::StackOverflow => ctx.new_exception("java/lang/StackOverflowError", None),
             Fault::Error(class, message) => ctx.new_exception(class, Some(&message)),
+            Fault::Osr => unreachable!("run goes on in compiled code first"),
         }
     }
 }

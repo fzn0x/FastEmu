@@ -11,6 +11,7 @@ use super::{
 };
 use crate::classfile::{ClassFile, CodeAttr, Constant, ConstantPool, access};
 use crate::descriptor::{Kind, is_field_descriptor, kind_of, method_shape};
+use crate::jit::JitSlot;
 use crate::native::{NativeClass, NativeFn};
 use crate::value::Value;
 
@@ -410,6 +411,7 @@ impl ClassTable {
                 ret,
                 body,
                 source_file: def.source_file.clone(),
+                jit: JitSlot::new(self.jit_counts),
             }));
         }
 

@@ -113,11 +113,20 @@ Version 2.0, at the user's choice.
 ## Libraries
 
 FastEmu's Rust crates link libraries from crates.io under permissive
-licenses (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode) and, for a few, the
-Mozilla Public License 2.0. Their names, versions and licenses are in
-`Cargo.lock`, and each crate's own license file is in its source.
-Continuous integration checks the license of every one against
-[deny.toml](deny.toml).
+licenses (MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD, ISC,
+Zlib, Unicode) and, for a few, the Mozilla Public License 2.0. Their
+names, versions and licenses are in `Cargo.lock`, and each crate's own
+license file is in its source. Continuous integration checks the license
+of every one against [deny.toml](deny.toml).
+
+The virtual machine compiles hot game methods to machine code with
+Cranelift 0.137.1, <https://github.com/bytecodealliance/wasmtime/tree/main/cranelift>,
+its register allocator regalloc2 and the crates they bring: the
+`cranelift-*` crates, `regalloc2`, `target-lexicon` and
+`wasmtime-internal-core`, all by the Bytecode Alliance. They are under
+the Apache License, Version 2.0, with the LLVM exception:
+<https://github.com/bytecodealliance/wasmtime/blob/main/LICENSE>. None
+of them ships a notice file.
 
 The apps are built on [GPUI](https://github.com/zed-industries/zed), the
 UI framework of the Zed editor. The `gpui` crate is under the Apache License, Version 2.0:

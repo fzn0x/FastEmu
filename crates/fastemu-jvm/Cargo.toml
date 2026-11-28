@@ -9,6 +9,17 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+default = ["jit"]
+# Compiles hot methods to machine code with Cranelift. Without it, or where
+# the system refuses executable memory, the interpreter runs everything.
+jit = [
+  "dep:cranelift-codegen",
+  "dep:cranelift-frontend",
+  "dep:cranelift-native",
+  "dep:libc",
+]
+
 [dependencies]
 # The host's time zone for Calendar and TimeZone.getDefault: its rules
 # from /usr/share/zoneinfo, Android's tzdata or, on Windows, a bundled
@@ -26,15 +37,36 @@ fastemu-core.workspace = true
 encoding_rs = "0.8"
 parking_lot = "0.12"
 smallvec = "1"
+# The compiler of hot methods (the `jit` feature): Cranelift, pinned to
+# one release, which builds only the code generator of the target it is
+# built for. FastEmu maps the executable memory itself, so neither
+# `cranelift-jit` nor `cranelift-module` is needed. A newer release comes
+# in a change of its own, once it is two weeks old.
+cranelift-codegen = { version = "=0.137.1", default-features = false, features = [
+  "std",
+  "host-arch",
+], optional = true }
+cranelift-frontend = { version = "=0.137.1", optional = true }
+cranelift-native = { version = "=0.137.1", optional = true }
 
 # High-resolution waitable timers, so sleeps and timed waits do not wake
-# on the 15.6 ms system tick.
+# on the 15.6 ms system tick, and the memory calls of compiled code:
+# reserving, committing and protecting pages, the page size and the
+# instruction cache.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Memory",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
+
+# mmap and mprotect for compiled code, and on macOS the per-thread write
+# switch of `MAP_JIT` memory. The version the lockfile already has.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.186", optional = true }
 
 [lints]
 workspace = true

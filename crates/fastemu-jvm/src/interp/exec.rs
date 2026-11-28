@@ -17,14 +17,14 @@ use crate::class::{ArrayType, ClassId, ClassKind, InitState, Method, MethodBody,
 use crate::ctx::{Ctx, JResult, Throw};
 use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
+use crate::jit::{self, Heat};
 use crate::lang;
+use crate::thread::YIELD_INTERVAL;
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
 
-/// Backward branches and calls between safepoints.
-const YIELD_INTERVAL: u32 = 4096;
-
-/// What one exception transfer to a handler costs of that budget, so that
+/// What one exception transfer to a handler costs of the safepoint budget
+/// ([`crate::thread::ThreadStack::budget`]), so that
 /// a safepoint comes every 256 of them. A loop of nothing but throws and
 /// handlers has no backward branch and no call to count, and each pass
 /// may make an exception with a stack trace of up to 4 KiB.
@@ -80,10 +80,64 @@ fn unsupported(op: u8) -> Fault {
     ))
 }
 
+/// The safepoint when the budget runs out on a call.
 #[cold]
 #[inline(never)]
 fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
+    charge_loop(ctx);
     ctx.safepoint()
+}
+
+/// The safepoint when the budget runs out on a backward branch, with the
+/// frame at the branch's target. When the frame's method has compiled
+/// code for the loop there, it answers `Fault::Osr`, and `run` goes on in
+/// that code.
+#[cold]
+#[inline(never)]
+fn branch_safepoint(ctx: &mut Ctx<'_>) -> Result<(), Fault> {
+    charge_loop(ctx);
+    ctx.safepoint()?;
+    let shared: &VmShared = ctx.shared;
+    let frame = ctx.thread.frames.last().expect("the frame that branched");
+    let m = shared.methods.method(frame.method);
+    if m.jit
+        .compiled()
+        .is_some_and(|c| c.loop_entry(frame.pc).is_some())
+    {
+        return Err(Fault::Osr);
+    }
+    Ok(())
+}
+
+/// Charges the method of the frame that ran the budget out, which is how
+/// the compiler finds the methods whose loops are hot.
+fn charge_loop(ctx: &Ctx<'_>) {
+    let shared: &VmShared = ctx.shared;
+    if let Some(frame) = ctx.thread.frames.last() {
+        let m = shared.methods.method(frame.method);
+        if m.jit.count_loop() {
+            jit::hot(shared, m, Heat::Loops);
+        }
+    }
+}
+
+/// The call that made `m` hot.
+#[cold]
+#[inline(never)]
+fn hot_by_calls(ctx: &Ctx<'_>, m: &Method) {
+    jit::hot(ctx.shared, m, Heat::Calls);
+}
+
+/// Goes on in the compiled code of the loop the frame on top is at.
+#[cold]
+#[inline(never)]
+fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Flow, Fault> {
+    match jit::resume_loop(ctx) {
+        Ok(jit::Resumed::Returned(v)) => Ok(Flow::Return(v)),
+        // The frame is written back: go on with it.
+        Ok(jit::Resumed::Exited) => Ok(Flow::Call),
+        Err(t) => Err(Fault::Throw(t)),
+    }
 }
 
 #[cold]
@@ -462,6 +516,9 @@ fn call(ctx: &mut Ctx<'_>, fi: usize, m: &Method, sp: &mut usize) -> Result<bool
     };
     match &m.body {
         MethodBody::Bytecode(_) => {
+            if m.jit.count_call() {
+                hot_by_calls(ctx, m);
+            }
             ctx.thread.frames[fi].sp = new_bp as u32;
             if let Err(f) = push_frame(ctx, m, new_bp) {
                 ctx.thread.frames[fi].sp = *sp as u32;
@@ -469,6 +526,9 @@ fn call(ctx: &mut Ctx<'_>, fi: usize, m: &Method, sp: &mut usize) -> Result<bool
             }
             if m.is_synchronized() {
                 enter_synchronized(ctx, fi, m, new_bp, *sp)?;
+            }
+            if let Some(code) = m.jit.compiled() {
+                return jit::call(ctx, m, code, new_bp, sp);
             }
             Ok(true)
         }
@@ -631,11 +691,16 @@ fn catch_class(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Option<ClassId> 
 /// rooted as native locals while it runs (exceptions it creates, results
 /// of static initializers) are dropped again once they are on a frame or
 /// returned; the caller roots what this returns.
+///
+/// The thread's safepoint budget is counted in a local while a frame runs.
+/// It goes back to the thread with the frame's state (`sync!`), before
+/// anything that can run Java in a nested run, and is read again after it
+/// (`again!`), so every run on a thread counts on one budget.
 pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
-    let mut budget = YIELD_INTERVAL;
     let locals_mark = ctx.thread.locals.len();
     loop {
         let fi = ctx.thread.frames.len() - 1;
+        let mut budget = ctx.thread.budget;
         // The frame's method is borrowed from the machine's arena, which
         // outlives this thread, so a call and a return count no reference.
         let shared: &VmShared = ctx.shared;
@@ -660,22 +725,29 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
             };
         }
         macro_rules! again {
-            () => {
-                slots = &mut ctx.thread.slots
-            };
+            () => {{
+                slots = &mut ctx.thread.slots;
+                budget = ctx.thread.budget;
+            }};
         }
         macro_rules! sync {
             () => {{
                 let f = &mut ctx.thread.frames[fi];
                 f.pc = pc as u32;
                 f.sp = sp as u32;
+                ctx.thread.budget = budget;
             }};
         }
+        // For calls made after `sync!`. One that fails may have run Java
+        // first, so the budget is read back before the fault is handled.
         macro_rules! tri {
             ($e:expr) => {
                 match $e {
                     Ok(v) => v,
-                    Err(e) => break Err(Fault::from(e)),
+                    Err(e) => {
+                        budget = ctx.thread.budget;
+                        break Err(Fault::from(e));
+                    }
                 }
             };
         }
@@ -688,7 +760,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                         budget = YIELD_INTERVAL;
                         pc = t;
                         sync!();
-                        tri!(safepoint(ctx));
+                        tri!(branch_safepoint(ctx));
                         again!();
                     }
                 }
@@ -1340,15 +1412,26 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                 | Insn::InvokeSpecial(_)
                 | Insn::InvokeStatic(_)
                 | Insn::InvokeInterface(_) => {
-                    sync!();
+                    // Counted before the frame is written back, so a run
+                    // that a static initializer or a native starts counts
+                    // on from this call.
                     budget -= 1;
                     if budget == 0 {
                         budget = YIELD_INTERVAL;
+                        sync!();
                         tri!(safepoint(ctx));
+                    } else {
+                        sync!();
                     }
+                    // Selecting can run a static initializer, and a call a
+                    // native that calls Java, so after them the thread's
+                    // budget is the one to count on.
                     let target = match select(ctx, pool, *insn, sp) {
                         Ok(m) => m,
-                        Err(f) => break Err(f),
+                        Err(f) => {
+                            budget = ctx.thread.budget;
+                            break Err(f);
+                        }
                     };
                     match call(ctx, fi, target, &mut sp) {
                         Ok(true) => break Ok(Flow::Call),
@@ -1357,12 +1440,16 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                                 || ctx.shared.is_stopping()
                                 || ctx.shared.is_paused()
                             {
+                                budget = ctx.thread.budget;
                                 sync!();
                                 tri!(safepoint_after_native(ctx));
                             }
                             again!();
                         }
-                        Err(f) => break Err(f),
+                        Err(f) => {
+                            budget = ctx.thread.budget;
+                            break Err(f);
+                        }
                     }
                 }
                 Insn::New(i) => {
@@ -1573,9 +1660,20 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
             }
         };
 
+        // A backward branch found its loop compiled.
+        let outcome = match outcome {
+            Err(Fault::Osr) => {
+                let resumed = resume_loop(ctx);
+                budget = ctx.thread.budget;
+                resumed
+            }
+            other => other,
+        };
         match outcome {
+            // The call wrote the budget back with the frame.
             Ok(Flow::Call) => {}
             Ok(Flow::Return(v)) => {
+                ctx.thread.budget = budget;
                 let frame = ctx.thread.frames.pop().expect("the frame that returned");
                 if let Some(obj) = frame.sync {
                     let _ = ctx.monitor_exit(obj);
@@ -1626,10 +1724,13 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                         // A handler has the exception on its stack, and
                         // the frame is written back, so a collection here
                         // sees it. Without this a handler that throws
-                        // again is a loop with no safepoint.
-                        budget = budget.saturating_sub(HANDLER_COST);
-                        if budget == 0 {
-                            budget = YIELD_INTERVAL;
+                        // again is a loop with no safepoint. Making the
+                        // exception may have run Java, so this counts on
+                        // the thread's budget, not the local.
+                        let t = &mut *ctx.thread;
+                        t.budget = t.budget.saturating_sub(HANDLER_COST);
+                        if t.budget == 0 {
+                            t.budget = YIELD_INTERVAL;
                             if let Err(stop) = ctx.safepoint() {
                                 ctx.thread.frames.truncate(base);
                                 return Err(stop);

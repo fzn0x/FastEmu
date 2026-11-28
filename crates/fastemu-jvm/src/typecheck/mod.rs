@@ -399,6 +399,34 @@ fn result_kind(sig: &Signature<'_>) -> Result<Option<Slot>, Refusal> {
         .ok_or(Refusal::BadDescriptor)
 }
 
+/// The kinds the check proved for a method, which the compiler builds on:
+/// those of the locals it starts with, and those of its locals and its
+/// stack at every instruction that has a frame. Every branch, switch and
+/// handler goes to such an instruction, and the instruction after a jump,
+/// a return or a throw is one if anything reaches it. A build without the
+/// compiler only checks.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) struct Kinds {
+    initial: Vec<Slot>,
+    frames: frames::Frames,
+}
+
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+impl Kinds {
+    /// The locals the method starts with, one kind for each slot: `this`,
+    /// then the parameters. Every local after them is [`Slot::Top`].
+    pub(crate) fn initial(&self) -> &[Slot] {
+        &self.initial
+    }
+
+    /// The kinds at instruction `insn` if it has a frame: the first
+    /// locals, one for each slot, every local after them [`Slot::Top`],
+    /// and the stack from its bottom, one for each value.
+    pub(crate) fn at(&self, insn: u32) -> Option<(&[Slot], &[Slot])> {
+        self.frames.find(insn).map(|f| (f.locals, f.stack))
+    }
+}
+
 /// Checks the code `code` of the method `sig`, decoded from `attr`, whose
 /// class has the pool `cp`.
 ///
@@ -412,6 +440,16 @@ pub(crate) fn check(
     code: &Code,
     cp: &ConstantPool,
 ) -> Result<(), Refusal> {
+    check_kinds(sig, attr, code, cp).map(drop)
+}
+
+/// [`check`], which also gives the kinds it proved.
+pub(crate) fn check_kinds(
+    sig: &Signature<'_>,
+    attr: &CodeAttr,
+    code: &Code,
+    cp: &ConstantPool,
+) -> Result<Kinds, Refusal> {
     if sig.name == "<clinit>" {
         return Err(Refusal::ClassInit);
     }
@@ -442,7 +480,8 @@ pub(crate) fn check(
         max_stack: attr.max_stack,
     };
     let frames = frames::read(&attr.stack_map, &bounds, &initial, &mut budget)?;
-    kinds::walk(code, cp, &frames, &initial, ret, budget)
+    kinds::walk(code, cp, &frames, &initial, ret, budget)?;
+    Ok(Kinds { initial, frames })
 }
 
 /// The check's verdict on one method of a class file.

@@ -15,6 +15,7 @@ use crate::class::{ClassId, ClassTable, MethodArena};
 use crate::clock::{Clock, VmClock};
 use crate::ctx::{Ctx, JResult};
 use crate::heap::{Heap, HeapStats};
+use crate::jit::{self, JitConfig, JitStats};
 use crate::lang;
 use crate::limits::{VmLimits, cut_log_text};
 use crate::monitor::Monitor;
@@ -125,6 +126,9 @@ pub struct VmConfig {
     pub allow_exit: bool,
     /// The limits on host resources a game can use, besides the heap.
     pub limits: VmLimits,
+    /// Whether and when the machine compiles hot methods to machine code.
+    /// Its default follows the `FASTEMU_JIT` environment variable.
+    pub jit: JitConfig,
 }
 
 impl Default for VmConfig {
@@ -142,6 +146,7 @@ impl Default for VmConfig {
             diagnostics: None,
             allow_exit: true,
             limits: VmLimits::default(),
+            jit: JitConfig::default(),
         }
     }
 }
@@ -156,6 +161,7 @@ impl fmt::Debug for VmConfig {
             .field("properties", &self.properties)
             .field("allow_exit", &self.allow_exit)
             .field("limits", &self.limits)
+            .field("jit", &self.jit)
             .finish_non_exhaustive()
     }
 }
@@ -280,6 +286,8 @@ pub(crate) struct VmShared {
     /// Every method of the machine, by id: the class table's, outside the
     /// lock, so the interpreter borrows a method without counting it.
     pub(crate) methods: Arc<MethodArena>,
+    /// The compiler of hot methods: its mode and what it has done.
+    pub(crate) jit: jit::Machine,
 }
 
 /// How long [`Vm::stop`], [`Vm::pause`] and [`Vm::resume`] wait for the VM
@@ -426,11 +434,15 @@ impl Vm {
         for class in natives {
             library.insert(class.name.clone(), class);
         }
+        // The first machine of the process that compiles maps the memory
+        // for compiled code and runs its self-test.
+        let (jit, refused) = jit::Machine::new(&config.jit, config.limits.max_code_bytes);
         let mut classes = ClassTable::new(
             source,
             library.into_values().collect(),
             config.limits.max_class_bytes,
         );
+        classes.set_jit_counts(jit.counts());
         let mut load = |name: &str| {
             classes
                 .load(name)
@@ -489,6 +501,7 @@ impl Vm {
         let methods = Arc::clone(state.classes.arena());
         let shared = Arc::new_cyclic(|this| VmShared {
             methods,
+            jit,
             state: Mutex::new(state),
             cond: WaitQueue::default(),
             stopping: AtomicBool::new(false),
@@ -498,6 +511,12 @@ impl Vm {
             this: this.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         });
+        if let Some(why) = refused {
+            shared.log(
+                LogLevel::Warn,
+                format!("compiling to machine code is off: {why}; the interpreter runs everything"),
+            );
+        }
         Vm { shared }
     }
 
@@ -697,6 +716,11 @@ impl Vm {
     /// What the heap holds now.
     pub fn heap_stats(&self) -> HeapStats {
         self.shared.state.lock().heap.stats()
+    }
+
+    /// What the compiler of hot methods has done so far. Takes no lock.
+    pub fn jit_stats(&self) -> JitStats {
+        self.shared.jit.stats()
     }
 
     /// Writes out what `System.out` and `System.err` hold past their last

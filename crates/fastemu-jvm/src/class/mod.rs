@@ -17,6 +17,7 @@ use crate::classfile::{CodeAttr, ConstantPool, access};
 use crate::descriptor::Kind;
 use crate::heap::Payload;
 use crate::interp::{Code, Resolved};
+use crate::jit::JitSlot;
 use crate::native::NativeFn;
 use crate::value::Value;
 
@@ -195,6 +196,8 @@ pub(crate) struct Method {
     pub(crate) ret: Kind,
     pub(crate) body: MethodBody,
     pub(crate) source_file: Option<Arc<str>>,
+    /// The compiler's counts and state for this method.
+    pub(crate) jit: JitSlot,
 }
 
 impl Method {
@@ -213,6 +216,7 @@ impl Method {
             ret: Kind::Void,
             body: MethodBody::Abstract,
             source_file: None,
+            jit: JitSlot::new(crate::jit::Counts::default()),
         }
     }
 

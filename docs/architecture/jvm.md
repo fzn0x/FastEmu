@@ -65,6 +65,7 @@ code must follow, and how to define a Java class in Rust.
 | `native` | `NativeClass`, the builder for classes defined in Rust. |
 | `vm` | `Vm`, `VmConfig`, the shared state. |
 | `limits` | `VmLimits`, the limits on what a game can make the VM use. |
+| `jit` | The compiler of hot methods, with the `jit` feature: when a method is hot; `lower`, its translation to Cranelift IR; `code`, the executable memory the code of every machine of the process shares; `enter`, the call into compiled code and the helpers it calls back. `code` and `enter` hold the compiler's only `unsafe` code outside its tests. |
 | `lang` | `java.lang` in Rust, and the helpers the other library modules share. |
 | `io` | `java.io` in Rust. |
 | `util` | `java.util` in Rust, with MIDP's `Timer` and `TimerTask`. |
@@ -130,6 +131,9 @@ vm.spawn("main", |ctx| {
   holds the status) or throws `SecurityException`, as MIDP requires.
 - `limits`: a `VmLimits`, the limits on what a game can make the VM use
   besides the heap (see [Limits](#limits)).
+- `jit`: a `JitConfig`, whether and when the machine compiles hot methods
+  to machine code (see [Compiled code](#compiled-code)). Its default
+  follows the `FASTEMU_JIT` environment variable.
 
 `Vm` methods:
 
@@ -146,6 +150,7 @@ vm.spawn("main", |ctx| {
 | `clock()` | The machine's run time, a `VmClock` (see [Run time](#run-time)). |
 | `activity()` | What the threads are doing now: an `Activity` with the live threads, those waiting for something to happen (a sleep, `Object.wait`, `Thread.join`, posted work, a pause, or a wait marked with `Ctx::wait_without_lock`), those waiting for a lock (a monitor, or a class another thread initializes), and the posted tasks. `is_idle()` holds when there are threads, every one waits, and no task is posted. For tools that tell a game waiting on a still screen from a stuck one. |
 | `thread_count`, `exit_code`, `heap_stats`, `flush_output` | Status. |
+| `jit_stats()` | What the compiler has done: a `JitStats` with the mode the machine runs in, the methods that became hot by their calls and by their loops, those compiled, refused and failed, the exits to the interpreter, the loops entered from it, the bytes of code held and the time spent compiling. Takes no lock. |
 | `downgrade()` | A `WeakVm`, which does not keep the machine alive. `WeakVm::upgrade` gives a `Vm` while anything holds the machine; `WeakVm::is_freed` says whether nothing does, without holding it. |
 
 `Vm` methods take the VM lock, so they are for host threads only. Native
@@ -191,6 +196,13 @@ never a pointer. It is `Copy` and `Send`. It is valid only while the
 object is reachable from a root; the collector does not move objects, so
 a rooted handle never changes.
 
+Both have a fixed layout, which compiled code reads and writes in place.
+A `Value` is 16 bytes. Its first byte is the tag: `Void` 0, `Int` 1,
+`Long` 2, `Float` 3, `Double` 4, `Ref` 5, `RetAddr` 6. An `int`, a
+`float`, a reference or a return address is at byte 4, and a `long` or a
+`double` at byte 8. An `ObjRef` is a `u32`, its slab index plus one, so
+a `null` reference is 0.
+
 Native methods receive their arguments one `Value` per parameter (a
 `long` is one value, not two slots), `this` first for instance methods,
 and return a `Value` (`Value::Void` for `void`). `Value::int()`,
@@ -210,7 +222,10 @@ VM lock) and one wait queue, which works as a condition variable
   branches or calls (a safepoint) with a fair handoff of the lock. An
   exception that a handler catches counts as 16 of them, so a loop of
   nothing but throws and handlers, which has no branch and no call,
-  reaches a safepoint every 256 passes.
+  reaches a safepoint every 256 passes. The count is the thread's own:
+  Java that a native calls counts on from where its caller was, so a
+  native that calls a short loop again and again still reaches
+  safepoints.
 - Blocking operations wait on the wait queue, which releases the lock:
   `Thread.sleep`, `Object.wait`, `Thread.join`, a contended
   `monitorenter`, class initialization another thread is running,
@@ -414,6 +429,7 @@ the fields are only read while the VM runs.
 | `max_log_line_bytes` | 4096 | bytes of one log line | #30 |
 | `max_reported` | 256 | different diagnostics reported | #30 |
 | `max_posted` | 10000 | posted tasks not yet run | #30 |
+| `max_code_bytes` | 8 MiB | machine code and its tables compiled from one game | #114 |
 
 [SECURITY.md](../../SECURITY.md#limits-a-game-cannot-pass) lists these
 with every other limit a game meets, and the
@@ -890,11 +906,11 @@ machine:
 | Part | Bytes |
 | --- | --- |
 | a class | 512 and the length of its name |
-| a constant pool entry | 104 (the entry and the slot that caches what it resolves to), and the text of a `Utf8` entry with its 16 byte header |
+| a constant pool entry | 88 (the entry and the slot that caches what it resolves to), and the text of a `Utf8` entry with its 16 byte header |
 | a field | 64, and 16 for its static value or its slot in the instance template |
 | the instance slots a subclass copies | 16 each, inherited ones included |
 | a string constant of a static field | 16 and 2 per character, once however many fields name it |
-| a method | 240 and the lengths of its name and descriptor |
+| a method | 272 and the lengths of its name and descriptor, with the compiler's 32 bytes of counts and the place of its code |
 | a method with code, besides | 208, 21 per byte of code, 24 per exception handler, 4 per line number, 1 per byte of its stack map |
 | an entry of a method table | 32: the superclass's entries, a slot for each method a subclass could override, and the methods of interfaces the superclass does not implement |
 | an interface the class names | 16 each time it names it, for the name it holds until it links |
@@ -926,9 +942,9 @@ By this model the JARs of the test game folder cost 3 KB to 29 MiB. The
 largest game (327 classes) costs 7.3 MiB. The 29 MiB is a desktop library
 of 1046 classes that is no game, and the largest single class, with
 thousands of fields, costs 2.8 MiB. The limit is far above any game and
-stops a hostile set of classes: a class with 65535 constants takes 6.5
+stops a hostile set of classes: a class with 65535 constants takes 5.5
 MiB, a method of 64 KiB of code 1.3 MiB, and a method table of 30000
-methods 960 KB for each subclass, so about 20, 100 and 130 of them
+methods 960 KB for each subclass, so about 23, 100 and 130 of them
 load.
 
 What the loader builds before it knows the size stays within a small
@@ -992,7 +1008,10 @@ only the value of their type, so a value just written is read back at
 the size it was written. For crafted code, this means an `istore` of a
 slot that holds a reference stores 0, and an `iload` of a slot that
 holds a `long` reads 0. A verified class does neither, and no
-instruction makes a reference from a number. And common sequences fuse
+instruction makes a reference from a number. Compiled code reads every
+value at the kind the type check proved, so where the interpreter's
+`aload` copies a slot whatever it holds, a compiled `aload` of a slot
+that holds a number reads `null`. And common sequences fuse
 into one instruction: an `int` load and a load or a constant and an
 operation, a local compared with a local or a constant and the branch,
 an operation and the store after it, `iinc` and its `goto`, the `long`,
@@ -1047,24 +1066,22 @@ join it.
 
 ## The type check
 
-Compiled code, which [#78](https://github.com/fzn0x/FastEmu/issues/78)
-adds, will keep values in registers, without the type each of the
-interpreter's slots carries. So before a method compiles, FastEmu must
-know which kind of value each local and each operand stack entry holds at
-each instruction. The class file says so in the method's stack map, and
-`typecheck` proves the code keeps to it. Nothing compiles yet: the check
-only decides which methods may, and says why it refuses the others. The
-interpreter never calls it, so it changes nothing a game does, and a map
-it refuses never stops a class from loading or a method from running. It
-never throws and never panics.
+[Compiled code](#compiled-code) keeps values in registers, without the
+type each of the interpreter's slots carries. So
+before a method compiles, FastEmu must know which kind of value each
+local and each operand stack entry holds at each instruction. The class
+file says so in the method's stack map, and `typecheck` proves the code
+keeps to it. The compiler checks a method when it becomes hot, and a
+method the check refuses stays interpreted. The check changes nothing a
+game does: a map it refuses never stops a class from loading or a method
+from running. It never throws and never panics.
 
 It checks kinds, not classes: `int`, `float`, `long`, `double` and
 reference. A `boolean`, `byte`, `char` or `short` is an `int`. `null`, an
 object of any class and an object not yet initialized are all references.
 So the check loads no class and makes one pass over the instructions, in
-order. Compiled code needs no more, since it will reach the heap through
-views that check each access and call through the interpreter's own
-paths.
+order. Compiled code needs no more: it reaches no heap object and calls no
+method itself, but leaves those instructions to the interpreter.
 
 **The maps.** A method keeps the bytes of its map as the class file has
 them, and the check reads both formats:
@@ -1143,11 +1160,11 @@ access, object initialization and final classes. Compiled code does not
 rely on them. A crafted class that passes the check but would fail a real
 verifier throws the same `VerifyError`, `IncompatibleClassChangeError` or
 `ClassCastException` compiled as interpreted, from the same code. Values
-that come into compiled code from memory, such as arguments, fields and
-the results of calls, will be read at the kind the checked code expects,
-as the interpreter's typed loads read them. So a bug in the check can give
-a game a wrong value of its own, not a read or a write outside its
-objects.
+that come into compiled code from memory, the arguments and the locals
+and stack of a loop it is entered at, are read at the kind the checked
+code expects, as the interpreter's typed loads read them. So a bug in the
+check can give a game a wrong value of its own, not a read or a write
+outside its frame.
 
 **Results.** Every method of the differential programs and of the bench
 MIDlet's kernels passes: 314 methods in 102 classes, besides their 19
@@ -1160,6 +1177,181 @@ and FastEmu's interpreter runs them.
 
 `typecheck::check_class` gives the verdict on each method of a parsed
 class file, decoding it as the interpreter would. Tools and tests use it.
+The compiler takes more from the check: the kinds it proved for the
+method's first locals and for the locals and stack of every frame.
+
+## Compiled code
+
+With the `jit` feature, on by default, a method that runs often compiles
+to machine code with Cranelift 0.137.1. This step compiles arithmetic:
+the methods of game loops that count, mix numbers and branch. The code
+runs in the interpreter's own frame, and leaves it to the interpreter at
+any instruction it does not compile.
+
+**When a method compiles.** A method is hot after 1000 calls, from
+bytecode or from native code, or when the safepoint budget ran out twice
+while its frame ran, which samples its loops: each time is 4096 backward
+branches or calls. Each method keeps the compiler's state, 32 bytes: the
+calls and the runs of the budget left before it is hot, whether it is,
+and where its code is. The interpreter's loop does nothing more for it:
+a call takes one off a count, and the loops are charged on the
+safepoint's path. Every Java thread holds the VM lock, so the counts take
+plain loads and stores. A hot method that passes the [type
+check](#the-type-check) compiles at once, on the thread that found it
+hot, with the lock held, and the game's other threads wait for it. It
+runs compiled from its next call on. A method the check or the compiler
+refuses, or one past the machine's limit of code, stays interpreted and
+is never tried again. So does a method whose every path from its start
+leaves compiled code before it returns or loops, such as a constructor,
+which calls its superclass's first: the entry and the exit would cost
+more than the instructions between. In eager mode such methods compile
+all the same, so tests run as much compiled code as they can.
+
+`VmConfig::jit` is a `JitConfig`:
+
+| Field | Default | What it sets |
+| --- | --- | --- |
+| `mode` | `FASTEMU_JIT`, else `On` | `Off` compiles nothing, `On` compiles hot methods, `Eager` compiles every method at its first call, for tests |
+| `call_threshold` | 1000 | calls that make a method hot; 0 for none |
+| `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot; 0 for none |
+
+`FASTEMU_JIT` is read once per process. `0` or `off` turns compiling
+off and `eager` makes it eager; anything else, or no variable, leaves it
+on. It is the only switch: the apps have no setting for it, and every
+host and test that builds its `VmConfig` from the default follows it. A
+machine with `Off` never maps the memory for code. `FASTEMU_JIT_STRICT=1`
+makes a method that passed the check and then failed to compile panic,
+so that a test run in eager mode proves it ran compiled code.
+`VmLimits::max_code_bytes`, 8 MiB, bounds the code of one machine,
+counted in whole pages; past it the machine logs once that it holds its
+limit, and methods that become hot after stay interpreted.
+
+**What compiles.** Constants, loads and stores of locals, `iinc`, the
+stack instructions from `pop` to `swap`, every `int`, `long`, `float` and
+`double` operation, the conversions, `lcmp`, `fcmpl`, `fcmpg`, `dcmpl`
+and `dcmpg`, every `if`, `goto`, `tableswitch`, `lookupswitch` and the
+returns. A fused instruction compiles as the sequence it stands for.
+Arithmetic is Java's: shifts mask their count, float to int conversions
+saturate with NaN to 0, `frem` and `drem` call Rust's `%`, and a division
+by -1 negates, so Cranelift's division never traps. A lookup switch whose
+keys do not increase, which only a crafted class has, is refused, since
+the interpreter's search could pick another case than compiled code's.
+
+Every other instruction leaves compiled code before it: fields and
+statics, arrays, calls, `new`, casts, `athrow`, monitors and pool
+constants other than numbers. So does an integer division by zero. The
+code writes its operand stack back to the slots and returns where the
+interpreter goes on, and the interpreter runs the instruction, throws as
+it always does and runs the rest of the method. Compiled code makes no
+exception and calls no method, so the interpreter stays the one place
+where exceptions, calls, allocation and monitors happen.
+
+**The frame.** Compiled code of a method runs for a frame of it that the
+interpreter pushed: the same slots, the same frame record, the same
+method id. It is one function, `extern "C" fn(env, bp, entry) ->
+status`, where `bp` is the frame's first slot and `entry` 0 for the
+start of the method. It reads and writes the slots in place, as tagged
+`Value`s in the layout [Values and references](#values-and-references)
+gives. Locals
+are Cranelift variables, and every store also writes its slot, so the
+slots always hold what the interpreter would have there. The operand
+stack lives in variables, one for each slot and kind, and reaches the
+slots at an exit and at a safepoint. A return writes the result to the
+frame's first slots, where the interpreter's return leaves it, and the
+call pops the frame as a return does. The record `env` holds the address
+of the slots, the safepoint budget, where an exit goes on, and what the
+helpers need; it is the only state compiled code shares with the
+machine.
+
+Calls reach compiled code in two places: the interpreter's call, once
+it has pushed the callee's frame and taken its monitor, and
+`Ctx::invoke`, for natives that call Java. A method that returns
+answers the call as a native does, and one that exits leaves its frame
+for the interpreter to run.
+
+**Loops and safepoints.** A backward branch in compiled code takes one
+off the thread's budget, as the interpreter's does. When it runs out,
+compiled code writes the stack back and calls a helper, which does what
+the interpreter's safepoint does: it stops, pauses, collects and lets
+other threads have the lock. So pause, stop and the collector reach a
+compiled loop within the same 4096 branches as an interpreted one. The
+collector sees the slots it always scans, all written back.
+
+A loop that becomes hot while the interpreter runs it is entered in the
+middle. The compiled function has an entry for each loop header, a
+backward branch's target, which has a frame. When the budget runs out on
+a backward branch to a header of a compiled method, the interpreter goes
+on in the compiled loop: the code reads the frame's locals and stack
+from the slots at the kinds of the header's frame. A slot of another
+kind reads as 0, or as `null` for a reference, as the interpreter's
+typed loads read it.
+
+**Panics.** A helper runs in `catch_unwind`, and a panic in it leaves
+compiled code with its payload, which goes on unwinding once compiled
+code has returned. No unwinding crosses compiled code, and the panic
+ends its own game as any other does.
+
+**The memory.** FastEmu maps the memory for code itself, in one arena
+for every machine of the process. The first machine reserves 256 MiB of
+address space, of which nothing is memory until code needs it, and hands
+out whole pages, a run of them for each method. Code is copied in while
+its pages are writable and not executable, and then they become
+executable and not writable until the code is freed with its machine. A
+freed chunk is made inaccessible before its pages are handed out again,
+except in a `MAP_JIT` mapping on macOS on Apple silicon, where the
+mapping never changes and the system keeps each thread from writing and
+running it at once.
+Methods do not share pages, so a page that runs code never changes.
+
+| System | Mapping |
+| --- | --- |
+| Windows | `VirtualAlloc` reserves and commits, `VirtualProtect` makes pages executable, `FlushInstructionCache` follows |
+| Linux and Android | `mmap` reserves, `mprotect` makes pages writable and then executable; on arm64 the caches are cleaned and invalidated by hand, as LLVM's `__clear_cache` does |
+| macOS on Apple silicon | one `mmap` with `MAP_JIT`; the thread that copies code in turns writing on for itself alone with `pthread_jit_write_protect_np`. Where the system cannot switch writing per thread, as in a virtual machine, as Linux. `sys_icache_invalidate` follows either way |
+| macOS on Intel | as Linux |
+
+The first machine also runs a self-test: Cranelift compiles `x + 1`,
+the arena loads it, and it must return 42 for 41. When Cranelift does
+not compile for the machine, or the system refuses a step, every machine
+of the process logs `compiling to machine code is off` with the reason,
+and the interpreter runs everything. A process under Windows' Arbitrary
+Code Guard, or a Linux with SELinux's `deny_execmem`, gets this.
+
+Cranelift runs with its verifier on, so IR it would not accept is refused,
+not compiled; with stack probes inline; with frame pointers, so profilers
+on Linux and macOS walk through compiled frames; and with no unwind
+information.
+
+**Speed.** The kernels of `tests/kernels.rs`, warm milliseconds a
+repetition on the development machine, the median of three runs of one
+release build alternating, with `FASTEMU_JIT=0` and with the default:
+
+| Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted |
+| --- | ---: | ---: | ---: |
+| `cpu.int` | 256.62 | 14.28 | 0.056 |
+| `cpu.call` | 88.31 | 74.06 | 0.84 |
+| `cpu.sieve` | 107.23 | 107.22 | 1.00 |
+| `cpu.sort` | 118.93 | 117.05 | 0.98 |
+| `cpu.actors` | 141.89 | 142.10 | 1.00 |
+| `cpu.long` | 165.43 | 7.14 | 0.043 |
+| `cpu.float` | 170.15 | 9.01 | 0.053 |
+| `cpu.string` | 110.10 | 108.22 | 0.98 |
+| `cpu.collections` | 120.81 | 118.42 | 0.98 |
+| `mem.small` | 159.15 | 159.60 | 1.00 |
+| `mem.arrays` | 29.96 | 28.96 | 0.97 |
+| `mem.gc` | 2.39 | 2.21 | 0.92 |
+
+`cpu.int`, `cpu.long` and `cpu.float` are loops of arithmetic on locals.
+Their loop compiles in its first repetition and is entered from the
+interpreter, and they run 18, 23 and 19 times faster. `cpu.call`'s
+recursion returns compiled at its leaves and leaves for the interpreter
+at each call. The other kernels spend their time in fields, arrays, calls
+and allocation, which compiled code leaves to the interpreter, and run as
+interpreted. The two columns come from one build, so the layout noise of
+[Where the time goes](#where-the-time-goes) is the same on both sides; the
+interpreted column moves by up to 15 percent from build to build. A
+method takes about half a millisecond to compile in a release build: the
+kernels' 9 methods took 4.7 ms in all.
 
 ## Where the time goes
 
@@ -1437,6 +1629,26 @@ What natives and games can rely on:
 - `tests/native_api.rs` covers this page's API: native classes extended
   by bytecode, threads, posted tasks, global roots, waiting, pause,
   resume and stop, diagnostics.
+- `tests/nested_budget.rs` checks that a native that calls a short Java
+  loop again and again reaches safepoints, where a pause parks it.
+- `tests/jit_counts.rs` checks when a method becomes hot: at its
+  thousandth call, from bytecode or from native code, once its loop ran
+  the safepoint budget out twice, and at its first call when eager.
+- The tests of `src/jit` run assembled methods compiled and interpreted
+  and compare them: arithmetic at its edges, divisions by 0 and by -1,
+  both switches and the stack instructions on `long`s. They also enter a
+  loop from the interpreter, pause and stop a compiled loop, and make a
+  helper panic, which ends only its own game.
+- `tests/jit_agree.rs` writes a Java program from a seed, of methods of
+  arithmetic, conversions, compares, loops, switches and divisions that
+  may throw, and runs it on the JDK, interpreted and with every method
+  compiled at its first call. The three outputs must match.
+  `FASTEMU_AGREE_SEED` and `FASTEMU_AGREE_METHODS` make another run.
+- Every test runs in either mode: `FASTEMU_JIT=0` interprets everything,
+  and `FASTEMU_JIT=eager FASTEMU_JIT_STRICT=1` compiles every method at
+  its first call where the check lets it. CI runs the emulator crates'
+  tests interpreted and the virtual machine's and MIDP's tests compiled,
+  on Linux, Windows and macOS, and both on arm64 Linux.
 - `tests/timing.rs` measures how late sleeps and timed waits wake (run
   it with `--nocapture`) and how quickly an interrupt or a stop ends
   them.

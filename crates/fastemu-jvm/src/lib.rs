@@ -23,6 +23,7 @@ mod interp;
 #[cfg(test)]
 mod inventory;
 mod io;
+mod jit;
 mod lang;
 mod limits;
 mod monitor;
@@ -39,6 +40,7 @@ pub use class::{ArrayType, ClassId, PayloadFactory};
 pub use clock::VmClock;
 pub use ctx::{ArrayElem, Ctx, FieldId, GlobalRef, JResult, StaticFieldId, Throw, Wake};
 pub use heap::{HeapStats, Payload, Tracer};
+pub use jit::{JitConfig, JitMode, JitStats};
 pub use limits::{VmLimits, cut_log_text};
 pub use native::{FieldConstant, NativeClass, NativeField, NativeFn, NativeMethod};
 pub use source::{ClassSource, DirSource, MemorySource, ResourceRead};

@@ -38,6 +38,12 @@ it as untrusted.
 - **JAR and JAD files.** FastEmu reads them as hostile input: a damaged or
   crafted archive, class file or manifest must produce an error message,
   not a crash, a hang or unbounded memory use.
+- **Compiled code.** FastEmu compiles the methods a game runs often to
+  machine code. That code is made by FastEmu from the game's bytecode,
+  after a type check, and never comes from the game. It works on the
+  game's own frame alone and leaves every field, array, call and
+  allocation to the interpreter, so the promises above hold for it as
+  for the interpreter.
 
 [Known limits](#known-limits) says where these promises stop.
 
@@ -81,6 +87,8 @@ links to the page that describes the limit.
 | Calls from the runtime back into Java, nested on one thread, the runtime's own calls included | 256 | `StackOverflowError` | [jvm.md][jvm-config] |
 | Work of a thread before a safepoint | 4096 backward branches or calls; a caught exception counts as 16 | a stop or a pause takes effect, and the other threads get a turn | [jvm.md][jvm-threads] |
 | Stack trace of an exception | 256 frames | the rest is left out | [jvm.md][jvm-heap] |
+| Compiled code | 8 MiB of machine code, in whole pages | methods that become hot later stay interpreted, with one warning | [jvm.md][jvm-compiled] |
+| A method that compiles | 16 KiB of bytecode, and 1024 slots of locals and stack | the method stays interpreted | [jvm.md][jvm-typecheck] |
 | Name of a thread | 255 characters | cut | [jvm.md][jvm-heap] |
 | Pause and resume calls waiting or running, besides the first `startApp` | 8 | later `pauseApp` and `startApp` calls are dropped, with one warning; the game still pauses and resumes | [midp.md][midp-threads] |
 | Messages of the game waiting for its control thread (`resumeRequest`, `notifyDestroyed`, a crash) | one `resumeRequest` between two messages of the app, and one `notifyDestroyed` or crash | a `resumeRequest` right behind another that still waits is merged into it, and a message of the game after `notifyDestroyed` or a crash is dropped; the app's own messages, such as input, pause and stop, are never merged or dropped | [midp.md][midp-threads] |
@@ -90,6 +98,8 @@ links to the page that describes the limit.
 [jvm-limits]: docs/architecture/jvm.md#limits
 [jvm-threads]: docs/architecture/jvm.md#threads-and-the-vm-lock
 [jvm-config]: docs/architecture/jvm.md#using-a-virtual-machine-from-the-host
+[jvm-compiled]: docs/architecture/jvm.md#compiled-code
+[jvm-typecheck]: docs/architecture/jvm.md#the-type-check
 [midp-threads]: docs/architecture/midp.md#threads
 [midp-events]: docs/architecture/midp.md#the-event-loop
 
@@ -386,6 +396,20 @@ section says is in scope.
   busy computer a normal game's newer sounds can pause. A computer too
   slow to render even the oldest sound of every game in time still
   stutters.
+
+**Compiled code**
+
+- Compiled code is as sound as Cranelift. A bug in Cranelift's code
+  generator could make machine code that does what the game's bytecode
+  does not, outside the checks the interpreter makes. FastEmu pins one
+  Cranelift release, runs Cranelift's verifier on every function, and
+  compiles only arithmetic, locals and branches, which reach no memory
+  but the game's own frame.
+- A method compiles on the game's thread with the VM lock held, so the
+  game's threads wait for it: about half a millisecond for the bench's
+  methods, more for one of many kilobytes of bytecode.
+- The process reserves 256 MiB of address space for compiled code, of
+  which only the pages that hold code are memory.
 
 **Class files and suites**
 

@@ -1,0 +1,447 @@
+//! Compiled code in a machine: methods compile and give the
+//! interpreter's results, leave for the interpreter where they must, reach
+//! safepoints in their loops, are entered in the middle of a loop, and a
+//! panic in a helper ends only its own game.
+//!
+//! The classes are assembled here, with CLDC stack maps, so each test has
+//! exactly the code it needs.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fastemu_core::{LogLevel, LogLine};
+
+use super::enter;
+use crate::{JitConfig, JitMode, JitStats, MemorySource, Throw, Value, Vm, VmConfig};
+
+/// CLDC stack map kinds.
+const INT: u8 = 1;
+const LONG: u8 = 4;
+
+/// A static method to assemble: its name, descriptor, `max_stack`,
+/// `max_locals`, code, and frames (offset, local kinds, stack kinds).
+struct M {
+    name: &'static str,
+    desc: &'static str,
+    stack: u16,
+    locals: u16,
+    code: Vec<u8>,
+    frames: Vec<(u16, Vec<u8>, Vec<u8>)>,
+}
+
+/// Class `J` with `methods`, version 49, with a `StackMap` in each
+/// method's code.
+fn class(methods: &[M]) -> Vec<u8> {
+    let mut pool: Vec<Vec<u8>> = Vec::new();
+    let mut utf8 = |s: &str| {
+        let mut e = vec![1];
+        e.extend((s.len() as u16).to_be_bytes());
+        e.extend(s.as_bytes());
+        pool.push(e);
+        pool.len() as u16
+    };
+    let this = utf8("J");
+    let object = utf8("java/lang/Object");
+    let code_name = utf8("Code");
+    let map_name = utf8("StackMap");
+    let names: Vec<(u16, u16)> = methods
+        .iter()
+        .map(|m| (utf8(m.name), utf8(m.desc)))
+        .collect();
+    pool.push(vec![7, 0, this as u8]);
+    let this_class = pool.len() as u16;
+    pool.push(vec![7, 0, object as u8]);
+    let super_class = pool.len() as u16;
+
+    let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 49];
+    b.extend((pool.len() as u16 + 1).to_be_bytes());
+    for e in &pool {
+        b.extend(e);
+    }
+    b.extend([0x00, 0x21]);
+    b.extend(this_class.to_be_bytes());
+    b.extend(super_class.to_be_bytes());
+    b.extend([0, 0, 0, 0]);
+    b.extend((methods.len() as u16).to_be_bytes());
+    for (m, &(name, desc)) in methods.iter().zip(&names) {
+        let mut map = Vec::new();
+        map.extend((m.frames.len() as u16).to_be_bytes());
+        for (offset, locals, stack) in &m.frames {
+            map.extend(offset.to_be_bytes());
+            map.extend((locals.len() as u16).to_be_bytes());
+            map.extend(locals);
+            map.extend((stack.len() as u16).to_be_bytes());
+            map.extend(stack);
+        }
+        let mut code = Vec::new();
+        code.extend(m.stack.to_be_bytes());
+        code.extend(m.locals.to_be_bytes());
+        code.extend((m.code.len() as u32).to_be_bytes());
+        code.extend(&m.code);
+        code.extend([0, 0, 0, 1]);
+        code.extend(map_name.to_be_bytes());
+        code.extend((map.len() as u32).to_be_bytes());
+        code.extend(map);
+        b.extend([0x00, 0x09]);
+        b.extend(name.to_be_bytes());
+        b.extend(desc.to_be_bytes());
+        b.extend([0, 1]);
+        b.extend(code_name.to_be_bytes());
+        b.extend((code.len() as u32).to_be_bytes());
+        b.extend(code);
+    }
+    b.extend([0, 0]);
+    b
+}
+
+/// `static int sum(int n)`: the sum of 0 to `n - 1`, in a loop.
+fn sum() -> M {
+    M {
+        name: "sum",
+        desc: "(I)I",
+        stack: 2,
+        locals: 3,
+        #[rustfmt::skip]
+        code: vec![
+            0x03, 0x3c,             // 0: iconst_0 istore_1
+            0x03, 0x3d,             // 2: iconst_0 istore_2
+            0x1c, 0x1a,             // 4: iload_2 iload_0
+            0xa2, 0x00, 0x0d,       // 6: if_icmpge 19
+            0x1b, 0x1c, 0x60, 0x3c, // 9: iload_1 iload_2 iadd istore_1
+            0x84, 0x02, 0x01,       // 13: iinc 2 1
+            0xa7, 0xff, 0xf4,       // 16: goto 4
+            0x1b, 0xac,             // 19: iload_1 ireturn
+        ],
+        frames: vec![(4, vec![INT; 3], vec![]), (19, vec![INT; 3], vec![])],
+    }
+}
+
+/// `static long mix(long x, int n)`: `n` rounds of `x ^= x << 13; x *=
+/// 31`.
+fn mix() -> M {
+    M {
+        name: "mix",
+        desc: "(JI)J",
+        stack: 5,
+        locals: 3,
+        #[rustfmt::skip]
+        code: vec![
+            0x1c, 0x9e, 0x00, 0x16, // 0: iload_2 ifle 23
+            0x1e, 0x1e, 0x10, 0x0d, // 4: lload_0 lload_0 bipush 13
+            0x79, 0x83, 0x3f,       // 8: lshl lxor lstore_0
+            0x1e, 0x10, 0x1f, 0x85, // 11: lload_0 bipush 31 i2l
+            0x69, 0x3f,             // 15: lmul lstore_0
+            0x84, 0x02, 0xff,       // 17: iinc 2 -1
+            0xa7, 0xff, 0xec,       // 20: goto 0
+            0x1e, 0xad,             // 23: lload_0 lreturn
+        ],
+        frames: vec![(0, vec![LONG, INT], vec![]), (23, vec![LONG, INT], vec![])],
+    }
+}
+
+/// `static int div(int a, int b)` and `rem`: `a / b` and `a % b`.
+fn div(name: &'static str, op: u8) -> M {
+    M {
+        name,
+        desc: "(II)I",
+        stack: 2,
+        locals: 2,
+        code: vec![0x1a, 0x1b, op, 0xac],
+        frames: vec![],
+    }
+}
+
+/// `static int nullLoad()`: `((int[]) null)[0]`, which the interpreter
+/// runs.
+fn null_load() -> M {
+    M {
+        name: "nullLoad",
+        desc: "()I",
+        stack: 2,
+        locals: 0,
+        code: vec![0x01, 0x03, 0x2e, 0xac],
+        frames: vec![],
+    }
+}
+
+/// `static void forever()`: a loop with no end.
+fn forever() -> M {
+    M {
+        name: "forever",
+        desc: "()V",
+        stack: 0,
+        locals: 0,
+        code: vec![0xa7, 0x00, 0x00],
+        frames: vec![(0, vec![], vec![])],
+    }
+}
+
+/// `static int pick(int k)`: a `tableswitch` over 1 to 3, and for any
+/// other key a `lookupswitch` over -5, 100 and 7000.
+fn pick() -> M {
+    #[rustfmt::skip]
+    let code = vec![
+        0x1a,                               // 0: iload_0
+        0xaa, 0x00, 0x00,                   // 1: tableswitch, padded to 4
+        0x00, 0x00, 0x00, 0x24,             // 4: default 37
+        0x00, 0x00, 0x00, 0x01,             // 8: low 1
+        0x00, 0x00, 0x00, 0x03,             // 12: high 3
+        0x00, 0x00, 0x00, 0x1b,             // 16: 1 -> 28
+        0x00, 0x00, 0x00, 0x1e,             // 20: 2 -> 31
+        0x00, 0x00, 0x00, 0x21,             // 24: 3 -> 34
+        0x10, 0x0b, 0xac,                   // 28: bipush 11 ireturn
+        0x10, 0x16, 0xac,                   // 31: bipush 22 ireturn
+        0x10, 0x21, 0xac,                   // 34: bipush 33 ireturn
+        0x1a,                               // 37: iload_0
+        0xab, 0x00,                         // 38: lookupswitch, padded to 40
+        0x00, 0x00, 0x00, 0x28,             // 40: default 78
+        0x00, 0x00, 0x00, 0x03,             // 44: 3 pairs
+        0xff, 0xff, 0xff, 0xfb, 0x00, 0x00, 0x00, 0x22, // 48: -5 -> 72
+        0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x24, // 56: 100 -> 74
+        0x00, 0x00, 0x1b, 0x58, 0x00, 0x00, 0x00, 0x26, // 64: 7000 -> 76
+        0x04, 0xac,                         // 72: iconst_1 ireturn
+        0x05, 0xac,                         // 74: iconst_2 ireturn
+        0x06, 0xac,                         // 76: iconst_3 ireturn
+        0x02, 0xac,                         // 78: iconst_m1 ireturn
+    ];
+    M {
+        name: "pick",
+        desc: "(I)I",
+        stack: 1,
+        locals: 1,
+        code,
+        frames: [28, 31, 34, 37, 72, 74, 76, 78]
+            .into_iter()
+            .map(|o| (o, vec![INT], vec![]))
+            .collect(),
+    }
+}
+
+/// `static long shuffle(int a, long b)`: the stack instructions on a mix
+/// of `int` and `long` values.
+fn shuffle() -> M {
+    M {
+        name: "shuffle",
+        desc: "(IJ)J",
+        stack: 6,
+        locals: 3,
+        #[rustfmt::skip]
+        code: vec![
+            0x1f, 0x1a, 0x5b, 0x85, // 0: lload_1 iload_0 dup_x2 i2l
+            0x61, 0x5d, 0x58, 0x85, // 4: ladd dup2_x1 pop2 i2l
+            0x69, 0x1a, 0x06, 0x5f, // 8: lmul iload_0 iconst_3 swap
+            0x64, 0x85, 0x5e, 0x58, // 12: isub i2l dup2_x2 pop2
+            0x65, 0x5c, 0x61, 0xad, // 16: lsub dup2 ladd lreturn
+        ],
+        frames: vec![],
+    }
+}
+
+/// The methods every test's class holds.
+fn methods() -> Vec<M> {
+    vec![
+        sum(),
+        mix(),
+        div("div", 0x6c),
+        div("rem", 0x70),
+        null_load(),
+        forever(),
+        pick(),
+        shuffle(),
+    ]
+}
+
+fn vm_with(mode: JitMode, call_threshold: u32, lines: Option<Arc<Mutex<Vec<LogLine>>>>) -> Vm {
+    let mut source = MemorySource::new();
+    source.add_class("J", class(&methods()));
+    let config = VmConfig {
+        log: Arc::new(move |line| {
+            if let Some(lines) = &lines {
+                lines.lock().unwrap().push(line);
+            }
+        }),
+        jit: JitConfig {
+            mode,
+            call_threshold,
+            ..JitConfig::default()
+        },
+        ..VmConfig::default()
+    };
+    Vm::new(config, Arc::new(source), Vec::new())
+}
+
+/// Calls `J.<name>` with `args` on an attached thread.
+fn call(vm: &Vm, name: &str, desc: &str, args: &[Value]) -> Result<Value, String> {
+    vm.attach("test", |ctx| match ctx.call_static("J", name, desc, args) {
+        Ok(v) => Ok(v),
+        Err(Throw::Exception(e)) => Err(ctx.describe_exception(e)),
+        Err(Throw::Stop) => Err("stopped".to_owned()),
+    })
+}
+
+/// The answers of every method to a few arguments.
+fn answers(vm: &Vm) -> Vec<Result<Value, String>> {
+    let mut all = Vec::new();
+    for n in [0, 1, 10, 5000] {
+        all.push(call(vm, "sum", "(I)I", &[Value::Int(n)]));
+    }
+    for (x, n) in [(1, 0), (0x1234_5678_9abc, 7), (-1, 100)] {
+        all.push(call(vm, "mix", "(JI)J", &[Value::Long(x), Value::Int(n)]));
+    }
+    for (a, b) in [(7, 2), (-7, 2), (i32::MIN, -1), (5, 0), (i32::MAX, -1)] {
+        all.push(call(vm, "div", "(II)I", &[Value::Int(a), Value::Int(b)]));
+        all.push(call(vm, "rem", "(II)I", &[Value::Int(a), Value::Int(b)]));
+    }
+    all.push(call(vm, "nullLoad", "()I", &[]));
+    for k in [i32::MIN, -5, 0, 1, 2, 3, 4, 100, 7000, 7001] {
+        all.push(call(vm, "pick", "(I)I", &[Value::Int(k)]));
+    }
+    for (a, b) in [(5, 100), (-3, i64::MIN), (0, 0)] {
+        all.push(call(
+            vm,
+            "shuffle",
+            "(IJ)J",
+            &[Value::Int(a), Value::Long(b)],
+        ));
+    }
+    all
+}
+
+#[test]
+fn compiled_methods_answer_as_the_interpreter_does() {
+    let interpreted = vm_with(JitMode::Off, 1000, None);
+    let compiled = vm_with(JitMode::Eager, 1000, None);
+    let want = answers(&interpreted);
+    assert_eq!(answers(&compiled), want);
+    assert_eq!(
+        want[0..4],
+        [
+            Ok(Value::Int(0)),
+            Ok(Value::Int(0)),
+            Ok(Value::Int(45)),
+            Ok(Value::Int(12_497_500))
+        ]
+    );
+    let stats = compiled.jit_stats();
+    assert_eq!(
+        (stats.compiled, stats.refused, stats.failed),
+        (7, 0, 0),
+        "{stats:?}"
+    );
+    // The division by zero and the null array left for the interpreter,
+    // which threw.
+    assert_eq!(stats.exits, 3, "{stats:?}");
+    assert_eq!(interpreted.jit_stats().compiled, 0);
+}
+
+#[test]
+fn a_loop_entered_from_the_interpreter_finishes_in_compiled_code() {
+    // Calls never make `sum` hot; its loop does, at its second run of the
+    // budget, and the interpreter goes on in the compiled loop at the
+    // third.
+    let vm = vm_with(JitMode::On, 0, None);
+    let n = 100_000;
+    let got = call(&vm, "sum", "(I)I", &[Value::Int(n)]);
+    let want = (0..i64::from(n)).sum::<i64>() as i32;
+    assert_eq!(got, Ok(Value::Int(want)));
+    let stats = vm.jit_stats();
+    assert_eq!(
+        (stats.hot_by_loops, stats.compiled, stats.loops_entered),
+        (1, 1, 1),
+        "{stats:?}"
+    );
+}
+
+/// Waits until `vm`'s threads all wait, as a pause leaves them.
+fn parks(vm: &Vm) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Some(a) = vm.activity()
+            && a.threads > 0
+            && a.waiting == a.threads
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn a_compiled_loop_pauses_and_stops() {
+    let vm = vm_with(JitMode::Eager, 1000, None);
+    vm.spawn("spin", |ctx| {
+        ctx.call_static("J", "forever", "()V", &[]).map(drop)
+    })
+    .expect("the thread starts");
+    vm.pause();
+    assert!(parks(&vm), "the loop reached a safepoint and parked");
+    vm.resume();
+    vm.stop();
+    assert!(
+        vm.wait_finished(Some(Duration::from_secs(10))),
+        "the loop stopped"
+    );
+    assert_eq!(vm.jit_stats().compiled, 1);
+}
+
+#[test]
+fn a_panic_in_a_helper_ends_only_its_own_game() {
+    let lines: Arc<Mutex<Vec<LogLine>>> = Arc::default();
+    let broken = vm_with(JitMode::Eager, 1000, Some(Arc::clone(&lines)));
+    let other = vm_with(JitMode::Eager, 1000, None);
+    enter::tests::PANIC_IN.store(broken.shared.id, Ordering::Relaxed);
+    broken
+        .spawn("spin", |ctx| {
+            ctx.call_static("J", "forever", "()V", &[]).map(drop)
+        })
+        .expect("the thread starts");
+    assert!(
+        broken.wait_finished(Some(Duration::from_secs(10))),
+        "the thread ended"
+    );
+    assert!(broken.is_stopping(), "the panic stopped its machine");
+    let logged = lines.lock().unwrap();
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.level == LogLevel::Err && l.text.contains("internal error")),
+        "{logged:?}"
+    );
+    drop(logged);
+    // The other game runs on, compiled.
+    assert_eq!(
+        call(&other, "sum", "(I)I", &[Value::Int(10)]),
+        Ok(Value::Int(45))
+    );
+    assert!(other.jit_stats().compiled >= 1);
+}
+
+#[test]
+fn a_method_with_no_loop_that_would_leave_stays_interpreted_when_hot() {
+    let vm = vm_with(JitMode::On, 2, None);
+    for _ in 0..3 {
+        assert!(call(&vm, "nullLoad", "()I", &[]).is_err());
+        call(&vm, "div", "(II)I", &[Value::Int(9), Value::Int(3)]).unwrap();
+    }
+    let stats = vm.jit_stats();
+    // `div` leaves only for a zero divisor, so it compiles.
+    assert_eq!((stats.compiled, stats.refused), (1, 1), "{stats:?}");
+}
+
+#[test]
+fn methods_compile_once_hot_and_not_before() {
+    let vm = vm_with(JitMode::On, 3, None);
+    for _ in 0..2 {
+        call(&vm, "sum", "(I)I", &[Value::Int(5)]).unwrap();
+    }
+    assert_eq!(vm.jit_stats().compiled, 0);
+    call(&vm, "sum", "(I)I", &[Value::Int(5)]).unwrap();
+    let stats: JitStats = vm.jit_stats();
+    assert_eq!(
+        (stats.compiled, stats.code_bytes > 0),
+        (1, true),
+        "{stats:?}"
+    );
+}
