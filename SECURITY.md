@@ -271,11 +271,14 @@ section says is in scope.
 **Memory**
 
 - The heap counts memory the way a phone does. A game made of very many
-  tiny objects uses several times its heap limit in real memory, about
-  ten times in a test with many small timer tasks.
+  tiny objects uses several times its heap limit in real memory. An
+  object with no fields counts 8 bytes and takes 64 bytes of the host, 16
+  of them for the view compiled code reads the object through. So plain
+  objects take about eight times their heap, and a test with many small
+  timer tasks about 15 times.
 - Each object a thread holds locked also takes an entry outside the heap,
   so a game that locks very many small objects at once uses more real
-  memory than the ten times above.
+  memory than the 15 times above.
 - `String.intern` keeps a second copy of each interned string, and a
   table entry for it, outside the heap: about the heap's size again for
   long strings, and more for very short ones.

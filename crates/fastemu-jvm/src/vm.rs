@@ -468,9 +468,12 @@ impl Vm {
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         properties.extend(config.properties.iter().cloned());
+        let heap = Heap::new(config.heap_bytes);
+        #[cfg(feature = "jit")]
+        let heap = heap.with_boolean_arrays(classes.prim_array(crate::class::ArrayType::Boolean));
         let state = VmState {
             classes,
-            heap: Heap::new(config.heap_bytes),
+            heap,
             threads: HashMap::new(),
             next_thread: 1,
             thread_names: 0,

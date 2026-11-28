@@ -323,6 +323,22 @@ Rust value attached to the object for classes implemented in Rust (a
 string's characters, a buffer's contents, a thread's state, later an
 image's pixels).
 
+**Views for compiled code.** Compiled code cannot rely on how Rust lays
+out an object's body, so beside the slab the heap keeps a table of views,
+16 bytes for each slot: the address of the body, its length in fields or
+elements, the kind of body and the class. The kinds are fields, each
+array type with `boolean[]` apart from `byte[]`, and a free slot.
+Compiled code finds an object's view by its handle and checks three
+things before it reads or writes the body: the handle is inside the
+table, the kind is the one the instruction needs, and the index is below
+the length. A free slot fails every check. So a wrong handle gives a
+wrong value inside the same game, never a read or write outside its
+objects. The heap sets a slot's view when it places an object there,
+clears it when a collection frees the object, and cuts the table with
+the slab. A body never moves or changes size once it is placed. Debug
+builds compare every live object with its view at each collection. A
+build without the `jit` feature keeps no views.
+
 The collector is a precise, non-moving mark and sweep. Its roots:
 
 - every thread's frames: the locals and operand stacks of each frame,
@@ -403,12 +419,14 @@ count. The `OutOfMemoryError` itself is made without a check, so it can
 always be thrown.
 
 The count follows a phone, not the host. An object counts 8 bytes and 4 or
-8 for each field, while the host gives it a slab entry and 16 bytes a
-field, so a game made of very many tiny objects holds several times its
-heap in real memory, about ten times in a test with many small timer
-tasks. A monitor entry for each locked object and a second copy of each
-interned string also live outside the count. The heap lives as long as the
-machine, which is freed when the last `Vm` handle and the last of its
+8 for each field, while the host gives it a slab entry of 48 bytes, the
+view of 16 bytes above and 16 bytes a field. So a game made of very many
+tiny objects holds several times its heap in real memory: about eight
+times for objects with no fields, and about 15 times in a test with many
+small timer tasks. `HeapStats::view_bytes` reports what the views take.
+A monitor entry for each locked object and a second copy of each
+interned string also live outside the count. The heap lives as long as
+the machine, which is freed when the last `Vm` handle and the last of its
 threads let go of it: a game that has ended gives its memory back once its
 threads have ended, while its tile stays open (see [Using a virtual machine
 from the host](#using-a-virtual-machine-from-the-host)).

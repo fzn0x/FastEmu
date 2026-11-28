@@ -9,8 +9,13 @@
 //! Each object remembers the size it was last counted at, so a payload
 //! that changes size after allocation can be counted again with
 //! [`Heap::recount`] and a collection can tell what it freed.
+//!
+//! With the compiler built in, the heap also keeps a view of each object
+//! for compiled code, in `view`.
 
 mod payload;
+#[cfg(feature = "jit")]
+mod view;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -94,6 +99,8 @@ pub(crate) struct HeapObject {
     /// the padding after `class`. A size past `u32::MAX` counts as
     /// `u32::MAX`.
     counted: u32,
+    /// Never replaced once the object is on the heap: compiled code reads
+    /// and writes it at the address its view holds.
     pub(crate) body: Body,
     pub(crate) payload: Option<Box<dyn Payload>>,
 }
@@ -145,6 +152,11 @@ pub struct HeapStats {
     pub collections: u64,
     /// Objects freed by all collections so far.
     pub freed_objects: u64,
+    /// Host bytes of the views compiled code reads objects through: 16
+    /// for each slot the table of views has room for, beside the slots
+    /// themselves. 0 in a build without the compiler. Not counted in
+    /// `used_bytes`, which counts as a phone would.
+    pub view_bytes: usize,
 }
 
 pub(crate) struct Heap {
@@ -160,6 +172,9 @@ pub(crate) struct Heap {
     live: usize,
     collections: u64,
     freed: u64,
+    /// The view of each slot of `objects`, for compiled code.
+    #[cfg(feature = "jit")]
+    views: view::Views,
 }
 
 impl Heap {
@@ -177,7 +192,17 @@ impl Heap {
             live: 0,
             collections: 0,
             freed: 0,
+            #[cfg(feature = "jit")]
+            views: view::Views::default(),
         }
+    }
+
+    /// This heap, told the class of `boolean[]`, whose views compiled code
+    /// tells from those of `byte[]`. Set before the first allocation.
+    #[cfg(feature = "jit")]
+    pub(crate) fn with_boolean_arrays(mut self, class: ClassId) -> Self {
+        self.views.set_booleans(class);
+        self
     }
 
     pub(crate) fn limit(&self) -> usize {
@@ -195,6 +220,10 @@ impl Heap {
             live_objects: self.live,
             collections: self.collections,
             freed_objects: self.freed,
+            #[cfg(feature = "jit")]
+            view_bytes: self.views.bytes(),
+            #[cfg(not(feature = "jit"))]
+            view_bytes: 0,
         }
     }
 
@@ -242,16 +271,22 @@ impl Heap {
         if self.used > self.threshold {
             self.gc_requested = true;
         }
-        match self.free.pop() {
+        #[cfg(feature = "jit")]
+        let view = self.views.of(&mut obj);
+        let index = match self.free.pop() {
             Some(index) => {
-                self.objects[index as usize] = Some(obj);
-                ObjRef::from_index(index as usize)
+                let index = index as usize;
+                self.objects[index] = Some(obj);
+                index
             }
             None => {
                 self.objects.push(Some(obj));
-                ObjRef::from_index(self.objects.len() - 1)
+                self.objects.len() - 1
             }
-        }
+        };
+        #[cfg(feature = "jit")]
+        self.views.set(index, view);
+        ObjRef::from_index(index)
     }
 
     /// Counts the change in the size of `r` since it was last counted, as
@@ -405,6 +440,8 @@ impl Heap {
             if self.marks[index / 64] & (1 << (index % 64)) == 0 {
                 *slot = None;
                 self.free.push(index as u32);
+                #[cfg(feature = "jit")]
+                self.views.free(index);
                 freed += 1;
             } else {
                 // Only a payload can change size after allocation; fields
@@ -412,6 +449,8 @@ impl Heap {
                 if obj.payload.is_some() {
                     obj.counted = obj.measure();
                 }
+                #[cfg(all(feature = "jit", debug_assertions))]
+                self.views.assert_agrees(index, obj);
                 used += obj.counted as usize;
                 live += 1;
             }
@@ -421,6 +460,8 @@ impl Heap {
         while matches!(self.objects.last(), Some(None)) {
             self.objects.pop();
         }
+        #[cfg(feature = "jit")]
+        self.views.truncate(self.objects.len());
         // The slots past the shrunk slab are at the list's end. The rest
         // go highest first, so that allocation takes the lowest one.
         let len = self.objects.len() as u32;
