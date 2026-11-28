@@ -2,9 +2,13 @@
 //! the clip restricts drawing exactly, translation only moves it, and
 //! font metrics match what text covers.
 
+use std::time::Instant;
+
 use fastemu_core::FontSizes;
 use fastemu_gfx::anchor::{BASELINE, BOTTOM, HCENTER, LEFT, RIGHT, TOP};
-use fastemu_gfx::{Face, Font, FontLibrary, Graphics, Size, Style, Surface, TextRendering};
+use fastemu_gfx::{
+    Face, Font, FontLibrary, GfxError, Graphics, MAX_PIXELS, Size, Style, Surface, TextRendering,
+};
 
 /// A small deterministic random source (xorshift), so failures repeat.
 struct Rng(u64);
@@ -213,4 +217,32 @@ fn screens_present_as_frames() {
     assert_eq!((frame.width(), frame.height(), frame.serial()), (4, 2, 9));
     assert_eq!(frame.pixel(1, 1), Some(0xFF00_FF00));
     assert!(frame.pixels().iter().all(|&p| p >> 24 == 0xFF));
+}
+
+/// A drawing call runs to its end, however much it covers. SECURITY.md
+/// lists it as a known limit: FastEmu does not limit the CPU a game
+/// spends drawing, and only the size of one image, 2^25 pixels, bounds a
+/// fill. The audit timed one fill down the tallest image, 1 by 2^25
+/// pixels, at 1.9 s in a release build. This column is a 128th of it, so
+/// a debug build stays quick.
+#[test]
+fn a_fill_down_a_tall_image_draws_every_row() {
+    assert_eq!(MAX_PIXELS, 1 << 25);
+    // One pixel more than an image may hold is refused before it is made.
+    assert!(matches!(
+        Surface::new_mutable(1, (1 << 25) + 1),
+        Err(GfxError::OutOfMemory)
+    ));
+    let fonts = fonts();
+    let height = 1 << 18;
+    let mut column = Surface::new_mutable(1, height).unwrap();
+    let mut g = Graphics::new(&column, fonts.default_font()).unwrap();
+    g.set_color(0xFF_0000);
+    let began = Instant::now();
+    g.fill_triangle(&mut column, -5, 0, 5, 0, 0, height);
+    let took = began.elapsed();
+    println!("one fill down 1 by {height} pixels took {took:?}");
+    // Every row of the column lies in the triangle, and none is left out.
+    let missed = column.pixels().iter().position(|&p| p != 0xFFFF_0000);
+    assert_eq!(missed, None, "the fill left out row {missed:?}");
 }
