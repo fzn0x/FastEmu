@@ -6,9 +6,9 @@
 //! screen, the Ubuntu runtime's fonts and foreground service are gone; the
 //! run loop, input, surface and lifecycle handling are upstream's. A frame
 //! gpui asks for after a pause is drawn at once, without the display's
-//! vsync, and the clock is read at most once a frame (see
-//! [`request_frame_callback`]). The text system falls back to Android's
-//! Roboto instead of Zed's Lilex.
+//! vsync, and only the coarse clock is read, which takes no call into the
+//! kernel (see [`request_frame_callback`]). The text system falls back to
+//! Android's Roboto instead of Zed's Lilex.
 
 use std::{
     cell::{OnceCell, RefCell},
@@ -69,10 +69,10 @@ static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
 /// Whether a Choreographer callback is posted and hasn't fired yet.
 static FRAME_CALLBACK_POSTED: AtomicBool = AtomicBool::new(false);
 
-/// When the pending frame was asked for, and when the last frame was
-/// drawn, in nanoseconds of the monotonic clock: the vsync's time for a
-/// frame at a vsync, the coarse clock's for a frame drawn at once.
-static PENDING_FRAME_AT: AtomicI64 = AtomicI64::new(0);
+/// When the window last took a frame's scene to present, in nanoseconds
+/// of the coarse monotonic clock. A frame drawn late, on a busy device,
+/// moves the next one later too, so two frames never reach the display in
+/// one refresh.
 static LAST_FRAME_AT: AtomicI64 = AtomicI64::new(i64::MIN / 2);
 
 /// A frame asked for this long or more after the last one is drawn at
@@ -196,9 +196,8 @@ pub(crate) fn wake_run_loop() {
     }
 }
 
-unsafe extern "C" fn frame_callback(frame_time_nanos: i64, _data: *mut c_void) {
+unsafe extern "C" fn frame_callback(_frame_time_nanos: i64, _data: *mut c_void) {
     FRAME_CALLBACK_POSTED.store(false, Ordering::Release);
-    PENDING_FRAME_AT.store(frame_time_nanos, Ordering::Relaxed);
     FRAME_PENDING.store(true, Ordering::Release);
 }
 
@@ -220,18 +219,15 @@ pub(crate) fn request_frame_callback() {
         return;
     }
     // A frame is pending or a vsync is on its way; gpui asks for another
-    // frame afterwards if it still has work. Neither reads the clock, so
-    // it is read at most once a frame.
+    // frame afterwards if it still has work.
     if FRAME_PENDING.load(Ordering::Acquire) || FRAME_CALLBACK_POSTED.load(Ordering::Acquire) {
         return;
     }
-    let now = coarse_now_nanos();
     if frame_gap_passed(
-        now,
+        coarse_now_nanos(),
         LAST_FRAME_AT.load(Ordering::Relaxed),
         coarse_resolution_nanos(),
     ) {
-        PENDING_FRAME_AT.store(now, Ordering::Relaxed);
         FRAME_PENDING.store(true, Ordering::Release);
         return;
     }
@@ -241,7 +237,6 @@ pub(crate) fn request_frame_callback() {
         let choreographer = AChoreographer_getInstance();
         if choreographer.is_null() {
             // No vsync source: refresh on the run loop's next tick instead.
-            PENDING_FRAME_AT.store(now, Ordering::Relaxed);
             FRAME_PENDING.store(true, Ordering::Release);
             return;
         }
@@ -252,6 +247,7 @@ pub(crate) fn request_frame_callback() {
 
 /// Called as the window takes a frame's scene to present.
 pub(crate) fn frame_presented() {
+    LAST_FRAME_AT.store(coarse_now_nanos(), Ordering::Relaxed);
     if DRAWING.load(Ordering::Acquire) {
         PRESENTED.store(true, Ordering::Release);
     }
@@ -883,11 +879,8 @@ impl Platform for AndroidPlatform {
 
             // Refresh when a frame was asked for: at once, or at the vsync
             // the Choreographer callback marked. Only gpui's frame waker
-            // asks, so a tick with nothing new draws nothing. The frame
-            // counts as drawn before gpui draws it, so a frame gpui asks for
-            // as it finishes waits for the next vsync.
+            // asks, so a tick with nothing new draws nothing.
             if FRAME_PENDING.swap(false, Ordering::AcqRel) {
-                LAST_FRAME_AT.store(PENDING_FRAME_AT.load(Ordering::Relaxed), Ordering::Relaxed);
                 let primary = self.common.borrow().window.clone();
                 // A hidden window has no surface to present to; gpui's
                 // contract is that the platform doesn't request its frames.

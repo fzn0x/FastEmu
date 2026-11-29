@@ -86,10 +86,11 @@ Kept with small edits: `dispatcher.rs`, `jni_env.rs`, `events.rs`,
   before painting, so a game at 20 frames a second had two or three
   vsyncs for each frame it drew. Each vsync reads the clock two or three
   times, and on the Android emulator each read is a call into its kernel.
-  Here the decision reads the coarse clock, which the vDSO answers from
-  memory, at most once a frame, and a vsync's own time stands for the
-  frames drawn at it. A frame gpui asks for while it draws one, before
-  the window takes the scene, is met by that frame (`refresh_window` in
+  Here the decision reads only the coarse clock, which the vDSO answers
+  from memory: once as a frame is asked for, and once as the window takes
+  its scene, so a frame drawn late on a busy device moves the next one
+  later too. A frame gpui asks for while it draws one, before the window
+  takes the scene, is met by that frame (`refresh_window` in
   `platform.rs`).
 - JNI entry points belong to `io.github.fzn0x.fastemu.NativeBridge`.
 - Errors are logged directly instead of through Zed's `util::ResultExt`,
