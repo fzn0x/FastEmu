@@ -466,6 +466,35 @@ fn find_midlet_classes_within(
     found
 }
 
+/// The parts of [`Suite::open`] that read no file, for the fuzz targets in
+/// `fuzz/`. `cargo fuzz` builds with `--cfg fuzzing`; no other build has
+/// this module.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    use std::path::{Path, PathBuf};
+
+    use fastemu_core::SuiteInfo;
+
+    use super::{ZipArchive, attributes};
+
+    /// What [`super::Suite::open`] makes of `jar` and the bytes of a JAD
+    /// beside it, which may be empty.
+    pub fn read_info(jar: &ZipArchive, jad: &[u8]) -> (SuiteInfo, Vec<String>) {
+        let jad = if jad.is_empty() {
+            Vec::new()
+        } else {
+            attributes::parse(jad)
+        };
+        super::read_info(jar, jad, jar.byte_len() as u64, "fuzz")
+    }
+
+    /// The places in `dir` a JAD's `MIDlet-Jar-URL` value `url` may name.
+    pub fn jar_candidates(dir: &Path, url: &str) -> Vec<PathBuf> {
+        super::jar_candidates(dir, url)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::zip::testing::{

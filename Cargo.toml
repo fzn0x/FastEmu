@@ -35,6 +35,9 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 # Crates that must call platform C APIs (the Android entry point) opt out in
 # their own manifests and keep each unsafe block next to a SAFETY comment.
 unsafe_code = "deny"
+# `cargo fuzz` builds the crates with `--cfg fuzzing`, which opens the
+# entry points the targets in fuzz/ call (see docs/building.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
