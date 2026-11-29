@@ -289,8 +289,8 @@ no tap.
 
 | What | Value |
 | --- | --- |
-| Date | 2026-11-28, from 05:43 to 07:04 UTC |
-| FastEmu | main at commit `86d393c` with the window changes of issues [#108](https://github.com/fzn0x/FastEmu/issues/108) and [#110](https://github.com/fzn0x/FastEmu/issues/110), the release build for x86_64 |
+| Date | 2026-11-29, from 12:55 to 14:17 UTC |
+| FastEmu | main at commit `c9defe6`, with the compiler of issues [#114](https://github.com/fzn0x/FastEmu/issues/114) and [#115](https://github.com/fzn0x/FastEmu/issues/115) and the window and sound changes of [#124](https://github.com/fzn0x/FastEmu/issues/124) and [#125](https://github.com/fzn0x/FastEmu/issues/125), the release build for x86_64 |
 | J2ME Loader | 1.9.0, the open release, with the settings it gives a new game: 240x320, GLES drawing, no frame limit, keypad shown |
 | Both apps | installed fresh with `adb install -g`, then compiled with `cmd package compile -m speed -f` |
 | Emulator | Android emulator 34.2.16, a Pixel 8 with Android 15, API 35, x86_64, the Google Play system image |
@@ -301,73 +301,74 @@ Each number is the median of the 4 runs, with the smallest and the
 largest in brackets. Times are in milliseconds and memory in MiB. The
 emulator runs x86_64 Android on the computer's own processor, so these
 are not a phone's numbers. Both apps ran on the same emulator the same
-way, so the comparison holds. This run came before the interpreter
-changes of issue [#77](https://github.com/fzn0x/FastEmu/issues/77), so
-FastEmu's kernel times here are those of the interpreter before them.
+way, so the comparison holds.
 
 ### Android in short
 
 - **Processor time.** In the six moving games both ran, FastEmu's app
-  took 116 to 198 ms of processor time a second, and J2ME Loader 35 to
-  70: 2.8 to 3.4 times less. On Skocko's still screen FastEmu took 14.2,
-  and J2ME Loader 2.0.
+  took 111 to 205 ms of processor time a second, and J2ME Loader 39 to
+  88: 2.3 to 2.9 times less. On Skocko's still screen FastEmu took 6.3,
+  and J2ME Loader 2.3.
 - **What changed.** Before
   [issue #108](https://github.com/fzn0x/FastEmu/issues/108), FastEmu's
   window redrew at every refresh of the display while a game ran, and
-  enlarged each new frame on the processor. It took 900 to 1040 ms a
-  second in the same games, about a whole core, and 399 on Skocko's
-  still screen. Issue #108 made the window draw only when a game has
-  something new, and let the graphics card enlarge the screen: 140 to
-  243 ms a second.
-  [Issue #110](https://github.com/fzn0x/FastEmu/issues/110) then made
-  fewer graphics calls in each frame. The window writes a frame's data
-  to the graphics card in one call and binds it once, and keeps a game's
-  screen in the same texture from frame to frame. That took 16 to 20
-  percent off again.
-- **What is left.** Most of it is still the window. In a profile of
-  Block Fall, the window's thread took nearly two thirds of the app's
-  processor time. More than a quarter of that went to the display's
-  frame signal, mostly in reading the clock, which on the emulator is a
-  call into its kernel. Drawing and presenting frames took about two
-  fifths, much of it in calls that go to the computer and back on the
-  emulator. The game's own threads took about a fifth, which
-  [#77](https://github.com/fzn0x/FastEmu/issues/77) and
-  [#78](https://github.com/fzn0x/FastEmu/issues/78) make faster.
-- **Frames shown.** FastEmu shows nearly every frame a game draws: 29.9
-  of the scene's 30 a second, 29.3 of Stick Fight's 29.3, and 28.7 of
-  BombMan's 29.2. In the games that draw 20 frames a second, both apps
-  showed 19.5.
-- **Start.** Close in games: the first frame was on screen 726 to 924
-  ms after the start in FastEmu, and 714 to 790 in J2ME Loader, in the
-  seven games both ran. J2ME Loader was 1.2 times sooner in Tower Guard
-  and Traffic Dash, and about the same in the other five. The scene's
-  first paint came 1.3 times sooner in J2ME Loader: 567 ms against 739.
-- **Memory.** J2ME Loader's game process took 2.1 to 2.5 times less: 35
-  to 42 MiB against 73 to 102. It keeps its list of games in a second
-  process of about 18 MiB, and with both it still took 1.4 to 1.7 times
-  less. FastEmu took 5 to 10 MiB less than before issue #108, with no
-  enlarged copy of each frame. Every game at once took 143 MiB in
-  FastEmu; J2ME Loader runs one game at a time.
-- **Game code.** J2ME Loader ran the CPU kernels 5.1 to 146 times
-  faster once warm, and 4.4 to 44 times faster on the first repetition.
-  See [Where J2ME Loader is faster](#where-j2me-loader-is-faster).
+  enlarged each new frame on the processor: 900 to 1040 ms a second in
+  the same games, about a whole core. Issues #108 and
+  [#110](https://github.com/fzn0x/FastEmu/issues/110) made it draw only
+  when a game has something new, with fewer graphics calls a frame, and
+  issue #124 made every screen upload at the game's own size. Issue #125
+  then took out work the emulator makes dear: on it each precise read of
+  the clock is a call into its kernel, 7 to 100 µs. The window draws a
+  frame at once instead of waiting for a vsync that draws nothing, the
+  mixer reads no clock while nothing plays, and the sound output pauses
+  after 2 s of quiet. In runs of main and #125 side by side, that took 8
+  to 20 percent off the moving games, and Skocko's still screen went
+  from 14.2 ms a second to 6.3 here.
+- **Across runs.** The emulator itself is not the same from one run to
+  the next: J2ME Loader took 13 to 32 percent more in the moving games
+  here than in the run of 2026-11-28 that this page showed before. So
+  each change is measured side by side with the code before it, and the
+  ratios between the two apps of one run are what this page compares.
+- **Frames shown.** FastEmu shows nearly every frame a game draws: 29.3
+  of Stick Fight's 29.3 a second, and 29.1 of BombMan's 29.2. In the
+  games that draw 20 frames a second, both apps showed 19.5.
+- **Start.** The first frame came about as soon in both apps, 997 to
+  1108 ms after the start in FastEmu and 924 to 1100 in J2ME Loader:
+  J2ME Loader 1.1 times sooner in BombMan and Skocko, FastEmu 1.1 times
+  sooner in Star Defender, and the same in the other four. The scene's
+  first paint came 1.4 times sooner in J2ME Loader: 690 ms against 971.
+- **Memory.** J2ME Loader's game process took 2.2 to 2.6 times less: 35
+  to 41 MiB against 75 to 108. It keeps its list of games in a second
+  process of about 17 MiB, and with both it still took 1.5 to 1.9 times
+  less. Every game at once took 151 MiB in FastEmu; J2ME Loader runs one
+  game at a time.
+- **Game code.** FastEmu now compiles the methods a game runs most to
+  machine code on Android too. It ran floating point 1.6 times faster
+  than J2ME Loader, integer arithmetic about as fast, and arrays and
+  `long` arithmetic 1.2 to 1.3 times slower. Where code calls methods
+  and makes objects, J2ME Loader was still 3.4 to 51.4 times faster. On
+  the very first repetition FastEmu was 7.4 times faster at integer
+  arithmetic, before Android's own compiler had warmed up. In the run of
+  2026-11-28, before the compiler, J2ME Loader was 5.1 to 146 times
+  faster in every CPU kernel. See
+  [Where J2ME Loader is faster](#where-j2me-loader-is-faster).
 - **Drawing.** FastEmu was faster in six of the seven drawing kernels
-  compared, 1.1 to 7.8 times. J2ME Loader drew alpha images 1.9 times
+  compared, 1.6 to 8.6 times. J2ME Loader drew alpha images 1.8 times
   faster.
 
 ### The scene on Android
 
-The scene draws 30 frames a second. In FastEmu, its bench log counted
-all 30 a second; the window showed 29.9 of them.
+The scene draws 30 frames a second, and FastEmu's window showed them
+all.
 
 | Measure | FastEmu | J2ME Loader | Ratio |
 | --- | --- | --- | --- |
-| Start to first paint, ms | 739 (582 to 881) | 567 (483 to 659) | J2ME Loader 1.3x sooner |
-| Frames shown a second | 29.9 (29.9 to 30.0) | 29.9 (29.9 to 29.9) | about the same |
-| CPU ms a second | 166.6 (163.1 to 171.0) | 49.8 (47.3 to 54.0) | J2ME Loader 3.3x less |
-| PSS of the game's process, MiB | 71.8 (70.6 to 71.9) | 36.8 (35.5 to 37.3) | J2ME Loader 1.9x less |
-| PSS with J2ME Loader's main process, MiB | 71.8 | 54.4 | J2ME Loader 1.3x less |
-| Peak resident, MiB | 175.2 (174.8 to 175.5) | 149.8 (149.6 to 150.0) | J2ME Loader 1.2x less |
+| Start to first paint, ms | 971 (940 to 1027) | 690 (627 to 859) | J2ME Loader 1.4x sooner |
+| Frames shown a second | 30.1 (29.8 to 30.2) | 29.9 (29.9 to 30.0) | about the same |
+| CPU ms a second | 177.1 (163.9 to 209.4) | 61.2 (57.0 to 67.7) | J2ME Loader 2.9x less |
+| PSS of the game's process, MiB | 76.0 (75.0 to 76.2) | 36.6 (35.4 to 37.2) | J2ME Loader 2.1x less |
+| Peak resident, MiB | 178.5 (178.4 to 178.8) | 148.6 (148.5 to 148.9) | J2ME Loader 1.2x less |
+| PSS with J2ME Loader's main process, MiB | 76.0 | 54.1 | J2ME Loader 1.4x less |
 
 ### The real games on Android
 
@@ -379,33 +380,33 @@ process. Only the first frame and CPU a second show their ranges;
 
 | Game | App | First frame, ms | Drawn | Shown | CPU ms/s | PSS, MiB |
 | --- | --- | --- | --- | --- | --- | --- |
-| Block Fall | FastEmu | 749 (649 to 930) | 19.6 | 19.5 | 116.2 (115.3 to 118.3) | 90.8 |
-| Block Fall | J2ME Loader | 790 (630 to 900) | n/a | 19.5 | 34.7 (31.7 to 36.4) | 36.7 |
-| BombMan | FastEmu | 726 (669 to 830) | 29.2 | 28.7 | 198.2 (170.4 to 222.0) | 93.7 |
-| BombMan | J2ME Loader | 732 (645 to 830) | n/a | 37.1 | 70.2 (63.4 to 78.7) | 41.4 |
-| Shooter | FastEmu | 761 (626 to 815) | 0.0 | none | 8.0 (7.3 to 8.7) | 90.8 |
+| Block Fall | FastEmu | 1048 (962 to 1112) | 19.6 | 19.5 | 110.7 (108.0 to 120.4) | 94.7 |
+| Block Fall | J2ME Loader | 1058 (786 to 1161) | n/a | 19.5 | 39.2 (37.0 to 41.6) | 36.7 |
+| BombMan | FastEmu | 1039 (759 to 1125) | 29.2 | 29.1 | 204.7 (188.1 to 240.6) | 97.4 |
+| BombMan | J2ME Loader | 924 (749 to 972) | n/a | 36.9 | 88.0 (77.7 to 115.5) | 40.9 |
+| Shooter | FastEmu | 1007 (836 to 1249) | 0.0 | none | 0.3 (0.3 to 0.3) | 92.9 |
 | Shooter | J2ME Loader | could not install it | | | | |
-| Skocko | FastEmu | 738 (614 to 796) | 1.0 | 0.9 | 14.2 (13.0 to 14.7) | 72.6 |
-| Skocko | J2ME Loader | 783 (701 to 858) | n/a | 0.9 | 2.0 (1.7 to 2.3) | 35.0 |
-| Star Defender | FastEmu | 777 (664 to 886) | 19.6 | 19.5 | 117.5 (114.6 to 120.7) | 90.8 |
-| Star Defender | J2ME Loader | 761 (620 to 903) | n/a | 19.5 | 38.3 (37.3 to 40.3) | 38.8 |
-| Stick Fight | FastEmu | 764 (714 to 951) | 29.3 | 29.3 | 192.6 (190.4 to 197.2) | 102.4 |
-| Stick Fight | J2ME Loader | 771 (660 to 873) | n/a | 29.3 | 60.7 (59.3 to 61.7) | 41.5 |
-| Tower Guard | FastEmu | 885 (669 to 936) | 19.6 | 19.5 | 117.3 (113.9 to 120.3) | 91.2 |
-| Tower Guard | J2ME Loader | 714 (597 to 800) | n/a | 19.5 | 35.5 (33.7 to 39.0) | 37.4 |
-| Traffic Dash | FastEmu | 924 (644 to 3067) | 19.6 | 19.5 | 117.7 (114.3 to 123.3) | 90.8 |
-| Traffic Dash | J2ME Loader | 756 (707 to 773) | n/a | 19.5 | 38.2 (36.3 to 39.0) | 38.3 |
+| Skocko | FastEmu | 1070 (845 to 1092) | 1.0 | 0.9 | 6.3 (6.3 to 6.7) | 74.9 |
+| Skocko | J2ME Loader | 1003 (832 to 1172) | n/a | 0.9 | 2.3 (2.3 to 2.3) | 34.6 |
+| Star Defender | FastEmu | 1007 (759 to 1035) | 19.6 | 19.5 | 114.5 (113.3 to 117.4) | 95.4 |
+| Star Defender | J2ME Loader | 1100 (734 to 1218) | n/a | 19.5 | 45.0 (42.0 to 52.3) | 38.6 |
+| Stick Fight | FastEmu | 1108 (827 to 1230) | 29.3 | 29.3 | 200.0 (196.3 to 213.1) | 108.0 |
+| Stick Fight | J2ME Loader | 1064 (1011 to 2308) | n/a | 29.3 | 80.2 (71.7 to 87.0) | 41.2 |
+| Tower Guard | FastEmu | 1030 (938 to 1098) | 19.6 | 19.5 | 117.7 (115.9 to 121.3) | 95.7 |
+| Tower Guard | J2ME Loader | 1033 (902 to 1174) | n/a | 19.5 | 41.2 (40.3 to 49.3) | 36.9 |
+| Traffic Dash | FastEmu | 997 (873 to 1080) | 19.5 | 19.5 | 122.3 (112.6 to 277.3) | 95.8 |
+| Traffic Dash | J2ME Loader | 1023 (795 to 1193) | n/a | 19.5 | 45.3 (41.3 to 46.6) | 37.4 |
 
 - **Shooter**, whose suite is named MobileGame: J2ME Loader could not
   install it. Its converter stopped with `Uncaught translation error:
   aa2: stack: overflow`. FastEmu ran it, and the bench's keys took it to
-  its About screen, where it drew no new frames. Android counted no
-  frame of FastEmu's on screen there.
-- **Skocko** draws a new frame once a second, and FastEmu's window now
-  shows just those.
+  its About screen, where it drew no new frames, and FastEmu took 0.3 ms
+  a second there, with its window and its sound output at rest.
+- **Skocko** draws a new frame once a second, and FastEmu's window shows
+  just those.
 - **BombMan** drew 29.2 frames a second in FastEmu, under its frame cap,
-  as on Windows. J2ME Loader has no cap and showed 37.1. So J2ME Loader
-  did more work in it, and still took 2.8 times less processor time.
+  as on Windows. J2ME Loader has no cap and showed 36.9. So J2ME Loader
+  did more work in it, and still took 2.3 times less processor time.
 
 ### Kernels on Android
 
@@ -414,35 +415,33 @@ the first repetition. `+/-1` marks a time under 20 steps of the clock.
 
 | Kernel | FastEmu warm | J2ME Loader warm | Warm ratio | Cold ratio |
 | --- | --- | --- | --- | --- |
-| cpu.int | 483.38 | 14.19 (+/-1) | J2ME Loader 34.1x faster | J2ME Loader 5.4x faster |
-| cpu.call | 177.17 | 1.22 (+/-1) | J2ME Loader 145.7x faster | J2ME Loader 44.2x faster |
-| cpu.sieve | 178.08 | 9.60 (+/-1) | J2ME Loader 18.5x faster | J2ME Loader 10.9x faster |
-| cpu.sort | 156.56 | 4.67 (+/-1) | J2ME Loader 33.6x faster | J2ME Loader 15.2x faster |
-| cpu.actors | 189.92 | 2.62 (+/-1) | J2ME Loader 72.5x faster | J2ME Loader 17.2x faster |
-| cpu.long | 211.75 | 5.29 (+/-1) | J2ME Loader 40.0x faster | J2ME Loader 23.8x faster |
-| cpu.float | 256.42 | 23.41 | J2ME Loader 11.0x faster | J2ME Loader 12.5x faster |
-| cpu.string | 137.88 | 26.86 | J2ME Loader 5.1x faster | J2ME Loader 4.4x faster |
-| cpu.collections | 166.58 | 29.21 | J2ME Loader 5.7x faster | J2ME Loader 5.1x faster |
-| mem.small | 257.00 | 9.50 (+/-1) | J2ME Loader 27.0x faster | J2ME Loader 13.5x faster |
-| mem.arrays | 240.25 | 89.04 | J2ME Loader 2.7x faster | J2ME Loader 2.4x faster |
-| mem.gc | 4.32 (+/-1) | 10.69 (+/-1) | FastEmu 2.5x faster | FastEmu 1.8x faster |
-| draw.fillrect | 138.94 | 158.88 | FastEmu 1.1x faster | FastEmu 1.2x faster |
-| draw.line | 215.17 | 262.00 | FastEmu 1.2x faster | FastEmu 1.3x faster |
-| draw.image | 117.25 | 312.50 | FastEmu 2.7x faster | FastEmu 2.6x faster |
-| draw.alpha | 289.38 | 153.06 | J2ME Loader 1.9x faster | J2ME Loader 1.8x faster |
-| draw.region | 361.00 | 623.50 | FastEmu 1.7x faster | FastEmu 1.8x faster |
-| draw.text | 170.83 | 331.88 | not compared | not compared |
-| draw.rgb | 211.83 | 1647.00 | FastEmu 7.8x faster | FastEmu 7.9x faster |
-| draw.scene | 0.08 (+/-1) | 0.11 (+/-1) | FastEmu 1.3x faster | n/a |
+| cpu.int | 15.37 (+/-1) | 14.39 (+/-1) | J2ME Loader 1.1x faster | FastEmu 7.4x faster |
+| cpu.call | 65.19 | 1.27 (+/-1) | J2ME Loader 51.4x faster | J2ME Loader 16.0x faster |
+| cpu.sieve | 12.64 (+/-1) | 10.37 (+/-1) | J2ME Loader 1.2x faster | about the same |
+| cpu.sort | 21.24 | 5.01 (+/-1) | J2ME Loader 4.2x faster | J2ME Loader 2.3x faster |
+| cpu.actors | 72.54 | 2.85 (+/-1) | J2ME Loader 25.5x faster | J2ME Loader 6.8x faster |
+| cpu.long | 7.48 (+/-1) | 5.55 (+/-1) | J2ME Loader 1.3x faster | about the same |
+| cpu.float | 14.43 (+/-1) | 23.14 | FastEmu 1.6x faster | FastEmu 1.5x faster |
+| cpu.string | 105.35 | 31.27 | J2ME Loader 3.4x faster | J2ME Loader 3.2x faster |
+| cpu.collections | 116.00 | 31.19 | J2ME Loader 3.7x faster | J2ME Loader 3.6x faster |
+| mem.small | 147.88 | 10.53 (+/-1) | J2ME Loader 14.0x faster | J2ME Loader 7.4x faster |
+| mem.arrays | 154.42 | 99.35 | J2ME Loader 1.6x faster | J2ME Loader 1.5x faster |
+| mem.gc | 4.39 (+/-1) | 12.41 (+/-1) | FastEmu 2.8x faster | FastEmu 3.8x faster |
+| draw.fillrect | 85.00 | 169.40 | FastEmu 2.0x faster | FastEmu 1.9x faster |
+| draw.line | 176.25 | 280.75 | FastEmu 1.6x faster | FastEmu 1.7x faster |
+| draw.image | 87.54 | 332.62 | FastEmu 3.8x faster | FastEmu 3.0x faster |
+| draw.alpha | 300.12 | 163.21 | J2ME Loader 1.8x faster | J2ME Loader 1.8x faster |
+| draw.region | 386.62 | 678.25 | FastEmu 1.8x faster | FastEmu 1.7x faster |
+| draw.text | 164.12 | 376.62 | not compared | not compared |
+| draw.rgb | 218.50 | 1889.00 | FastEmu 8.6x faster | FastEmu 8.0x faster |
+| draw.scene | 0.09 (+/-1) | 0.13 (+/-1) | FastEmu 1.5x faster | n/a |
 
 Every CPU and memory kernel printed the same check value in both apps.
 Text is not compared: J2ME Loader draws its medium font at 22 pixels,
 FastEmu at 14.
 
-The whole kernel run took FastEmu 61860 ms of processor time in 63525
-of wall time, 0.97 cores in use, and J2ME Loader 69515 in 63094, 1.10.
-Before issue #108, FastEmu's window drew at every refresh beside the
-kernels, and FastEmu took 1.31 cores.
+The whole kernel run took FastEmu 56885 ms of processor time in 58808
+of wall time, 0.97 cores in use, and J2ME Loader 72595 in 65675, 1.11.
 
 ### Every game at once on Android
 
@@ -450,64 +449,69 @@ J2ME Loader runs one game at a time, so only FastEmu ran this.
 
 | Measure | FastEmu |
 | --- | --- |
-| Last game's first frame, ms | 980 (888 to 1036) |
-| CPU ms a second | 684.2 (549.1 to 727.1) |
-| PSS, MiB | 142.7 (140.5 to 143.9) |
-| Frames shown a second | 56.0 (53.6 to 56.4) |
+| Last first frame, ms | 1282 (978 to 1463) |
+| CPU ms a second | 742.4 (708.4 to 756.7) |
+| PSS, MiB | 150.9 (150.5 to 152.2) |
+| Presents a second | 51.1 (50.5 to 56.6) |
 
-All eight together took about six times what one game that draws 20
-frames a second takes alone. The window draws every game's tile
-whenever one of them has a new frame, 56 times a second here.
+All eight together took about six and a half times what one game that
+draws 20 frames a second takes alone. The window draws every game's tile
+whenever one of them has a new frame, 51 times a second here. That is
+about what the run before #125 measured, 695 ms a second, from 572 to
+784.
 
 ### What the Android bench flagged
 
 - The first kernel run of each app began while the emulator was still
-  busy after the install: after a minute's wait, it was at 3556 busy ms
-  a second before FastEmu's and 3361 before J2ME Loader's. Both apps ran
-  slower in it, FastEmu by up to 44 percent and J2ME Loader by up to 66,
-  and the medians sit with the other three runs.
-- BombMan's first run in each app also began on a busy emulator, at 824
-  busy ms a second before FastEmu's and 612 before J2ME Loader's.
-- In 6 of the 80 measurements, the rest of the emulator took over 500
-  busy ms a second while the samples ran: the first runs of Block Fall
-  and BombMan in FastEmu, and in J2ME Loader the first runs of Skocko
-  and Stick Fight, the second of BombMan and the third of Tower Guard.
-  None of them, nor BombMan's first runs, holds the highest processor
-  time of its row.
-- Traffic Dash's first frame came once after 3.1 s in FastEmu, with a
-  quiet emulator before the start. Its median is 924 ms.
+  busy after the install: after a minute's wait, it was at 1716 busy ms
+  a second before FastEmu's and 1474 before J2ME Loader's. The medians
+  sit with the other three runs.
+- In 11 of the 80 measurements, the rest of the emulator took over 500
+  busy ms a second while the samples ran, at most 1155: seven of
+  FastEmu's, among them the scene's first run and Traffic Dash's second,
+  which holds that row's highest processor time, 277.3, and four of J2ME
+  Loader's. No median depends on them.
+- The scene's first paint and the games' first frames came later in both
+  apps than in the run of 2026-11-28, by a quarter to a third: the
+  emulator's own speed, as above.
 
 ## Where J2ME Loader is faster
 
 J2ME Loader turns a game's classes into Android's own format when it
 installs the game. Android's runtime then runs them, and compiles the
-busy parts to machine code as they run. FastEmu interprets every
-instruction in a virtual machine of its own, as on Windows. So J2ME
-Loader ran the CPU kernels 5.1 to 146 times faster once warm, and 4.4 to
-44 times faster on the very first repetition. It made small objects 27.0
-times faster and arrays 2.7 times faster. FastEmu was faster at a full
-collection, 4.32 ms against 10.69.
+busy parts to machine code as they run, with inlining and fast
+allocation. FastEmu runs a game in a virtual machine of its own: it
+interprets each method first and compiles it with Cranelift once it is
+hot, and every call, allocation and library method goes through the
+virtual machine's own Rust code.
 
-In drawing, J2ME Loader was faster at alpha images, 1.9 times. FastEmu
+So FastEmu now runs arithmetic about as fast as J2ME Loader, and
+floating point 1.6 times faster. J2ME Loader was 1.2 to 1.3 times faster
+at arrays and `long` arithmetic, and far faster where code calls methods
+and makes objects: 51.4 times in calls, 25.5 times in the actors kernel,
+4.2 times in sorting, 3.4 and 3.7 times in strings and collections, and
+14.0 and 1.6 times in making small objects and arrays. FastEmu was
+faster at a full collection, 4.39 ms against 12.41. The next steps are
+issues of FastEmu's
+[v0.3.0](https://github.com/fzn0x/FastEmu/milestone/4).
+
+In drawing, J2ME Loader was faster at alpha images, 1.8 times. FastEmu
 was faster at the other six kernels compared.
 
-In the games, the larger cost is still FastEmu's window.
-[Issue #108](https://github.com/fzn0x/FastEmu/issues/108) made it draw
-only when a game has something new, and let the graphics card enlarge
-the screen. That took FastEmu from about a whole core in a game to 140
-to 243 ms a second.
-[Issue #110](https://github.com/fzn0x/FastEmu/issues/110) made fewer
-graphics calls in each frame, down to 116 to 198. Most of the rest is
-the window handling the display's frame signal and handing frames to
-the graphics card. Issues [#77](https://github.com/fzn0x/FastEmu/issues/77) and
-[#78](https://github.com/fzn0x/FastEmu/issues/78) make game code faster:
-a faster interpreter, then compiling busy code to machine code.
+In the games, the larger cost is still FastEmu's window, not game code.
+In a profile of Block Fall after #125, the window's thread took 60
+percent of the app, and nearly half of that went to Vulkan calls, which
+on the emulator pass through a pipe to the computer and back. Copying
+each frame into the graphics card's memory and laying out the window
+took most of the rest. A sleeping game thread is still woken by every
+change in the virtual machine, and on the emulator each wake reads the
+clock.
 
 J2ME Loader also took less memory. Its game process holds the game and
 its drawing, and its list of games is in a second process. FastEmu's one
 process holds the whole app beside the game: its interface, its library
 and its graphics. Counting both of J2ME Loader's processes, it still took
-1.4 to 1.7 times less.
+1.5 to 1.9 times less.
 
 ## How it was measured on Windows
 
