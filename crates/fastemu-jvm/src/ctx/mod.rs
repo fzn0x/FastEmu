@@ -62,6 +62,10 @@ pub struct Ctx<'vm> {
     /// as far as the machine knows it. Compiled code is entered only with
     /// room above it ([`crate::jit::has_room`]).
     pub(crate) stack_floor: usize,
+    /// How many of this thread's waits a wake ended before their
+    /// deadline, for tests that check what wakes a thread.
+    #[cfg(test)]
+    pub(crate) wakes: u32,
 }
 
 impl<'vm> Ctx<'vm> {
@@ -88,6 +92,8 @@ impl<'vm> Ctx<'vm> {
             // A stack the machine did not make, as an attached thread's,
             // is taken to have this much left below where it entered.
             stack_floor: crate::thread::stack_here().saturating_sub(HOST_STACK),
+            #[cfg(test)]
+            wakes: 0,
         }
     }
 
@@ -151,6 +157,10 @@ impl<'vm> Ctx<'vm> {
             topic,
         };
         let timed_out = self.shared.cond.wait(&mut self.state, deadline, interest);
+        #[cfg(test)]
+        if !timed_out {
+            self.wakes += 1;
+        }
         self.mark(Doing::Running);
         self.unpark_stack();
         if self.shared.is_stopping() {

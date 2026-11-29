@@ -19,6 +19,8 @@
 
 mod portable;
 // The Win32 event and timer calls are foreign functions.
+#[cfg(test)]
+mod wakes;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
@@ -400,5 +402,65 @@ mod tests {
             t.join().unwrap();
         }
         assert!(state.1.waiters.lock().is_empty());
+    }
+
+    /// Puts a waiter for `interest` in `queue` with a signal of its own,
+    /// as a thread that joined and blocks would be, and returns the signal.
+    fn waiter(queue: &WaitQueue, interest: Interest) -> Arc<Signal> {
+        let signal = Arc::new(Signal::new());
+        queue.waiters.lock().push(Waiter {
+            signal: Arc::clone(&signal),
+            interest,
+        });
+        signal
+    }
+
+    /// Whether `signal` was raised, and lowers it. A raised signal ends
+    /// its wait at once; one not raised waits out a millisecond.
+    fn raised(signal: &Signal) -> bool {
+        !signal.wait(Some(Instant::now() + Duration::from_millis(1)))
+    }
+
+    #[test]
+    fn a_notify_wakes_only_the_waiters_it_concerns() {
+        let queue = WaitQueue::default();
+        let (t1, t2) = (ThreadId(1), ThreadId(2));
+        let (a, b) = (ObjRef::from_index(10), ObjRef::from_index(11));
+        let of = |thread, topic| Interest {
+            thread: Some(thread),
+            topic,
+        };
+        let sleeper = waiter(&queue, of(t1, Topic::Own));
+        let on_a = waiter(&queue, of(t2, Topic::Monitor(a)));
+        let changes = waiter(&queue, Interest::HOST);
+        let all = [&sleeper, &on_a, &changes];
+        let woken = |notify: &dyn Fn()| {
+            notify();
+            all.map(|s| raised(s))
+        };
+        assert_eq!(woken(&|| queue.notify_changed()), [false, false, true]);
+        assert_eq!(woken(&|| queue.notify_monitor(b)), [false, false, false]);
+        assert_eq!(woken(&|| queue.notify_monitor(a)), [false, true, false]);
+        assert_eq!(woken(&|| queue.notify_thread(t1)), [true, false, false]);
+        // A thread is woken by its own wake whatever it waits for.
+        assert_eq!(woken(&|| queue.notify_thread(t2)), [false, true, false]);
+        assert_eq!(woken(&|| queue.notify_thread(ThreadId(3))), [false; 3]);
+        assert_eq!(woken(&|| queue.notify_all()), [true; 3]);
+    }
+
+    #[test]
+    fn a_wake_without_the_lock_reaches_a_thread_whatever_it_waits_for() {
+        let queue = WaitQueue::default();
+        let lock = Mutex::new(());
+        let mut guard = lock.lock();
+        queue.notify_all_unlocked();
+        let own = Interest {
+            thread: Some(ThreadId(1)),
+            topic: Topic::Own,
+        };
+        let start = Instant::now();
+        let timed_out = queue.wait(&mut guard, Some(start + Duration::from_secs(10)), own);
+        assert!(!timed_out, "the wait returned at once");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
