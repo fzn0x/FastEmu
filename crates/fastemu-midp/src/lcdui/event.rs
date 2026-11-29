@@ -63,7 +63,7 @@ fn pass(ctx: &mut Ctx<'_>) -> JResult<()> {
     tick_screen(ctx)?;
     paint_pending(ctx)?;
     run_serial(ctx)?;
-    if ctx.wait_posted(Some(Instant::now()))? || ready(ctx) {
+    if ctx.has_posted() || ready(ctx) {
         return Ok(());
     }
     let deadline = next_deadline(ctx);
@@ -89,18 +89,27 @@ fn pass(ctx: &mut Ctx<'_>) -> JResult<()> {
     Ok(())
 }
 
-/// Whether the next pass has work it can do now.
+/// Whether the next pass has work it can do now. The clock is read only
+/// when a time decides it: a pass runs for each repaint, and on some
+/// devices, such as the Android emulator, each read is a call into the
+/// kernel.
 fn ready(ctx: &mut Ctx<'_>) -> bool {
-    let now = Instant::now();
     let st = state(ctx);
-    let paint_due = st.dirty.is_some() && st.next_frame_at().is_none_or(|at| now >= at);
-    !st.inputs.is_empty()
+    if !st.inputs.is_empty()
         || !st.internal.is_empty()
         || st.requested.is_some()
-        || paint_due
+        || (st.dirty.is_some() && st.next_frame_at().is_none())
         || (st.dirty.is_none() && !st.serial.is_empty())
-        || st.repeat.is_some_and(|(_, at)| now >= at)
-        || st.tick_at.is_some_and(|at| now >= at)
+    {
+        return true;
+    }
+    let paint_at = st.dirty.and(st.next_frame_at());
+    let deadlines = [paint_at, st.repeat.map(|(_, at)| at), st.tick_at];
+    if deadlines.iter().all(Option::is_none) {
+        return false;
+    }
+    let now = Instant::now();
+    deadlines.into_iter().flatten().any(|at| now >= at)
 }
 
 /// The earliest time the loop must wake without being notified.
@@ -292,11 +301,11 @@ pub fn set_visible(ctx: &mut Ctx<'_>, visible: bool) -> JResult<()> {
 
 /// Sends `keyRepeated` for the held key when its time comes.
 fn repeat_key(ctx: &mut Ctx<'_>) -> JResult<()> {
-    let now = Instant::now();
     let st = state(ctx);
     let Some((code, at)) = st.repeat else {
         return Ok(());
     };
+    let now = Instant::now();
     if now < at {
         return Ok(());
     }
@@ -315,8 +324,11 @@ fn repeat_key(ctx: &mut Ctx<'_>) -> JResult<()> {
 
 /// Gives a shown high-level screen its timer tick.
 fn tick_screen(ctx: &mut Ctx<'_>) -> JResult<()> {
+    let Some(at) = state(ctx).tick_at else {
+        return Ok(());
+    };
     let now = Instant::now();
-    if state(ctx).tick_at.is_none_or(|at| now < at) {
+    if now < at {
         return Ok(());
     }
     state(ctx).tick_at = None;

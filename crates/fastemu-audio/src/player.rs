@@ -140,7 +140,9 @@ impl Player {
             let media_time_us = voice.media_time_us();
             mixer.emit(events, self.id, PlayerEventKind::Started { media_time_us });
             Ok(())
-        })
+        })?;
+        self.engine.wake_output();
+        Ok(())
     }
 
     /// Stops playing and keeps the media time, with a short fade so the

@@ -54,11 +54,16 @@ pub struct Engine {
     pub(crate) shared: Arc<Shared>,
 }
 
+/// Called when a sound starts, so an output that paused while nothing
+/// played starts its stream again.
+pub(crate) type OutputWaker = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) struct Shared {
     mixer: Mutex<Mixer>,
     pub events: EventQueue,
     soundfont: Mutex<Option<SoundFont>>,
     next_id: AtomicU64,
+    output_waker: Mutex<Option<OutputWaker>>,
 }
 
 impl Engine {
@@ -70,6 +75,7 @@ impl Engine {
                 events: EventQueue::default(),
                 soundfont: Mutex::new(None),
                 next_id: AtomicU64::new(1),
+                output_waker: Mutex::new(None),
             }),
         }
     }
@@ -90,6 +96,27 @@ impl Engine {
     /// Delivers the events queued so far. Call with the mixer unlocked.
     pub(crate) fn deliver(&self) {
         self.shared.events.deliver();
+    }
+
+    /// Sets what a sound that starts calls, or `None`.
+    #[cfg(any(feature = "output", test))]
+    pub(crate) fn set_output_waker(&self, waker: Option<OutputWaker>) {
+        *self.shared.output_waker.lock() = waker;
+    }
+
+    /// Tells the output a sound started: a player, a tone, or a group
+    /// that was paused. Call with the mixer unlocked.
+    pub(crate) fn wake_output(&self) {
+        let waker = self.shared.output_waker.lock().clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    /// Whether nothing would be heard: no player started in a group that
+    /// plays, and no sound fading out.
+    pub fn is_quiet(&self) -> bool {
+        self.lock().is_quiet()
     }
 
     pub fn sample_rate(&self) -> u32 {

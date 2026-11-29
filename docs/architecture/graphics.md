@@ -488,3 +488,67 @@ checks nulls first; `non_null(option)` turns a missing reference into
   destination itself must throw `IllegalArgumentException`.
 - `DirectUtils.getDirectGraphics(g)` wraps the same `Graphics`; its calls
   are the `Graphics` methods in the `nokia` module.
+
+## From a frame to the screen
+
+The rasterizer draws into the instance's screen. What the app does with
+each frame, and what that costs, is the window's part.
+
+- After each paint or flush, the instance hands the app a `Frame`: the
+  screen's pixels and a serial number. It calls the app's notification,
+  once until the app reads again.
+- The notification wakes the window. The window reads every game's
+  latest frame and draws itself once. A frame it drew already costs
+  nothing: frames are told apart by their serial.
+- Where GPUI draws with wgpu, on Android and Linux, a frame goes to the
+  graphics card at the game's own size, and the card enlarges it with the
+  nearest filter. Elsewhere the processor enlarges it to the size it is
+  shown, since the graphics card would blur it.
+- On Android, the window draws as soon as a game has a new frame, when
+  its last frame is at least 1/60 s old. Only frames that come sooner, as
+  in a scroll, wait for the display's next vsync. A game draws 10 to 30
+  frames a second, so its frames need no frame signal from the display
+  at all. `crates/gpui_android/README.md` has the details.
+
+### What a frame costs on Android
+
+On the Android emulator, a read of the precise clock is a call into the
+emulator's kernel, whose clock source has no vDSO support. One read took
+7 to 100 microseconds there, the more the busier the computer was, and a
+read of the coarse clock 4 nanoseconds. A phone answers both from
+memory. So FastEmu reads the precise clock only where a time decides
+something:
+
+- The window reads only the coarse clock: once as a frame is asked for,
+  and once as it presents it. Before issue
+  [#125](https://github.com/fzn0x/FastEmu/issues/125), a frame of a game
+  at 20 frames a second cost two or three vsyncs, and each vsync two or
+  three clock reads in Android's Choreographer.
+- The window reads the clock for a game's link prompt only.
+- The sound mixer reads it only for a slice with a sound to play, and the
+  Android app's sound output pauses after 2 s with nothing to play.
+- A game's event thread reads it only when a key repeat, a deferred paint
+  or a screen's timer is due, and `Thread.sleep` reads it once less.
+
+A simpleperf profile of Block Fall on the emulator, 10 s at 2000 samples
+a second, before and after #125. Shares of the window's thread, which
+does the frames:
+
+| Where the window's thread spends its time | Before | After |
+| --- | --- | --- |
+| The window's thread, of the app | 73% | 60% |
+| Choreographer: asking for a vsync and taking it | 14% | none |
+| Clock reads in Choreographer | 12% | none |
+| Clock reads in FastEmu's window and view | 2% | none |
+| Clock reads in GPUI's frame request | 1% | 10% |
+| Clock reads in Android's surface code | 3% | 9% |
+| Vulkan calls, through the emulator's pipe to the computer | 28% | 46% |
+| Copies into the graphics card's memory | 13% | 10% |
+| Layout and paint of the window | 11% | 9% |
+
+The after profile ran on a busier computer, so its clock reads and pipe
+calls cost more each. What is left is the Vulkan calls: each frame
+acquires, submits and presents an image, and wgpu makes and drops a
+staging buffer for each write and polls its fences, and on the emulator
+each of these calls goes to the computer and back. The window also lays
+out and paints its whole view for each frame of a game.

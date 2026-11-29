@@ -370,7 +370,10 @@ each game a part of the audio thread's time instead.
   each sound, charges the time to the sound's game, and keeps a running
   average of what a frame of each sound costs. A render is charged at
   most its slice, so a thread the system stopped in the middle charges no
-  more than that. A game's debt stops at the burst.
+  more than that. A game's debt stops at the burst. A slice with no sound
+  playing reads no clock. In a quiet game that is every slice, 375 a
+  second at 48 kHz, and on the Android emulator each read of the clock is
+  a call into its kernel.
 - A game's sounds are offered in the order they started. Its oldest sound
   always plays. A later one plays while its average cost, added to those
   of the sounds before it, fits in the game's part of the slice, less an
@@ -490,6 +493,15 @@ What the budget does not do:
   rate and format (f32, f64, i32, i16, i8, u16 or u8), with stereo folded
   to mono or padded for wider layouts. A thread owns the stream. When the
   device goes away it reopens the default device, retrying every second.
+- `AudioOutput::open_with(&engine, options)` can pause the stream once
+  nothing has played for `pause_when_quiet`. Nothing plays when no player
+  is started in a group that plays and no sound is fading out. The first
+  player started, tone played or group resumed after that starts the
+  stream again, as late as the device is to start a stream. The Android
+  app pauses after 2 s: a quiet game then keeps no audio thread busy,
+  where AAudio's thread took 5 to 10 ms of processor time a second on the
+  Android emulator to play silence. The desktop app keeps its stream
+  running.
 - Without a device, `NullOutput::start(&engine)` renders in real time and
   throws the sound away. Games that wait for `END_OF_MEDIA` (an intro
   jingle, a voice line) need time to move, so the apps should fall back

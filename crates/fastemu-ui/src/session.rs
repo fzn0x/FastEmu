@@ -198,6 +198,14 @@ impl Session {
     /// Returns whether anything changed. Frames are compared by serial, so
     /// an unchanged picture costs nothing.
     pub fn poll(&mut self, now: Instant) -> bool {
+        self.poll_with(|| now)
+    }
+
+    /// [`Session::poll`], with the time of the poll read from `now` only
+    /// when a link request needs it. The window polls every game for each
+    /// frame it draws, and on some devices, such as the Android emulator,
+    /// a read of the clock is a call into the kernel.
+    pub fn poll_with(&mut self, now: impl FnOnce() -> Instant) -> bool {
         let mut changed = false;
         if let Some(frame) = self.instance.frame()
             && self
@@ -234,7 +242,7 @@ impl Session {
                 if self.link.as_ref().is_none_or(|asked| asked.url != link) {
                     self.link = Some(AskedLink {
                         url: link,
-                        asked_at: now,
+                        asked_at: now(),
                     });
                 }
                 changed = true;

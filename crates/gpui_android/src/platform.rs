@@ -4,17 +4,20 @@
 //! instead of starting an extra-window Activity. The IME bridge, clipboard,
 //! credentials, cursor icons, thermal and Battery Saver reports, the splash
 //! screen, the Ubuntu runtime's fonts and foreground service are gone; the
-//! run loop, vsync, input, surface and lifecycle handling are upstream's.
-//! The text system falls back to Android's Roboto instead of Zed's Lilex.
+//! run loop, input, surface and lifecycle handling are upstream's. A frame
+//! gpui asks for after a pause is drawn at once, without the display's
+//! vsync, and only the coarse clock is read, which takes no call into the
+//! kernel (see [`request_frame_callback`]). The text system falls back to
+//! Android's Roboto instead of Zed's Lilex.
 
 use std::{
     cell::{OnceCell, RefCell},
     ffi::{OsString, c_void},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Duration,
 };
 
 use android_activity::{AndroidApp, AndroidAppWaker};
@@ -55,14 +58,44 @@ unsafe extern "C" {
 
 type ChoreographerFrameCallback = unsafe extern "C" fn(frame_time_nanos: i64, data: *mut c_void);
 
-/// Set by the Choreographer callback (called on the main thread's looper
-/// at the vsync after a frame was requested, so no synchronization beyond
-/// the atomic). Checked at the end of each event-loop tick to decide
-/// whether to call window.refresh().
+/// Set when the window draws on the event loop's next tick: by the
+/// Choreographer callback at a vsync, or by [`request_frame_callback`] for
+/// a frame drawn at once. Only the main thread sets and clears it (the
+/// callback runs on its looper), so no synchronization beyond the atomic.
+/// Checked at the end of each event-loop tick to decide whether to call
+/// window.refresh().
 static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Whether a Choreographer callback is posted and hasn't fired yet.
 static FRAME_CALLBACK_POSTED: AtomicBool = AtomicBool::new(false);
+
+/// When the window last took a frame's scene to present, in nanoseconds
+/// of the coarse monotonic clock. A frame drawn late, on a busy device,
+/// moves the next one later too, so two frames never reach the display in
+/// one refresh.
+static LAST_FRAME_AT: AtomicI64 = AtomicI64::new(i64::MIN / 2);
+
+/// A frame asked for this long or more after the last one is drawn at
+/// once, with no vsync to wait for; one asked for sooner waits for the
+/// display's next vsync. A game draws 10 to 30 frames a second, so each of
+/// its frames is drawn as it comes, and the display's frame signal is not
+/// asked for at all. A scroll or an animation asks again right after each
+/// frame, so it keeps to the vsync. Frames this far apart fall in
+/// different refreshes of a 60 Hz or faster display, so it shows each.
+const FRAME_GAP_NANOS: i64 = 1_000_000_000 / 60;
+
+/// Set while gpui draws a frame for the run loop. gpui asks for a frame
+/// then too: its first update of a frame ends while the window is still
+/// dirty. A request made before the window took the frame's scene is met
+/// by that frame; one made after it, by an animation or a change made
+/// while drawing, gets the next frame. See [`refresh_window`].
+static DRAWING: AtomicBool = AtomicBool::new(false);
+/// Whether the window took a scene during the frame being drawn.
+static PRESENTED: AtomicBool = AtomicBool::new(false);
+/// Whether gpui asked for a frame during the frame being drawn, before
+/// and after the window took its scene.
+static ASKED_BEFORE_PRESENT: AtomicBool = AtomicBool::new(false);
+static ASKED_AFTER_PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Live guards from `prevent_idle_sleep`.
 static IDLE_SLEEP_GUARDS: AtomicUsize = AtomicUsize::new(0);
@@ -113,14 +146,45 @@ fn request_path_prompt(
     paths
 }
 
-/// When the window last presented, if no frame has started since. Only the
-/// main thread uses it; upstream's `thread_local!` became a mutex because
-/// clippy 1.99 misreports its const initializer.
-static LAST_PRESENT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// The monotonic clock, coarse: the time of the kernel's last tick, a few
+/// milliseconds behind at most. The vDSO answers it from memory. A precise
+/// read takes a call into the kernel wherever the clock source has no vDSO
+/// support, as on the Android emulator, where it costs 7 to 100
+/// microseconds.
+fn coarse_now_nanos() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes only the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut now) };
+    now.tv_sec * 1_000_000_000 + now.tv_nsec
+}
 
-/// A frame that starts within this long of the last present continues a
-/// run of frames; after a longer gap it follows an idle pause.
-const FRAME_RUN_GAP: Duration = Duration::from_millis(50);
+/// How far the coarse clock may be behind: one kernel tick, read once.
+fn coarse_resolution_nanos() -> i64 {
+    static RESOLUTION: OnceLock<i64> = OnceLock::new();
+    *RESOLUTION.get_or_init(|| {
+        let mut res = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_getres writes only the timespec it is given.
+        let ok = unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut res) } == 0;
+        if ok {
+            res.tv_sec * 1_000_000_000 + res.tv_nsec
+        } else {
+            10_000_000
+        }
+    })
+}
+
+/// Whether a frame asked for at `now` comes at least [`FRAME_GAP_NANOS`]
+/// after the last one, at `last`. Either may be up to `resolution` behind
+/// the real time, so a gap within that of the limit counts as too short.
+fn frame_gap_passed(now: i64, last: i64, resolution: i64) -> bool {
+    now.saturating_sub(last) >= FRAME_GAP_NANOS + resolution
+}
 
 pub(crate) fn wake_run_loop() {
     if let Some(waker) = RUN_LOOP_WAKER
@@ -137,17 +201,34 @@ unsafe extern "C" fn frame_callback(_frame_time_nanos: i64, _data: *mut c_void) 
     FRAME_PENDING.store(true, Ordering::Release);
 }
 
-/// Asks for a refresh on the next vsync. Called through the window's frame
-/// waker, which gpui invokes while the window is dirty or still animating, so
-/// an idle window stops waking at the panel's refresh rate. gpui's web and
-/// Wayland backends drive their frame loops the same way.
+/// Asks for a refresh: on the run loop's next tick when the last frame is
+/// at least [`FRAME_GAP_NANOS`] old, else at the next vsync. Called through
+/// the window's frame waker, which gpui invokes while the window is dirty
+/// or still animating, so an idle window draws nothing and asks for no
+/// vsync. gpui's web and Wayland backends drive their frame loops the
+/// same way. Always called on the main thread, during a tick of the run
+/// loop, which draws a pending frame before it sleeps again.
 pub(crate) fn request_frame_callback() {
-    // A vsync already arrived and the run loop refreshes before it polls
-    // again; gpui asks for another frame afterwards if it still has work.
-    if FRAME_PENDING.load(Ordering::Acquire) {
+    if DRAWING.load(Ordering::Acquire) {
+        let asked = if PRESENTED.load(Ordering::Acquire) {
+            &ASKED_AFTER_PRESENT
+        } else {
+            &ASKED_BEFORE_PRESENT
+        };
+        asked.store(true, Ordering::Release);
         return;
     }
-    if FRAME_CALLBACK_POSTED.swap(true, Ordering::AcqRel) {
+    // A frame is pending or a vsync is on its way; gpui asks for another
+    // frame afterwards if it still has work.
+    if FRAME_PENDING.load(Ordering::Acquire) || FRAME_CALLBACK_POSTED.load(Ordering::Acquire) {
+        return;
+    }
+    if frame_gap_passed(
+        coarse_now_nanos(),
+        LAST_FRAME_AT.load(Ordering::Relaxed),
+        coarse_resolution_nanos(),
+    ) {
+        FRAME_PENDING.store(true, Ordering::Release);
         return;
     }
     // SAFETY: called on the main thread, whose looper android-activity
@@ -156,21 +237,41 @@ pub(crate) fn request_frame_callback() {
         let choreographer = AChoreographer_getInstance();
         if choreographer.is_null() {
             // No vsync source: refresh on the run loop's next tick instead.
-            FRAME_CALLBACK_POSTED.store(false, Ordering::Release);
             FRAME_PENDING.store(true, Ordering::Release);
-            wake_run_loop();
             return;
         }
+        FRAME_CALLBACK_POSTED.store(true, Ordering::Release);
         AChoreographer_postFrameCallback64(choreographer, frame_callback, std::ptr::null_mut());
     }
 }
 
-/// Called whenever the window presents. While frames that present run back
-/// to back, the run loop asks for the next vsync before it paints.
+/// Called as the window takes a frame's scene to present.
 pub(crate) fn frame_presented() {
-    *LAST_PRESENT_AT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    LAST_FRAME_AT.store(coarse_now_nanos(), Ordering::Relaxed);
+    if DRAWING.load(Ordering::Acquire) {
+        PRESENTED.store(true, Ordering::Release);
+    }
+}
+
+/// Has gpui draw `window`, then asks for the frame gpui still wants: one
+/// it asked for after the window took the scene, or any it asked for when
+/// no scene was taken, as when gpui put the frame off.
+fn refresh_window(window: &AndroidWindowStatePtr) {
+    PRESENTED.store(false, Ordering::Release);
+    ASKED_BEFORE_PRESENT.store(false, Ordering::Release);
+    ASKED_AFTER_PRESENT.store(false, Ordering::Release);
+    DRAWING.store(true, Ordering::Release);
+    window.refresh();
+    DRAWING.store(false, Ordering::Release);
+    let after = ASKED_AFTER_PRESENT.load(Ordering::Acquire);
+    let again = if PRESENTED.load(Ordering::Acquire) {
+        after
+    } else {
+        after || ASKED_BEFORE_PRESENT.load(Ordering::Acquire)
+    };
+    if again {
+        request_frame_callback();
+    }
 }
 
 /// Requests the first frame on the calling thread, which must have a Looper
@@ -533,8 +634,9 @@ impl AndroidPlatform {
             }
             MainEvent::ConfigChanged { .. } => self.resync_primary_window(),
             MainEvent::RedrawNeeded { .. } => {
-                if let Some(window_ptr) = self.common.borrow().window.clone() {
-                    window_ptr.refresh();
+                let window_ptr = self.common.borrow().window.clone();
+                if let Some(window_ptr) = window_ptr {
+                    refresh_window(&window_ptr);
                 }
             }
             MainEvent::GainedFocus | MainEvent::LostFocus => {
@@ -740,8 +842,12 @@ impl Platform for AndroidPlatform {
             // (`frame_callback` runs as a looper task and sets
             // FRAME_PENDING), a runnable from another thread (the dispatcher
             // wakes the looper), a main-thread event from android-activity,
-            // or a JNI event (`wake_run_loop`).
-            self.android_app.poll_events(None, |event| match event {
+            // or a JNI event (`wake_run_loop`). A frame asked for during the
+            // last tick, as gpui finished drawing, is drawn without a wait.
+            let timeout = FRAME_PENDING
+                .load(Ordering::Acquire)
+                .then_some(Duration::ZERO);
+            self.android_app.poll_events(timeout, |event| match event {
                 android_activity::PollEvent::Wake => {}
                 android_activity::PollEvent::Timeout => {}
                 android_activity::PollEvent::Main(main_event) => {
@@ -771,30 +877,17 @@ impl Platform for AndroidPlatform {
             self.sync_window_visibility();
             self.apply_keep_screen_on();
 
-            // Refresh on vsync (FRAME_PENDING set by the Choreographer
-            // callback). gpui's window.refresh() short-circuits when nothing
-            // is dirty.
+            // Refresh when a frame was asked for: at once, or at the vsync
+            // the Choreographer callback marked. Only gpui's frame waker
+            // asks, so a tick with nothing new draws nothing.
             if FRAME_PENDING.swap(false, Ordering::AcqRel) {
                 let primary = self.common.borrow().window.clone();
-                // While frames that present run back to back (scrolling,
-                // animations, a running game), ask for the next vsync before
-                // painting, as Android's own animations do: a paint that
-                // overruns the frame budget then starts the next frame right
-                // away instead of waiting for a further vsync.
-                if LAST_PRESENT_AT
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                    .is_some_and(|at| at.elapsed() < FRAME_RUN_GAP)
-                {
-                    request_frame_callback();
-                }
                 // A hidden window has no surface to present to; gpui's
                 // contract is that the platform doesn't request its frames.
                 if let Some(window_ptr) = primary
                     && window_ptr.is_visible()
                 {
-                    window_ptr.refresh();
+                    refresh_window(&window_ptr);
                 }
             }
         }
@@ -1050,4 +1143,23 @@ impl Platform for AndroidPlatform {
         Rc::new(DummyKeyboardMapper)
     }
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = 1_000_000;
+
+    #[test]
+    fn a_frame_after_a_pause_is_drawn_at_once() {
+        // A game at 30 frames a second, on a coarse clock of 4 ms.
+        assert!(frame_gap_passed(1_000 * MS, 967 * MS, 4 * MS));
+        // A frame asked for right after the last waits for the vsync.
+        assert!(!frame_gap_passed(1_000 * MS, 995 * MS, 4 * MS));
+        // Within the clock's resolution of the gap: too close to tell.
+        assert!(!frame_gap_passed(1_000 * MS, 980 * MS, 4 * MS));
+        // The first frame of all.
+        assert!(frame_gap_passed(0, i64::MIN / 2, 4 * MS));
+    }
 }

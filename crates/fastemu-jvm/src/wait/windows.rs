@@ -113,10 +113,12 @@ impl Signal {
                 return woke != WAIT_OBJECT_0;
             }
         }
-        // No timer: whole milliseconds on the system tick, rounded up.
+        // No timer: whole milliseconds on the system tick, rounded up. A
+        // tick-based timeout can end a little early, and callers take a
+        // passed deadline at its word.
         let millis = u32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(INFINITE - 1);
         // SAFETY: as in `reset`.
         let woke = unsafe { WaitForSingleObject(self.event.0, millis) };
-        woke != WAIT_OBJECT_0
+        woke != WAIT_OBJECT_0 && Instant::now() >= deadline
     }
 }

@@ -200,6 +200,19 @@ impl Mixer {
         }
     }
 
+    /// Whether nothing would be heard: no voice started in a group that
+    /// plays, and no tail fading out.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.tails.is_empty()
+            && !self.slots.values().any(|slot| {
+                slot.voice.state == PlayerState::Started
+                    && self
+                        .groups
+                        .get(&slot.group)
+                        .is_some_and(|group| !group.paused)
+            })
+    }
+
     /// Renders `out.len() / 2` stereo frames.
     pub fn render(&mut self, out: &mut [f32], events: &EventQueue) {
         out.fill(0.0);
@@ -256,7 +269,10 @@ impl Mixer {
     /// again. The clock is read before the first voice and after each
     /// voice that rendered, and the time between two reads is charged to
     /// the group of the voice that rendered and counted against its turn's
-    /// pace. With no budget, no clock is read and every voice plays.
+    /// pace. A slice with no voice playing reads no clock: in a quiet game
+    /// that is every slice, and on some devices, such as the Android
+    /// emulator, each read is a call into the kernel. With no budget, no
+    /// clock is read and every voice plays.
     fn mix_voices(&mut self, chunk: &mut [f32], events: &EventQueue) {
         let slew = self.slew();
         let rate = self.rate;
@@ -287,7 +303,9 @@ impl Mixer {
             self.plan(budget, slice_ns, frames, &order, &mut turns);
         }
         let cap = budget.map_or(0, RenderBudget::cap_ns);
-        let mut last_read = budget.map(|_| self.clock.now_ns());
+        let mut last_read = budget
+            .filter(|_| !order.is_empty())
+            .map(|_| self.clock.now_ns());
         let mut failed: Vec<(PlayerId, String)> = Vec::new();
         let mut turn = 0;
         let mut previous = None;
@@ -789,6 +807,68 @@ mod tests {
         /// each made what it played, and at most one block more.
         fn spent_ns(engine: &Engine, voices: &[PlayerId], percent: u64) -> u64 {
             voices.iter().map(|&v| frame(engine, v)).sum::<u64>() * ns_per_frame(percent)
+        }
+
+        /// A clock that counts its reads.
+        #[derive(Default)]
+        struct CountingClock(AtomicU64);
+
+        impl Clock for CountingClock {
+            fn now_ns(&self) -> u64 {
+                self.0.fetch_add(1, Ordering::Relaxed)
+            }
+        }
+
+        #[test]
+        fn starts_wake_the_output_and_quiet_follows_what_plays() {
+            let engine = Engine::new(EngineConfig { sample_rate: RATE });
+            let wakes = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&wakes);
+            engine.set_output_waker(Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })));
+            let group = engine.create_group();
+            assert!(engine.is_quiet());
+            let wav = crate::wav::tests::pcm16_wav(RATE, 1, &vec![1000; 32_000]);
+            let player = group.create_player(&wav, None).unwrap();
+            assert!(engine.is_quiet(), "made, not started");
+            player.start().unwrap();
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            assert!(!engine.is_quiet());
+            // A paused game is not heard once its fade ends; its resume
+            // wakes the output.
+            group.set_paused(true);
+            slices(&engine, 10);
+            assert!(engine.is_quiet());
+            group.set_paused(false);
+            assert_eq!(wakes.load(Ordering::Relaxed), 2);
+            assert!(!engine.is_quiet());
+            // A stop fades out, then all is quiet.
+            player.stop().unwrap();
+            slices(&engine, 10);
+            assert!(engine.is_quiet());
+            group.play_tone(69, 50, 100).unwrap();
+            assert_eq!(wakes.load(Ordering::Relaxed), 3);
+            assert!(!engine.is_quiet());
+            engine.set_output_waker(None);
+            player.start().unwrap();
+            assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        }
+
+        #[test]
+        fn a_slice_with_nothing_playing_reads_no_clock() {
+            let engine = Engine::new(EngineConfig { sample_rate: RATE });
+            let clock = Arc::new(CountingClock::default());
+            engine.set_clock(clock.clone());
+            engine.set_render_budget(Some(RenderBudget::DEFAULT));
+            let group = engine.create_group();
+            slices(&engine, 100);
+            assert_eq!(clock.0.load(Ordering::Relaxed), 0);
+            // A playing voice is timed: a read before it and one after.
+            let costs = Arc::new(TestClock::default());
+            costly(&engine, &group, &costs, 1, 1, 0.01);
+            slices(&engine, 10);
+            assert_eq!(clock.0.load(Ordering::Relaxed), 20);
         }
 
         #[test]

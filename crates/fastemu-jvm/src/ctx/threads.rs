@@ -56,18 +56,30 @@ impl Ctx<'_> {
     /// (and clearing the flag) if the thread is interrupted.
     pub fn sleep(&mut self, duration: Duration) -> JResult<()> {
         let deadline = Instant::now() + duration;
+        // Whether the deadline passed. The wait tells, as it reads the
+        // clock to wait at all, so the sleep reads it once more, at the
+        // start, and a wake by another thread's change costs no read of
+        // its own: on some devices, such as the Android emulator, each read
+        // is a call into the kernel. A sleep of no time waits for nothing.
+        let mut passed = duration.is_zero();
         loop {
             if self.take_interrupt() {
                 return Err(
                     self.new_exception("java/lang/InterruptedException", Some("sleep interrupted"))
                 );
             }
-            if Instant::now() >= deadline {
+            if passed {
                 break;
             }
-            self.wait_raw(Some(deadline))?;
+            passed = self.wait_raw(Some(deadline))?;
         }
         self.park_while_paused()
+    }
+
+    /// Whether tasks [`crate::Vm::post`] queued are waiting for
+    /// [`Ctx::run_posted`].
+    pub fn has_posted(&self) -> bool {
+        !self.state.posted.is_empty()
     }
 
     /// Waits while the virtual machine is paused, so a sleep or wait that

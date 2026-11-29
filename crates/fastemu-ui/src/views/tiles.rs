@@ -331,17 +331,18 @@ impl FastEmuView {
         cx.notify();
     }
 
-    /// Reads every game's latest frame, status and log lines, at `now`. The
-    /// open log follows its game's new lines while it shows the last line;
-    /// scrolled up to read older ones, it stays where it is.
-    pub(super) fn poll_tiles(&mut self, now: Instant) {
+    /// Reads every game's latest frame, status and log lines, at the time
+    /// `now` reads, which is asked only when a game asks to open a link.
+    /// The open log follows its game's new lines while it shows the last
+    /// line; scrolled up to read older ones, it stays where it is.
+    pub(super) fn poll_tiles(&mut self, now: &mut dyn FnMut() -> Instant) {
         let focused = self.focused;
         let log_open = self.log_open;
         let following = self.log_scroll.is_scrolled_to_end().unwrap_or(true);
         let mut scroll_to = None;
         for tile in &mut self.tiles {
             let before = tile.session.log.len() + tile.session.log.dropped() as usize;
-            tile.session.poll(now);
+            tile.session.poll_with(&mut *now);
             let grew = tile.session.log.len() + tile.session.log.dropped() as usize != before;
             if log_open && Some(tile.id) == focused {
                 tile.session.log.mark_seen();

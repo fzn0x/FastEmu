@@ -77,6 +77,21 @@ Kept with small edits: `dispatcher.rs`, `jni_env.rs`, `events.rs`,
   pressed `*` and released `8`, and the phone's `*` key stayed held.
 - The text system loads `/system/fonts` only and falls back to Roboto; the
   port also loaded the runtime's fonts and fell back to Zed's Lilex.
+- Frames are drawn when gpui asks for one, and at once when the last frame
+  is at least 1/60 s old: a game's frame, 10 to 30 a second, reaches the
+  screen as soon as the game draws it, with no wait for the display's
+  vsync. Only frames asked for sooner, as in a scroll, wait for the vsync
+  through Choreographer. Upstream asked Choreographer for every frame, and
+  while frames came within 50 ms of each other it asked for the next vsync
+  before painting, so a game at 20 frames a second had two or three
+  vsyncs for each frame it drew. Each vsync reads the clock two or three
+  times, and on the Android emulator each read is a call into its kernel.
+  Here the decision reads only the coarse clock, which the vDSO answers
+  from memory: once as a frame is asked for, and once as the window takes
+  its scene, so a frame drawn late on a busy device moves the next one
+  later too. A frame gpui asks for while it draws one, before the window
+  takes the scene, is met by that frame (`refresh_window` in
+  `platform.rs`).
 - JNI entry points belong to `io.github.fzn0x.fastemu.NativeBridge`.
 - Errors are logged directly instead of through Zed's `util::ResultExt`,
   and `unsafe` blocks carry SAFETY comments.

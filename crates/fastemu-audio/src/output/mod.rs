@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "output")]
-pub use device::{AudioOutput, OutputError, OutputInfo};
+pub use device::{AudioOutput, OutputError, OutputInfo, OutputOptions};
 
 use crate::engine::Engine;
 

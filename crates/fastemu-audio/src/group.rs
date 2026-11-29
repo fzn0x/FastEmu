@@ -228,6 +228,10 @@ impl Group {
                 slot.voice.gain = 0.0;
             }
         }
+        drop(mixer);
+        if !paused {
+            self.inner.engine.wake_output();
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -424,6 +428,8 @@ impl Group {
                 }
             }
         }
+        drop(mixer);
+        engine.wake_output();
         Ok(())
     }
 
