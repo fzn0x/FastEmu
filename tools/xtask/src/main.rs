@@ -42,7 +42,7 @@ Usage: cargo xtask changelog [--root DIR] <--check | --print | --release VERSION
        cargo run --release -p xtask -- bench [--microemu DIR] [--games DIR] [--runs N]
                           [--out DIR] [--fastemu-only] [--build-only]
                           [--windows --app PATH] [--me-java PATH] [--me-jvm-arg ARG]...
-                          [--me-no-headless-awt] [--me-max-fps N]
+                          [--me-no-headless-awt] [--me-max-fps N] [--interpreted]
 
 changelog:
   --check              fail when a fragment of changelog.d is invalid
@@ -109,6 +109,8 @@ bench:
   --me-no-headless-awt
                        start MicroEmulator without java.awt.headless
   --me-max-fps N       also measure MicroEmulator capped at N frames a second
+  --interpreted        also run FastEmu's kernels with compiling off,
+                       FASTEMU_JIT=0, and compare compiled with interpreted
 
   --root DIR           the repository's root (default: the workspace root)";
 

@@ -60,6 +60,9 @@ pub const DRAWING: [&str; 8] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Side {
     FastEmu,
+    /// FastEmu with compiling off, `FASTEMU_JIT=0`: the kernels only, with
+    /// `--interpreted`.
+    FastEmuInterpreted,
     MicroEmu,
     /// MicroEmulator with `-Xms16m -Xmx128m -XX:+UseSerialGC`.
     MicroEmuSmallHeap,
@@ -71,6 +74,7 @@ impl Side {
     pub fn key(self) -> &'static str {
         match self {
             Side::FastEmu => "fastemu",
+            Side::FastEmuInterpreted => "fastemu-interpreted",
             Side::MicroEmu => "microemu",
             Side::MicroEmuSmallHeap => "microemu-small-heap",
             Side::MicroEmuCapped => "microemu-capped",
@@ -80,10 +84,16 @@ impl Side {
     pub fn label(self) -> &'static str {
         match self {
             Side::FastEmu => "FastEmu",
+            Side::FastEmuInterpreted => "FastEmu, interpreted",
             Side::MicroEmu => "MicroEmulator",
             Side::MicroEmuSmallHeap => "MicroEmulator, small heap",
             Side::MicroEmuCapped => "MicroEmulator, capped",
         }
+    }
+
+    /// Whether FastEmu ran, compiling or not.
+    pub fn is_fastemu(self) -> bool {
+        matches!(self, Side::FastEmu | Side::FastEmuInterpreted)
     }
 }
 
@@ -650,7 +660,7 @@ pub fn problems(report: &Report) -> Vec<String> {
     let fastemu = of(report, &Work::Kernels, Side::FastEmu);
     for side in me_sides(report, &Work::Kernels)
         .into_iter()
-        .chain([Side::FastEmu])
+        .chain([Side::FastEmu, Side::FastEmuInterpreted])
     {
         let ms = of(report, &Work::Kernels, side);
         for name in CHECKED {
@@ -663,14 +673,18 @@ pub fn problems(report: &Report) -> Vec<String> {
             }
         }
     }
-    let microemu = of(report, &Work::Kernels, Side::MicroEmu);
-    if !microemu.is_empty() {
+    for other in [Side::MicroEmu, Side::FastEmuInterpreted] {
+        let others = of(report, &Work::Kernels, other);
+        if others.is_empty() {
+            continue;
+        }
         for name in CHECKED {
             let f: BTreeSet<i64> = fastemu.iter().flat_map(|m| m.checks(name)).collect();
-            let m: BTreeSet<i64> = microemu.iter().flat_map(|m| m.checks(name)).collect();
+            let m: BTreeSet<i64> = others.iter().flat_map(|m| m.checks(name)).collect();
             if !f.is_empty() && !m.is_empty() && f != m {
                 out.push(format!(
-                    "{name}: the check differs: {f:?} on FastEmu, {m:?} on MicroEmulator"
+                    "{name}: the check differs: {f:?} on FastEmu, {m:?} on {}",
+                    other.label()
                 ));
             }
         }
@@ -1016,6 +1030,73 @@ fn kernel_table(report: &Report, names: &[&str], checked: bool, out: &mut String
     table.render(out);
 }
 
+/// FastEmu's CPU and memory kernels compiled against interpreted, the
+/// second from `--interpreted`: warm and cold of each, the ratio, and
+/// whether both gave the same check.
+fn tier_table(report: &Report, out: &mut String) {
+    let on = of(report, &Work::Kernels, Side::FastEmu);
+    let off = of(report, &Work::Kernels, Side::FastEmuInterpreted);
+    let step = |ms: &[&Measurement]| ms.iter().filter_map(|m| m.clock_step).max();
+    let (on_step, off_step) = (step(&on), step(&off));
+    let cold = |ms: &[&Measurement], step: Option<i64>, name: &str| {
+        stat_by(ms, |m| m.cold(name)).map_or_else(|| "n/a".into(), |s| timed(s.median, step, 0))
+    };
+    let mut table = Table::new(&[
+        "Kernel",
+        "Compiled warm",
+        "Compiled cold",
+        "Interpreted warm",
+        "Interpreted cold",
+        "Warm ratio",
+        "Check",
+    ]);
+    let mut pairs = Vec::new();
+    for name in CHECKED {
+        let compiled = stat_by(&on, |m| m.warm(name));
+        let interpreted = stat_by(&off, |m| m.warm(name));
+        let ratio = match (compiled, interpreted) {
+            (Some(c), Some(i)) => {
+                pairs.push((c.median, i.median));
+                tiers(&verdict_vs(
+                    c.median,
+                    i.median,
+                    Better::Faster,
+                    "interpreted",
+                ))
+            }
+            _ => "n/a".into(),
+        };
+        let c: BTreeSet<i64> = on.iter().flat_map(|m| m.checks(name)).collect();
+        let i: BTreeSet<i64> = off.iter().flat_map(|m| m.checks(name)).collect();
+        let check = match (c.len(), i.len()) {
+            (0, _) | (_, 0) => "n/a",
+            _ if c == i && c.len() == 1 => "equal",
+            _ => "differs",
+        };
+        table.row(vec![
+            (*name).to_owned(),
+            cell(compiled, 2, true),
+            cold(&on, on_step, name),
+            cell(interpreted, 2, true),
+            cold(&off, off_step, name),
+            ratio,
+            check.into(),
+        ]);
+    }
+    let _ = write!(
+        out,
+        "Warm, compiled against interpreted: {}.\n\n",
+        tiers(&verdict_range_vs(&pairs, Better::Faster, "interpreted"))
+    );
+    table.render(out);
+}
+
+/// A verdict of compiled against interpreted code, which calls the
+/// compiled side `compiled` where [`verdict_vs`] says `FastEmu`.
+fn tiers(verdict: &str) -> String {
+    verdict.replace("FastEmu", "compiled")
+}
+
 /// The rows of a timed work (scene, game, eight at once): one per side.
 fn timed_rows(report: &Report, work: &Work, table: &mut Table, label: &str) {
     let sides = [Side::FastEmu]
@@ -1122,6 +1203,13 @@ pub fn markdown(report: &Report) -> String {
             "## Memory kernels\n\nTime per repetition, ms; mem.gc is one full collection.\n\n",
         );
         kernel_table(report, &CHECKED[9..], true, &mut out);
+        if !of(report, &Work::Kernels, Side::FastEmuInterpreted).is_empty() {
+            out.push_str(
+                "## Compiled and interpreted\n\nFastEmu's CPU and memory kernels with \
+                 compiling on and with `FASTEMU_JIT=0`, time per repetition, ms.\n\n",
+            );
+            tier_table(report, &mut out);
+        }
         out.push_str("## Drawing kernels\n\nTime per repetition, ms, into a 240x320 image.\n\n");
         kernel_table(report, &DRAWING, false, &mut out);
         out.push_str("## The kernel run\n\n");
@@ -1134,8 +1222,10 @@ pub fn markdown(report: &Report) -> String {
             "Cores in use",
             "Unpaced frames a second",
         ]);
+        let interpreted = !of(report, &Work::Kernels, Side::FastEmuInterpreted).is_empty();
         for side in [Side::FastEmu]
             .into_iter()
+            .chain(interpreted.then_some(Side::FastEmuInterpreted))
             .chain(me_sides(report, &Work::Kernels))
         {
             let ms = of(report, &Work::Kernels, side);
@@ -1508,6 +1598,51 @@ mod tests {
             errors: 0,
         })];
         m
+    }
+
+    #[test]
+    fn compiled_and_interpreted_kernels_get_a_table_of_their_own() {
+        // Without --interpreted there is no such table.
+        let compiled = kernels(Side::FastEmu, 1, &[200, 100, 100, 100], 127, 1);
+        let plain = Report {
+            measurements: vec![compiled.clone()],
+            ..Report::default()
+        };
+        assert!(!markdown(&plain).contains("## Compiled and interpreted"));
+
+        // With it, the table gives both sides, their ratio and the check.
+        let interpreted = kernels(Side::FastEmuInterpreted, 1, &[800, 400, 400, 400], 127, 1);
+        let mut report = Report {
+            measurements: vec![compiled, interpreted],
+            ..Report::default()
+        };
+        let md = markdown(&report);
+        assert!(md.contains("## Compiled and interpreted"), "{md}");
+        assert!(
+            md.contains("| cpu.int | 50.00 | 100 | 200.00 | 400 | compiled 4.0x faster | equal |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Warm, compiled against interpreted: compiled 4.0x faster in 1."),
+            "{md}"
+        );
+        assert!(md.contains("| FastEmu, interpreted | 240x320 |"), "{md}");
+        assert!(problems(&report).is_empty(), "{:?}", problems(&report));
+
+        // Compiled code that gives another check than the interpreter is
+        // flagged.
+        report.measurements[1]
+            .rounds
+            .iter_mut()
+            .for_each(|r| r.check = 128);
+        let md = markdown(&report);
+        assert!(md.contains("| compiled 4.0x faster | differs |"), "{md}");
+        assert!(
+            problems(&report).iter().any(|p| p
+                == "cpu.int: the check differs: {127} on FastEmu, {128} on FastEmu, interpreted"),
+            "{:?}",
+            problems(&report)
+        );
     }
 
     #[test]
