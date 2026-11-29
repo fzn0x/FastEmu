@@ -13,6 +13,7 @@ use parking_lot::MutexGuard;
 use crate::thread::{Doing, ThreadId, ThreadStack};
 use crate::value::ObjRef;
 use crate::vm::{VmShared, VmState};
+use crate::wait::{Interest, Topic};
 
 pub use objects::{ArrayElem, FieldId, StaticFieldId};
 pub use roots::GlobalRef;
@@ -114,22 +115,42 @@ impl<'vm> Ctx<'vm> {
             .saturating_sub(self.parked_used);
     }
 
-    /// Releases the VM lock until the wait queue wakes this thread or
-    /// `deadline` passes. Returns whether the deadline passed.
-    /// [`crate::Vm::activity`] counts the thread as waiting meanwhile.
+    /// Releases the VM lock until a change to the machine's state
+    /// ([`Topic::Change`]) wakes this thread or `deadline` passes. Returns
+    /// whether the deadline passed. [`crate::Vm::activity`] counts the
+    /// thread as waiting meanwhile.
     pub(crate) fn wait_raw(&mut self, deadline: Option<Instant>) -> JResult<bool> {
-        self.wait_as(deadline, Doing::Waiting)
+        self.wait_on(deadline, Topic::Change, Doing::Waiting)
     }
 
-    /// [`Ctx::wait_raw`], with the thread counted as `doing` meanwhile:
+    /// Like [`Ctx::wait_raw`], but wakes only for what is meant for this
+    /// thread ([`Topic::Own`]): a `notify` that chose it, an interrupt, a
+    /// stop, a pause or a resume. For waits whose condition nothing else
+    /// changes, such as `Thread.sleep`: each wake costs a clock read.
+    pub(crate) fn wait_own(&mut self, deadline: Option<Instant>) -> JResult<bool> {
+        self.wait_on(deadline, Topic::Own, Doing::Waiting)
+    }
+
+    /// Releases the VM lock until a wake for `topic` or for this thread,
+    /// or `deadline`, with the thread counted as `doing` meanwhile:
     /// [`Doing::Blocked`] for a wait on a lock another thread holds.
-    pub(crate) fn wait_as(&mut self, deadline: Option<Instant>, doing: Doing) -> JResult<bool> {
+    /// Returns whether the deadline passed.
+    pub(crate) fn wait_on(
+        &mut self,
+        deadline: Option<Instant>,
+        topic: Topic,
+        doing: Doing,
+    ) -> JResult<bool> {
         if self.shared.is_stopping() {
             return Err(Throw::Stop);
         }
         self.park_stack();
         self.mark(doing);
-        let timed_out = self.shared.cond.wait(&mut self.state, deadline);
+        let interest = Interest {
+            thread: Some(self.tid),
+            topic,
+        };
+        let timed_out = self.shared.cond.wait(&mut self.state, deadline, interest);
         self.mark(Doing::Running);
         self.unpark_stack();
         if self.shared.is_stopping() {
@@ -148,7 +169,7 @@ impl<'vm> Ctx<'vm> {
             self.collect();
         }
         while self.shared.is_paused() {
-            self.wait_raw(None)?;
+            self.wait_own(None)?;
         }
         self.park_stack();
         MutexGuard::bump(&mut self.state);

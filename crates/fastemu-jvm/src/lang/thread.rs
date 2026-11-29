@@ -211,7 +211,7 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                     && let Some(entry) = ctx.state.threads.get_mut(&tid)
                 {
                     entry.interrupted = true;
-                    ctx.notify_waiters();
+                    ctx.shared.cond.notify_thread(tid);
                 }
                 Ok(Value::Void)
             })

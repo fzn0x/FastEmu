@@ -87,7 +87,7 @@ impl Ctx<'_> {
         );
         // The threads of dropped timers end once no task is left.
         if crate::util::timer::reap(state) {
-            shared.cond.notify_all();
+            shared.cond.notify_changed();
         }
     }
 

@@ -12,8 +12,8 @@ use crate::value::ObjRef;
 /// check their own condition again, as with any condition variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wake {
-    /// Another thread changed something: released a monitor, notified,
-    /// ended, posted a task, or called [`Ctx::notify_waiters`].
+    /// Another thread changed something: ended, posted a task,
+    /// initialized a class, or called [`Ctx::notify_waiters`].
     Notified,
     /// The deadline passed.
     TimedOut,
@@ -26,7 +26,9 @@ pub enum Wake {
 impl Ctx<'_> {
     /// Releases the VM lock and waits for a change, until `deadline` if
     /// given. Returns `Err(Throw::Stop)` when the virtual machine stops.
-    /// Rooted references stay valid; unrooted ones may not.
+    /// Rooted references stay valid; unrooted ones may not. A monitor
+    /// given up and a `notify` do not end the wait: they wake only the
+    /// threads waiting for them.
     pub fn wait_until(&mut self, deadline: Option<Instant>) -> JResult<Wake> {
         if self.is_interrupted() {
             return Ok(Wake::Interrupted);
@@ -46,14 +48,17 @@ impl Ctx<'_> {
         })
     }
 
-    /// Wakes every thread in [`Ctx::wait_until`] and in Java waits, so
-    /// they check their conditions again.
+    /// Wakes every thread in [`Ctx::wait_until`], [`Ctx::wait_posted`]
+    /// and `Thread.join`, so they check their conditions again. Threads in
+    /// `Thread.sleep` and `Object.wait`, and threads waiting to enter a
+    /// monitor, sleep on: nothing a native changes ends their waits.
     pub fn notify_waiters(&self) {
-        self.shared.cond.notify_all();
+        self.shared.cond.notify_changed();
     }
 
     /// `Thread.sleep`: waits `duration`, throwing `InterruptedException`
-    /// (and clearing the flag) if the thread is interrupted.
+    /// (and clearing the flag) if the thread is interrupted. Only the
+    /// deadline, an interrupt, a stop, a pause or a resume wake it.
     pub fn sleep(&mut self, duration: Duration) -> JResult<()> {
         let deadline = Instant::now() + duration;
         // Whether the deadline passed. The wait tells, as it reads the
@@ -71,7 +76,7 @@ impl Ctx<'_> {
             if passed {
                 break;
             }
-            passed = self.wait_raw(Some(deadline))?;
+            passed = self.wait_own(Some(deadline))?;
         }
         self.park_while_paused()
     }
@@ -86,7 +91,7 @@ impl Ctx<'_> {
     /// ends during a pause does not run Java until it resumes.
     pub(crate) fn park_while_paused(&mut self) -> JResult<()> {
         while self.is_paused() {
-            self.wait_raw(None)?;
+            self.wait_own(None)?;
         }
         Ok(())
     }
@@ -200,7 +205,7 @@ impl Ctx<'_> {
             .push_posted(self.shared, Box::new(task))
             .is_none()
         {
-            self.shared.cond.notify_all();
+            self.shared.cond.notify_changed();
         }
     }
 

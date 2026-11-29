@@ -384,12 +384,14 @@ impl Ctx<'_> {
                 m.owner = None;
                 m.count = 0;
             }
+            self.shared.cond.notify_monitor(obj);
         }
         unregister(&mut self.state, tid);
         if self.state.live_threads == 0 {
             lang::system::flush_lines(self.shared, &mut self.state);
         }
-        self.shared.cond.notify_all();
+        // Joiners, `Vm::wait_finished` and `make_room` look again.
+        self.shared.cond.notify_changed();
     }
 }
 

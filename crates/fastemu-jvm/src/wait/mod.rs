@@ -1,12 +1,19 @@
-//! The virtual machine's condition variable, with deadlines precise to
-//! about a millisecond on every platform.
+//! The virtual machine's wait queue: a condition variable whose wakes
+//! reach only the threads they concern, with deadlines precise to about
+//! a millisecond on every platform.
 //!
 //! Every blocked Java thread (in `sleep`, `wait`, `join`, a contended
 //! monitor, `Ctx::wait_until`) and a host thread in `Vm::wait_finished`
-//! wait on one [`WaitQueue`] per virtual machine, and every change wakes
-//! them all. It works as a condition variable does, but each thread
-//! waits on a [`Signal`] of its own, so that on Windows the wait can take
-//! a high-resolution timer instead of the 15.6 ms system tick that
+//! wait on one [`WaitQueue`] per virtual machine. Each waiter says what
+//! it waits for, its [`Topic`], and a wake goes only to the waiters of
+//! its topic: a sleeping thread wakes for its deadline, an interrupt or a
+//! stop, not for every repaint another thread asks for. Each wake costs
+//! the woken thread a read of the clock, which on some devices, such as
+//! the Android emulator, is a call into the kernel.
+//!
+//! It works as a condition variable does, but each thread waits on a
+//! [`Signal`] of its own, so that on Windows the wait can take a
+//! high-resolution timer instead of the 15.6 ms system tick that
 //! condition variables time out on there. Elsewhere a signal is a mutex
 //! and a condition variable, whose timeouts are already precise.
 
@@ -21,6 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use parking_lot::{Mutex, MutexGuard};
+
+use crate::thread::ThreadId;
+use crate::value::ObjRef;
 
 /// A flag one thread waits on and others raise.
 enum Signal {
@@ -69,18 +79,60 @@ thread_local! {
     static SIGNAL: Arc<Signal> = Arc::new(Signal::new());
 }
 
+/// What a waiter waits for. A wake reaches only the waiters of its
+/// topic, besides the thread it names; [`WaitQueue::notify_all`], for a
+/// stop, a pause and a resume, reaches every waiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Topic {
+    /// Nothing but what is meant for the waiting thread itself
+    /// ([`WaitQueue::notify_thread`]): a `notify` that chose it, or an
+    /// interrupt. `Thread.sleep`, `Object.wait` and a pause wait so.
+    Own,
+    /// The monitor of this object, given up by its owner
+    /// ([`WaitQueue::notify_monitor`]).
+    Monitor(ObjRef),
+    /// Any change to the machine's state ([`WaitQueue::notify_changed`]):
+    /// a task posted, a thread ended, a class initialized, or what a
+    /// native announces with `Ctx::notify_waiters`. Natives in
+    /// `Ctx::wait_until`, `Thread.join` and host threads wait so.
+    Change,
+}
+
+/// Who waits, and for what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Interest {
+    /// The Java thread that waits; `None` for a host thread.
+    pub(crate) thread: Option<ThreadId>,
+    pub(crate) topic: Topic,
+}
+
+impl Interest {
+    /// A host thread that waits for any change, as `Vm::wait_finished`
+    /// does.
+    pub(crate) const HOST: Interest = Interest {
+        thread: None,
+        topic: Topic::Change,
+    };
+}
+
+/// A thread in the queue.
+struct Waiter {
+    signal: Arc<Signal>,
+    interest: Interest,
+}
+
 /// Threads waiting for a change to state behind a mutex, as with a
-/// condition variable: [`WaitQueue::wait`] releases the lock and
-/// [`WaitQueue::notify_all`] wakes every waiter.
+/// condition variable: [`WaitQueue::wait`] releases the lock, and a
+/// notify wakes the waiters it concerns.
 ///
 /// A waiter joins the queue before it releases the lock, so a change made
-/// under the lock and then notified always wakes it. Wakeups are not
-/// precise: a woken thread checks its condition again.
+/// under the lock and then notified always wakes a waiter of its topic.
+/// Wakeups are not precise: a woken thread checks its condition again.
 #[derive(Default)]
 pub(crate) struct WaitQueue {
-    /// The signals of the threads waiting now. Taken only briefly, never
-    /// while taking the lock a waiter released.
-    waiters: Mutex<Vec<Arc<Signal>>>,
+    /// The threads waiting now. Taken only briefly, never while taking the
+    /// lock a waiter released.
+    waiters: Mutex<Vec<Waiter>>,
     /// Whether a notifier that could not take the lock first has woken
     /// the queue; see [`WaitQueue::notify_all_unlocked`].
     missed: AtomicBool,
@@ -90,26 +142,34 @@ impl WaitQueue {
     /// Joins the queue, as the first step of a wait that is about to
     /// release its lock. Returns the thread's signal, and whether a wake
     /// went by that this thread may not have seen: then it must not block.
-    fn join(&self) -> (Arc<Signal>, bool) {
+    fn join(&self, interest: Interest) -> (Arc<Signal>, bool) {
         let signal = SIGNAL.with(Arc::clone);
         signal.reset();
-        self.waiters.lock().push(Arc::clone(&signal));
+        self.waiters.lock().push(Waiter {
+            signal: Arc::clone(&signal),
+            interest,
+        });
         let missed = self.missed.swap(false, Ordering::AcqRel);
         (signal, missed)
     }
 
     fn leave(&self, signal: &Arc<Signal>) {
         let mut waiters = self.waiters.lock();
-        if let Some(i) = waiters.iter().position(|s| Arc::ptr_eq(s, signal)) {
+        if let Some(i) = waiters.iter().position(|w| Arc::ptr_eq(&w.signal, signal)) {
             waiters.swap_remove(i);
         }
     }
 
-    /// Releases the lock `guard` holds until [`WaitQueue::notify_all`]
-    /// or `deadline`, then takes it again. Returns whether the deadline
-    /// passed. May also return early, as condition variables may.
-    pub(crate) fn wait<T>(&self, guard: &mut MutexGuard<'_, T>, deadline: Option<Instant>) -> bool {
-        let (signal, missed) = self.join();
+    /// Releases the lock `guard` holds until a notify that concerns
+    /// `interest` or `deadline`, then takes it again. Returns whether the
+    /// deadline passed. May also return early, as condition variables may.
+    pub(crate) fn wait<T>(
+        &self,
+        guard: &mut MutexGuard<'_, T>,
+        deadline: Option<Instant>,
+        interest: Interest,
+    ) -> bool {
+        let (signal, missed) = self.join(interest);
         let timed_out = !missed && MutexGuard::unlocked(guard, || signal.wait(deadline));
         self.leave(&signal);
         timed_out
@@ -122,19 +182,42 @@ impl WaitQueue {
         &self,
         guard: MutexGuard<'_, T>,
         deadline: Option<Instant>,
+        interest: Interest,
     ) -> bool {
-        let (signal, missed) = self.join();
+        let (signal, missed) = self.join(interest);
         drop(guard);
         let timed_out = !missed && signal.wait(deadline);
         self.leave(&signal);
         timed_out
     }
 
-    /// Wakes every thread in [`WaitQueue::wait`].
-    pub(crate) fn notify_all(&self) {
-        for signal in self.waiters.lock().iter() {
-            signal.raise();
+    /// Wakes the waiters `concerned` picks.
+    fn notify_where(&self, concerned: impl Fn(Interest) -> bool) {
+        for waiter in self.waiters.lock().iter() {
+            if concerned(waiter.interest) {
+                waiter.signal.raise();
+            }
         }
+    }
+
+    /// Wakes every thread in [`WaitQueue::wait`], whatever it waits for.
+    pub(crate) fn notify_all(&self) {
+        self.notify_where(|_| true);
+    }
+
+    /// Wakes the threads that wait for any change ([`Topic::Change`]).
+    pub(crate) fn notify_changed(&self) {
+        self.notify_where(|i| i.topic == Topic::Change);
+    }
+
+    /// Wakes the threads waiting to enter the monitor of `obj`.
+    pub(crate) fn notify_monitor(&self, obj: ObjRef) {
+        self.notify_where(|i| i.topic == Topic::Monitor(obj));
+    }
+
+    /// Wakes the Java thread `tid`, whatever it waits for.
+    pub(crate) fn notify_thread(&self, tid: ThreadId) {
+        self.notify_where(|i| i.thread == Some(tid));
     }
 
     /// Wakes every thread in [`WaitQueue::wait`] for a notifier that
@@ -185,11 +268,19 @@ mod tests {
         // joined the queue.
         queue.notify_all_unlocked();
         let start = Instant::now();
-        let timed_out = queue.wait(&mut guard, Some(start + Duration::from_secs(10)));
+        let timed_out = queue.wait(
+            &mut guard,
+            Some(start + Duration::from_secs(10)),
+            Interest::HOST,
+        );
         assert!(!timed_out, "the wait returned at once");
         assert!(start.elapsed() < Duration::from_secs(5));
         // Only the wait that follows the wake returns early.
-        let timed_out = queue.wait(&mut guard, Some(Instant::now() + Duration::from_millis(5)));
+        let timed_out = queue.wait(
+            &mut guard,
+            Some(Instant::now() + Duration::from_millis(5)),
+            Interest::HOST,
+        );
         assert!(timed_out, "the next wait blocks until its deadline");
     }
 
@@ -199,7 +290,11 @@ mod tests {
         let lock = Mutex::new(());
         let guard = lock.lock();
         let start = Instant::now();
-        let timed_out = queue.wait_released(guard, Some(start + Duration::from_millis(5)));
+        let timed_out = queue.wait_released(
+            guard,
+            Some(start + Duration::from_millis(5)),
+            Interest::HOST,
+        );
         assert!(timed_out);
         assert!(lock.try_lock().is_some(), "the guard was given up");
     }
@@ -282,7 +377,7 @@ mod tests {
                     let mut guard = lock.lock();
                     *guard += 1;
                     while *guard < 10 {
-                        queue.wait(&mut guard, None);
+                        queue.wait(&mut guard, None, Interest::HOST);
                     }
                 })
             })
@@ -294,7 +389,11 @@ mod tests {
                 *guard = 10;
                 break;
             }
-            queue.wait(&mut guard, Some(Instant::now() + Duration::from_millis(1)));
+            queue.wait(
+                &mut guard,
+                Some(Instant::now() + Duration::from_millis(1)),
+                Interest::HOST,
+            );
         }
         queue.notify_all();
         for t in threads {
