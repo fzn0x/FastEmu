@@ -290,19 +290,24 @@ mod tests {
 
     #[test]
     fn a_declared_size_picks_its_phone() {
-        let settings = GameSettings {
-            declared_size: Some((360, 640)),
-            ..GameSettings::default()
-        };
-        let (profile, why) = resolve_profile(&settings, "generic-240x320");
-        assert_eq!(profile.id, "generic-360x640");
-        assert_eq!(why, PhoneReason::Declared(360, 640));
+        for (size, id) in [
+            ((360, 640), "generic-360x640"),
+            ((240, 400), "generic-240x400"),
+        ] {
+            let settings = GameSettings {
+                declared_size: Some(size),
+                ..GameSettings::default()
+            };
+            let (profile, why) = resolve_profile(&settings, "generic-240x320");
+            assert_eq!(profile.id, id);
+            assert_eq!(why, PhoneReason::Declared(size.0, size.1));
+        }
     }
 
     #[test]
     fn a_declared_size_no_phone_has_keeps_the_default() {
         let settings = GameSettings {
-            declared_size: Some((240, 400)),
+            declared_size: Some((480, 800)),
             ..GameSettings::default()
         };
         let (profile, why) = resolve_profile(&settings, "nokia-s40-128x160");
