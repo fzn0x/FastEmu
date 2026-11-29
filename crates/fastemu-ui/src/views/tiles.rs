@@ -25,7 +25,7 @@ use crate::layout::{
 use crate::library::EntryId;
 use crate::screenshot;
 use crate::session::{NotStarted, Session, free_slot, phone_pixel, status_label};
-use crate::settings::{LayoutMode, resolve_profile};
+use crate::settings::{LayoutMode, ScalingMode, resolve_profile};
 use crate::theme::Theme;
 
 /// How faint the link prompt's buttons look while they ignore clicks.
@@ -630,8 +630,15 @@ impl FastEmuView {
 
     fn render_grid(&self, area: Extent, window: &mut Window, cx: &mut Context<'_, Self>) -> Div {
         let scale = window.scale_factor();
-        let keypad = self.settings.keypad;
-        let g = grid(self.tiles.len(), area, self.largest_screen(), keypad, scale);
+        let (keypad, scaling) = (self.settings.keypad, self.settings.scaling);
+        let g = grid(
+            self.tiles.len(),
+            area,
+            self.largest_screen(),
+            keypad,
+            scale,
+            scaling,
+        );
         div()
             .flex()
             .flex_col()
@@ -644,7 +651,8 @@ impl FastEmuView {
                     .justify_center()
                     .gap(px(GAP))
                     .children(row.iter().map(|tile| {
-                        let layout = tile_layout(g.cell, tile.session.screen_size(), keypad, scale);
+                        let layout =
+                            tile_layout(g.cell, tile.session.screen_size(), keypad, scale, scaling);
                         div()
                             .flex()
                             .flex_none()
@@ -662,11 +670,13 @@ impl FastEmuView {
         let f = focus_layout(self.tiles.len(), area);
         let main_id = self.focused.unwrap_or(self.tiles[0].id);
         let main = self.tile(main_id).unwrap_or(&self.tiles[0]);
+        let scaling = self.settings.scaling;
         let layout = tile_layout(
             f.main,
             main.session.screen_size(),
             self.settings.keypad,
             scale,
+            scaling,
         );
         let main_cell = div()
             .flex()
@@ -683,7 +693,7 @@ impl FastEmuView {
             .tiles
             .iter()
             .filter(|t| t.id != main.id)
-            .map(|t| Self::render_thumb(t, f.thumb, scale, cx));
+            .map(|t| Self::render_thumb(t, f.thumb, scale, scaling, cx));
         let strip = div()
             .id("thumbnails")
             .flex()
@@ -906,7 +916,7 @@ impl FastEmuView {
         let cache = tile.screen.clone();
         let frame = tile.session.frame.clone();
         let instance = tile.session.instance.id();
-        let factor = super::screen::upload_factor(fit.texture_factor);
+        let factor = super::screen::upload_factor(&fit);
         let screen = div()
             .id("screen")
             .relative()
@@ -1136,6 +1146,7 @@ impl FastEmuView {
         tile: &Tile,
         size: Extent,
         scale: f32,
+        scaling: ScalingMode,
         cx: &mut Context<'_, Self>,
     ) -> Stateful<Div> {
         let theme = Theme::get(cx).clone();
@@ -1145,6 +1156,7 @@ impl FastEmuView {
             tile.session.screen_size(),
             Extent::new(size.width - inset, size.height - inset - THUMB_TITLE_HEIGHT),
             scale,
+            scaling,
         );
         let hover = theme.muted;
         div()

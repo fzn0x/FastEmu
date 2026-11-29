@@ -1,7 +1,15 @@
 //! Drawing a game's screen: uploading each new frame to GPUI's image atlas
 //! once, and freeing the frame before it.
 //!
-//! Where the renderer magnifies images with the nearest filter, a frame is
+//! Every renderer shrinks images with the linear filter. A screen shown
+//! between two whole factors (the Fit mode) is enlarged on the processor
+//! by the whole factor above, with nearest-neighbour sampling, and the GPU
+//! draws it down to its size. Edges stay sharp, and no column of phone
+//! pixels comes out wider than its neighbours, as plain nearest sampling
+//! at that size would make them.
+//!
+//! At a whole factor, the renderers differ in how they enlarge. Where the
+//! renderer magnifies images with the nearest filter, the frame is
 //! uploaded at the game's own size and the GPU enlarges it, pixel for
 //! pixel. FastEmu's GPUI does that in its wgpu renderer, which Android and
 //! Linux use. Elsewhere the frame is enlarged on the processor to the size
@@ -14,6 +22,7 @@ use std::sync::Arc;
 use fastemu_core::{Frame, InstanceId};
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window};
 
+use crate::layout::ScreenFit;
 use crate::pixels::{Bgra, screen_bgra};
 
 /// Whether the platform's renderer magnifies images with the nearest
@@ -24,10 +33,14 @@ pub const GPU_ENLARGES_CRISPLY: bool = cfg!(any(
     target_os = "freebsd"
 ));
 
-/// How many times a frame is enlarged before upload, for a screen shown
-/// `shown` times its size.
-pub fn upload_factor(shown: u32) -> u32 {
-    if GPU_ENLARGES_CRISPLY { 1 } else { shown }
+/// How many times a frame is enlarged before upload, for a screen drawn
+/// as `fit` says.
+pub fn upload_factor(fit: &ScreenFit) -> u32 {
+    if GPU_ENLARGES_CRISPLY && fit.whole {
+        1
+    } else {
+        fit.texture_factor
+    }
 }
 
 /// Wraps BGRA bytes in the image type GPUI paints.

@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use super::*;
-use crate::settings::LayoutMode;
+use crate::settings::{LayoutMode, ScalingMode};
 
 /// An instance that shows whatever frame the test sets and keeps every
 /// input event.
@@ -295,6 +295,40 @@ impl Harness<'_> {
     /// The link the prompt of tile number `tile` shows.
     fn link(&mut self, tile: usize) -> Option<String> {
         self.read(|v| v.tiles[tile].session.link().map(str::to_owned))
+    }
+
+    /// The device pixels the screen of tile number `tile` was last drawn
+    /// at, and the width of the image it uploaded for that.
+    fn drawn_screen(&mut self, tile: usize) -> ((f32, f32), i32) {
+        let screen = self.read(|v| v.tiles[tile].screen.clone());
+        let drawn = screen.borrow().drawn().expect("the screen is drawn");
+        let image = screen.borrow().image().cloned().expect("an image");
+        let scale = self.cx.update(|window, _| window.scale_factor());
+        (
+            (
+                f32::from(drawn.size.width) * scale,
+                f32::from(drawn.size.height) * scale,
+            ),
+            image.size(0).width.0,
+        )
+    }
+}
+
+/// How many times a screen `phone_height` pixels tall, drawn `height`
+/// device pixels tall, is enlarged before upload: on the processor only
+/// where the GPU would blur it, and between whole factors by the whole
+/// factor above, which the GPU then draws down to the size.
+fn expected_upload_factor(height: f32, phone_height: u32) -> u32 {
+    let shown = height / phone_height as f32;
+    let whole = (shown - shown.round()).abs() < 0.01;
+    if whole && shown >= 0.99 {
+        if super::screen::GPU_ENLARGES_CRISPLY {
+            1
+        } else {
+            shown.round() as u32
+        }
+    } else {
+        (shown.ceil() as u32).max(1)
     }
 }
 
@@ -764,15 +798,9 @@ fn new_frames_replace_the_uploaded_image(cx: &mut TestAppContext) {
         .cloned()
         .expect("the first frame is uploaded");
     assert_eq!(screen.borrow().uploads(), 1);
-    // Enlarged on the processor only where the GPU would blur it.
-    let drawn = screen.borrow().drawn().expect("the screen is drawn");
-    let scale = h.cx.update(|window, _| window.scale_factor());
-    let shown = (f32::from(drawn.size.width) * scale / 240.0).round() as u32;
-    assert!(shown >= 1);
-    assert_eq!(
-        first.size(0).width.0,
-        240 * super::screen::upload_factor(shown) as i32
-    );
+    let ((_, height), width) = h.drawn_screen(0);
+    assert!(height >= 320.0);
+    assert_eq!(width, 240 * expected_upload_factor(height, 320) as i32);
 
     h.redraw();
     assert_eq!(
@@ -796,6 +824,65 @@ fn new_frames_replace_the_uploaded_image(cx: &mut TestAppContext) {
     assert!(!old_kept, "the first frame left the atlas");
     assert!(new_kept);
     assert!(screen.borrow().drawn().is_some());
+}
+
+#[gpui::test]
+fn screens_fit_their_tiles_unless_sharp_is_chosen(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    h.add(&["snake.jar"]);
+    h.launch_first();
+    h.launch_first();
+    for game in 0..2 {
+        h.launcher.instance(game).show(1);
+    }
+    assert_eq!(h.read(|v| v.settings.scaling), ScalingMode::Fit);
+    let mut between = 0;
+    for layout in [LayoutMode::Grid, LayoutMode::Focus] {
+        for (width, height) in [(1280.0, 800.0), (1000.0, 1000.0), (1600.0, 1000.0)] {
+            h.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+            let mut drawn = Vec::new();
+            for scaling in [ScalingMode::Fit, ScalingMode::Sharp] {
+                h.view.update(h.cx, |v, cx| {
+                    v.update_settings(cx, |s| {
+                        s.layout = layout;
+                        s.scaling = scaling;
+                    });
+                });
+                h.redraw();
+                drawn.push([h.drawn_screen(0), h.drawn_screen(1)]);
+            }
+            for (tile, (fit, sharp)) in drawn[0].iter().zip(&drawn[1]).enumerate() {
+                let what = format!("tile {tile} of {layout:?} in {width}x{height}");
+                let (((fit_w, fit_h), fit_upload), ((sharp_w, sharp_h), sharp_upload)) =
+                    (*fit, *sharp);
+                assert!(fit_w >= sharp_w - 0.5 && fit_h >= sharp_h - 0.5, "{what}");
+                assert!(
+                    (fit_w * 320.0 - fit_h * 240.0).abs() <= 320.0,
+                    "{what}: Fit keeps the screen's shape"
+                );
+                let shown = sharp_h / 320.0;
+                assert!(
+                    shown < 1.0 || (shown - shown.round()).abs() < 0.01,
+                    "{what}: Sharp takes whole steps, not {shown}"
+                );
+                assert_eq!(
+                    sharp_upload,
+                    240 * expected_upload_factor(sharp_h, 320) as i32
+                );
+                assert_eq!(fit_upload, 240 * expected_upload_factor(fit_h, 320) as i32);
+                let fit_shown = fit_h / 320.0;
+                if fit_shown > 1.0 && (fit_shown - fit_shown.round()).abs() >= 0.01 {
+                    between += 1;
+                    assert!(fit_h > sharp_h, "{what}: Fit fills more than Sharp");
+                }
+            }
+        }
+    }
+    assert!(between > 0, "some sizes fall between whole factors");
+    let saved = Store::new(h.dir.path().join("config"))
+        .load_settings()
+        .value;
+    assert_eq!(saved.scaling, ScalingMode::Sharp, "the choice is kept");
 }
 
 #[gpui::test]
@@ -1513,9 +1600,12 @@ fn the_link_prompt_fits_a_small_screen(cx: &mut TestAppContext) {
     use gpui::{ScrollDelta, ScrollEvent, point, px};
 
     let mut h = open(cx);
-    // A phone held sideways: the screen gets one device pixel per phone
-    // pixel, 120 by 160.
+    // A phone held sideways, with Sharp: the screen gets one device pixel
+    // per phone pixel, 120 by 160.
     h.cx.simulate_resize(gpui::size(px(640.0), px(360.0)));
+    h.view.update(h.cx, |v, cx| {
+        v.update_settings(cx, |s| s.scaling = ScalingMode::Sharp);
+    });
     h.add(&["snake.jar"]);
     h.launch_first();
     let game = h.launcher.instance(0);
