@@ -74,7 +74,15 @@ them:
   pictures in a strip on the right or at the bottom. Click one to bring it
   forward.
 
-Screens are scaled by whole steps where they fit, so pixels stay sharp.
+A game's screen fills the space its tile has, keeping its shape. Between
+two whole steps, the graphics card keeps each phone pixel its own colour
+and blends two neighbours only along the edge between them, so edges stay
+sharp and no column of pixels comes out wider than the others. Within two
+percent of a whole step, the screen takes the whole step. The **Screen size**
+setting in the app's settings switches to **Sharp**, which scales by
+whole steps only: every phone pixel is the same square, and the tile can
+have room around the screen. A screen with less room than its own size
+shrinks smoothly in both.
 
 ## A game's tile
 

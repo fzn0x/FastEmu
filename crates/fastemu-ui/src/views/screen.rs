@@ -1,11 +1,14 @@
 //! Drawing a game's screen: uploading each new frame to GPUI's image atlas
-//! once, and freeing the frame before it.
+//! once, at the game's own size, and freeing the frame before it.
 //!
-//! Where the renderer magnifies images with the nearest filter, a frame is
-//! uploaded at the game's own size and the GPU enlarges it, pixel for
-//! pixel. FastEmu's GPUI does that in its wgpu renderer, which Android and
-//! Linux use. Elsewhere the frame is enlarged on the processor to the size
-//! it is shown, since the GPU would blur it.
+//! The GPU draws the frame at whatever size the tile gives it. FastEmu's
+//! GPUI keeps an enlarged image sharp in every renderer (wgpu for Android
+//! and Linux, DirectX for Windows, Metal for macOS): inside each phone
+//! pixel the colour is the pixel's own, and only within half a device
+//! pixel of an edge do two neighbours blend. At a whole factor every phone
+//! pixel is the same square, as with the nearest filter; between whole
+//! factors no column comes out wider than its neighbours. So a resize, a
+//! layout change or the Fit and Sharp choice uploads nothing new.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,20 +18,6 @@ use fastemu_core::{Frame, InstanceId};
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window};
 
 use crate::pixels::{Bgra, screen_bgra};
-
-/// Whether the platform's renderer magnifies images with the nearest
-/// filter, so that a screen can be uploaded at the game's own size.
-pub const GPU_ENLARGES_CRISPLY: bool = cfg!(any(
-    target_os = "android",
-    target_os = "linux",
-    target_os = "freebsd"
-));
-
-/// How many times a frame is enlarged before upload, for a screen shown
-/// `shown` times its size.
-pub fn upload_factor(shown: u32) -> u32 {
-    if GPU_ENLARGES_CRISPLY { 1 } else { shown }
-}
 
 /// Wraps BGRA bytes in the image type GPUI paints.
 pub fn render_image(bgra: Bgra) -> Option<Arc<RenderImage>> {
@@ -41,7 +30,6 @@ pub fn render_image(bgra: Bgra) -> Option<Arc<RenderImage>> {
 struct ImageKey {
     instance: InstanceId,
     serial: u64,
-    factor: u32,
 }
 
 /// One tile's uploaded screen image and where it was last drawn.
@@ -64,24 +52,22 @@ pub struct ScreenCache {
 pub type SharedScreen = Rc<RefCell<ScreenCache>>;
 
 impl ScreenCache {
-    /// Paints `frame` of `instance` into `bounds`, scaled `factor` times.
+    /// Paints `frame` of `instance` into `bounds`, at any size.
     pub fn paint(
         &mut self,
         bounds: Bounds<Pixels>,
         instance: InstanceId,
         frame: &Frame,
-        factor: u32,
         window: &mut Window,
     ) {
         self.drawn = Some(bounds);
         let key = ImageKey {
             instance,
             serial: frame.serial(),
-            factor,
         };
         let mut replaced = None;
         if self.image.as_ref().is_none_or(|(k, _)| *k != key) {
-            let Some(image) = render_image(screen_bgra(frame, factor)) else {
+            let Some(image) = render_image(screen_bgra(frame, 1)) else {
                 return;
             };
             #[cfg(test)]

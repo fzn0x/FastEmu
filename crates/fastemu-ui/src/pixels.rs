@@ -18,6 +18,8 @@ pub struct Bgra {
 /// `frame` scaled up `factor` times with nearest-neighbour sampling, as
 /// BGRA bytes. The result matches `frame.scaled(factor)` byte for byte but
 /// skips the intermediate copy, which matters at sixty frames a second.
+/// Game screens take factor 1, as the GPU draws them sharp at any size;
+/// suite icons are enlarged by whole pixels.
 pub fn screen_bgra(frame: &Frame, factor: u32) -> Bgra {
     let factor = factor.max(1);
     let (w, h, f) = (
