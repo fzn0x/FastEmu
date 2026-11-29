@@ -251,9 +251,19 @@ VM lock) and one wait queue, which works as a condition variable
   `Object.wait`, or a class another thread initializes). Only a thread
   that waits changes it, with the lock held, so a thread that never
   waits always counts as running. `Vm::activity` reads it.
-- Wakeups are not precise: every change (a monitor released, a notify, a
-  thread ended, a task posted) wakes every waiting thread, and each checks
-  its own condition again.
+- A wake reaches only the threads it concerns. `Thread.sleep`,
+  `Object.wait` and a pause wake for their deadline or for what is meant
+  for their own thread: a `notify` that chose it, an interrupt. A
+  contended `monitorenter`, and taking a monitor back after
+  `Object.wait`, wake when that monitor is given up. The other waits
+  (`Thread.join`, class initialization, natives in `Ctx::wait_until`
+  and `Ctx::wait_posted`, a host thread in `Vm::wait_finished`) wake for
+  any change: a task posted, a thread ended, a class initialized, or
+  `Ctx::notify_waiters`. A stop, a pause and a resume wake every waiter.
+  So a game thread that sleeps between frames is not woken by every
+  repaint and key, and reads no clock until its time is up: on the
+  Android emulator each read is a call into the kernel. Wakeups are still
+  not precise: a woken thread checks its own condition again.
 
 **The thread limit.** A game may have `max_threads` (64) Java threads
 alive at once. The count includes the main thread, the event thread, the
@@ -771,7 +781,10 @@ makes must be able to lose some when a game floods it.
 
 `ctx.wait_until(deadline)` releases the lock and returns a `Wake`
 (`Notified`, `TimedOut`, `Interrupted`, `Paused`) or `Err(Throw::Stop)`.
-`ctx.notify_waiters()` wakes every waiter. `ctx.sleep(duration)` is
+`ctx.notify_waiters()` wakes the threads in `wait_until`, `wait_posted`
+and `Thread.join`; a thread in `Thread.sleep` or `Object.wait`, or one
+waiting to enter a monitor, wakes only for its deadline, a `notify` or an
+interrupt meant for it, or that monitor. `ctx.sleep(duration)` is
 `Thread.sleep`. `ctx.monitor_enter`, `monitor_exit`, `monitor_wait` and
 `monitor_notify` give natives Java's monitors. Deadlines are host time
 (`Instant`): a sleep or wait that ends during a pause parks until the
