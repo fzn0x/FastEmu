@@ -164,7 +164,8 @@ FastEmu menargetkan platform yang dipakai game pada masanya:
   hidup MIDlet
 - Game API MIDP 2.0
 - Generic Connection Framework: HTTP, HTTPS, socket, dan datagram, untuk
-  game yang Anda izinkan mengakses jaringan, yang mati secara bawaan.
+  game yang memiliki akses jaringan, yang menyala untuk setiap game yang
+  Anda tambahkan dan dapat dimatikan per game.
   Pesan teks tidak pernah dikirim: game yang mengirimnya diberi tahu
   bahwa pengiriman gagal.
 - Mobile Media API (MMAPI, JSR 135): nada, WAV, MIDI, MP3, dan AMR

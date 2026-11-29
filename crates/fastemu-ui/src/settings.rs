@@ -55,6 +55,11 @@ impl Default for AppSettings {
 }
 
 /// Settings of one game in the library, used each time it starts.
+///
+/// `Default` is what a field missing from a saved library reads as: off
+/// for the network and the touch screen, as games had them before those
+/// switches were on for new games. A game added now starts from
+/// [`GameSettings::for_new_game`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSettings {
@@ -85,6 +90,18 @@ impl Default for GameSettings {
 }
 
 impl GameSettings {
+    /// The settings of a game just added to the library: network access
+    /// and the touch screen on, so online games connect and games made
+    /// for touch phones show their menus. The player can turn either off
+    /// in the game's settings.
+    pub fn for_new_game() -> Self {
+        Self {
+            network: true,
+            touch: true,
+            ..Self::default()
+        }
+    }
+
     /// The instance settings a launch request carries.
     pub fn instance_settings(&self) -> InstanceSettings {
         InstanceSettings {
@@ -154,6 +171,18 @@ mod tests {
         assert!(
             !s.touch,
             "settings saved before the touch switch keep it off"
+        );
+    }
+
+    #[test]
+    fn a_new_game_has_the_network_and_a_touch_screen() {
+        let new = GameSettings::for_new_game();
+        assert!(new.network && new.touch);
+        assert_eq!(new.instance_settings().network, NetworkPolicy::Allow);
+        let old: GameSettings = serde_json::from_str(r#"{"volume":0.5}"#).expect("parses");
+        assert!(
+            !old.network && !old.touch,
+            "a saved game without the fields keeps them off"
         );
     }
 

@@ -130,7 +130,7 @@ impl Library {
             name: fallback,
             vendor: String::new(),
             version: String::new(),
-            settings: GameSettings::default(),
+            settings: GameSettings::for_new_game(),
         };
         entry.update_info(info);
         self.entries.push(entry);
@@ -477,6 +477,14 @@ mod tests {
             rejected[0].to_string(),
             "notes.txt is not a .jar or .jad file"
         );
+    }
+
+    #[test]
+    fn an_added_game_has_the_network_and_a_touch_screen() {
+        let mut lib = Library::default();
+        let id = lib.add("a.jar".into(), &info("A"));
+        let settings = &lib.get(id).expect("added").settings;
+        assert!(settings.network && settings.touch);
     }
 
     #[test]

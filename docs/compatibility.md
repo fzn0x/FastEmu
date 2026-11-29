@@ -80,7 +80,7 @@ level may still fail.
 | [Lines](https://github.com/mrlordkaj/j2me-lines) by Thinh Pham | GPL-3.0-or-later | Plays | A touch game: use the `generic-360x640` profile, or turn on the touch screen in its settings |
 | [Pixelus](https://github.com/mrlordkaj/j2me-pixelus) by Thinh Pham | GPL-3.0-or-later | Plays | A 320x240 touch game: use `generic-320x240` and turn on the touch screen in its settings |
 | [mobapp-game](https://github.com/vipaoL/mobapp-game) by vipaoL | GPL-3.0-only | Plays | Played by touch |
-| [JTube](https://github.com/shinovon/JTube) by Arman Jussupgaliyev | MIT | Runs | An app, not a game: its screens work, and it needs network access, off by default, to load anything |
+| [JTube](https://github.com/shinovon/JTube) by Arman Jussupgaliyev | MIT | Runs | An app, not a game: its screens work, and it needs network access, on for every game you add, to load anything |
 | [3D Moto 2](https://github.com/mrlordkaj/j2me-3dmoto) by Thinh Pham | GPL-3.0-or-later | Shows its first screens | Needs Mobile 3D Graphics (JSR-184) to play |
 
 The list comes from `cargo xtask compat`, which runs every JAR in a
