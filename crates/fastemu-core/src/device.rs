@@ -233,6 +233,16 @@ pub fn builtin_profiles() -> Vec<DeviceProfile> {
             MEDIUM_SCREEN_FONTS,
         ),
         P::preset(
+            "generic-240x400",
+            "Generic 240x400 (touch)",
+            (240, 400),
+            "Nokia311/2.0 Profile/MIDP-2.1 Configuration/CLDC-1.1",
+            KeyCodes::NOKIA,
+            true,
+            8,
+            MEDIUM_SCREEN_FONTS,
+        ),
+        P::preset(
             "generic-360x640",
             "Generic 360x640 (touch)",
             (360, 640),
@@ -329,7 +339,11 @@ mod tests {
             profile_for_size(176, 220).expect("has").id,
             "sonyericsson-176x220"
         );
-        assert!(profile_for_size(240, 400).is_none());
+        assert_eq!(
+            profile_for_size(240, 400).expect("has").id,
+            "generic-240x400"
+        );
+        assert!(profile_for_size(480, 800).is_none());
     }
 
     #[test]
