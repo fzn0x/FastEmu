@@ -74,7 +74,14 @@ them:
   pictures in a strip on the right or at the bottom. Click one to bring it
   forward.
 
-Screens are scaled by whole steps where they fit, so pixels stay sharp.
+A game's screen fills the space its tile has, keeping its shape. Between
+two whole steps, FastEmu enlarges the screen by the step above and lets
+the graphics card draw it down to the size, so edges stay sharp and no
+column of pixels comes out wider than the others. The **Screen size**
+setting in the app's settings switches to **Sharp**, which scales by
+whole steps only: every phone pixel is the same square, and the tile can
+have room around the screen. A screen with less room than its own size
+shrinks smoothly in both.
 
 ## A game's tile
 

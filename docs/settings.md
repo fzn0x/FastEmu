@@ -13,6 +13,7 @@ The **General** tab:
 | --- | --- | --- |
 | Theme | Dark or Light | Dark |
 | Layout | Grid sizes all games alike; Focus enlarges one | Grid |
+| Screen size | Fit fills each tile; Sharp scales by whole steps only | Fit |
 | On-screen keypad | Soft keys, D-pad and number keys beside each game | On |
 | Default phone | The phone profile games start with unless their own settings pick another | Generic 240x320 |
 
