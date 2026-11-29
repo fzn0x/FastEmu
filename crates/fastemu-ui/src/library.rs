@@ -133,6 +133,7 @@ impl Library {
             settings: GameSettings::for_new_game(),
         };
         entry.update_info(info);
+        entry.settings.declared_size = info.declared_screen();
         self.entries.push(entry);
         id
     }
@@ -275,6 +276,26 @@ mod tests {
             version: "1.2".into(),
             ..SuiteInfo::default()
         }
+    }
+
+    #[test]
+    fn an_added_game_keeps_the_size_its_suite_declares() {
+        let mut lib = Library::default();
+        let declaring = SuiteInfo {
+            properties: vec![(
+                "Nokia-MIDlet-Original-Display-Size".into(),
+                "176,208".into(),
+            )],
+            ..info("A")
+        };
+        let a = lib.add("a.jar".into(), &declaring);
+        let b = lib.add("b.jar".into(), &info("B"));
+        assert_eq!(
+            lib.get(a).expect("a").settings.declared_size,
+            Some((176, 208))
+        );
+        assert_eq!(lib.get(b).expect("b").settings.declared_size, None);
+        assert_eq!(lib.get(a).expect("a").settings.profile, None);
     }
 
     #[test]
