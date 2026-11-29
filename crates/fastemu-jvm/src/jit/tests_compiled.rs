@@ -353,6 +353,32 @@ fn a_loop_entered_from_the_interpreter_finishes_in_compiled_code() {
     );
 }
 
+#[test]
+fn a_method_longer_than_the_limit_stays_interpreted() {
+    let mut source = MemorySource::new();
+    source.add_class("J", class(&methods()));
+    let config = VmConfig {
+        log: Arc::new(|_| {}),
+        jit: JitConfig {
+            mode: JitMode::Eager,
+            max_insns: 0,
+            ..JitConfig::default()
+        },
+        ..VmConfig::default()
+    };
+    let vm = Vm::new(config, Arc::new(source), Vec::new());
+    assert_eq!(
+        call(&vm, "sum", "(I)I", &[Value::Int(10)]),
+        Ok(Value::Int(45))
+    );
+    let stats = vm.jit_stats();
+    assert_eq!(
+        (stats.hot_by_calls, stats.compiled, stats.refused),
+        (1, 0, 1),
+        "{stats:?}"
+    );
+}
+
 /// Waits until `vm`'s threads all wait, as a pause leaves them.
 fn parks(vm: &Vm) -> bool {
     let start = Instant::now();

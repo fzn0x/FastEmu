@@ -394,6 +394,7 @@ fn run_fastemu(classes: &Path, mode: JitMode) -> (String, JitStats) {
         log: Arc::new(move |line| sink.lock().unwrap().push(line)),
         jit: JitConfig {
             mode,
+            max_insns: usize::MAX,
             ..JitConfig::default()
         },
         ..VmConfig::default()

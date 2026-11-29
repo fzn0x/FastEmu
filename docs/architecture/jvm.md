@@ -1227,6 +1227,15 @@ runs compiled from its next call on. A method the check or the compiler
 refuses, or one past the machine's limit of code, stays interpreted and
 is never tried again.
 
+A method of more than 500 instructions stays interpreted too. Cranelift
+takes about 25 microseconds an instruction for game code, and the
+thread that found the method hot waits for it: Stick Fight's main loop,
+3278 instructions, took 145 ms, four frames at 30 a second, and the
+game's 82 methods 0.7 s. A game's longest methods are its main loop, its
+drawing and its key handling, which spend their time in the library's
+natives, so they gain little from compiling. The benchmark's kernels
+are 107 instructions at the most.
+
 `VmConfig::jit` is a `JitConfig`:
 
 | Field | Default | What it sets |
@@ -1234,6 +1243,7 @@ is never tried again.
 | `mode` | `FASTEMU_JIT`, else `On` | `Off` compiles nothing, `On` compiles hot methods, `Eager` compiles every method at its first call, for tests |
 | `call_threshold` | 1000 | calls that make a method hot; 0 for none |
 | `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot; 0 for none |
+| `max_insns` | 500 | instructions a hot method may have and compile; a longer one stays interpreted |
 
 `FASTEMU_JIT` is read once per process. `0` or `off` turns compiling
 off and `eager` makes it eager; anything else, or no variable, leaves it

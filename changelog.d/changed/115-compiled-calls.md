@@ -3,5 +3,7 @@
   loops run as machine code. The bench's sieve and sort tests run 9.7
   and 6.4 times faster, its object test 2.2 times, its recursive calls
   1.5 times, and its string, collection and allocation tests 6 to 12
-  percent faster. Each object a game makes takes 16 more bytes of memory
-  while compiling is on (#115).
+  percent faster. A method of more than 500 instructions, such as a
+  game's main loop and its drawing, stays interpreted: compiling Stick
+  Fight's main loop held the game up for 145 ms. Each object a game makes takes 16 more bytes of memory while
+  compiling is on (#115).

@@ -111,6 +111,11 @@ pub struct JitConfig {
     /// each after 4096 backward branches or calls, that make the method
     /// hot. 0 means its loops never do.
     pub loop_threshold: u32,
+    /// The instructions a hot method may have and compile. A longer one
+    /// stays interpreted: compiling takes about 25 microseconds an
+    /// instruction, on the game's thread, and a game's longest methods,
+    /// its main loop and its drawing, spend their time in the library.
+    pub max_insns: usize,
 }
 
 impl Default for JitConfig {
@@ -119,6 +124,7 @@ impl Default for JitConfig {
             mode: JitMode::default(),
             call_threshold: 1000,
             loop_threshold: 2,
+            max_insns: 500,
         }
     }
 }
@@ -248,6 +254,7 @@ struct Compiler {
     isa: &'static cranelift_codegen::isa::OwnedTargetIsa,
     arena: &'static code::Arena,
     max_code_bytes: usize,
+    max_insns: usize,
     /// Whether the machine said it holds as much code as it may, or that a
     /// method failed to compile, each logged once.
     said_full: AtomicBool,
@@ -279,7 +286,7 @@ impl Machine {
     /// for code and runs its self-test.
     pub(crate) fn new(config: &JitConfig, max_code_bytes: usize) -> (Machine, Option<String>) {
         #[cfg(feature = "jit")]
-        let (mode, compiler, refused) = match start(config.mode, max_code_bytes) {
+        let (mode, compiler, refused) = match start(config, max_code_bytes) {
             Ok(compiler) => (config.mode, compiler, None),
             Err(why) => (JitMode::Off, None, Some(why)),
         };
@@ -371,8 +378,8 @@ impl Machine {
 /// Cranelift and the memory for a machine asked for `mode`, or why there
 /// are none when the system refused them.
 #[cfg(feature = "jit")]
-fn start(mode: JitMode, max_code_bytes: usize) -> Result<Option<Compiler>, String> {
-    if mode == JitMode::Off {
+fn start(config: &JitConfig, max_code_bytes: usize) -> Result<Option<Compiler>, String> {
+    if config.mode == JitMode::Off {
         return Ok(None);
     }
     let arena = code::arena()?;
@@ -381,6 +388,7 @@ fn start(mode: JitMode, max_code_bytes: usize) -> Result<Option<Compiler>, Strin
         isa,
         arena,
         max_code_bytes,
+        max_insns: config.max_insns,
         said_full: AtomicBool::new(false),
         said_failed: AtomicBool::new(false),
     }))
@@ -484,6 +492,9 @@ fn lower_method<'m>(
     let Some(Ok(code)) = m.code() else {
         return Err(lower::Unfit::Refused);
     };
+    if code.insns.len() > compiler.max_insns {
+        return Err(lower::Unfit::Refused);
+    }
     let sig = Signature {
         name: &m.name,
         descriptor: &m.desc,
@@ -689,6 +700,7 @@ mod tests {
     fn hot_takes_1000_calls_or_2_loop_runs_and_a_game_gets_8_mib_of_code() {
         let config = JitConfig::default();
         assert_eq!((config.call_threshold, config.loop_threshold), (1000, 2));
+        assert_eq!(config.max_insns, 500);
         assert_eq!(crate::VmLimits::default().max_code_bytes, 8 << 20);
         assert_eq!(std::mem::size_of::<JitSlot>(), 32);
     }
