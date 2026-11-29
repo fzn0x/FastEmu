@@ -33,8 +33,9 @@ it as untrusted.
   record stores or threads. A crash or a runaway loop in one stays in that
   game.
 - **The network.** A game opens connections only as far as the network
-  policy allows, which you set per game. Reaching the network without that
-  permission is a bug.
+  policy allows, which you set per game. A game added to the app has
+  network access on; a game with it off never reaches the network, and
+  reaching it then is a bug.
 - **JAR and JAD files.** FastEmu reads them as hostile input: a damaged or
   crafted archive, class file or manifest must produce an error message,
   not a crash, a hang or unbounded memory use.
@@ -459,8 +460,9 @@ section says is in scope.
 
 - **Allow network access** means the whole network. A game with network
   access can reach programs on your own computer, devices on your local
-  network and link-local addresses, not only the internet. Leave the
-  network off for games that do not need it.
+  network and link-local addresses, not only the internet. Every game
+  you add has it on, so online games connect; turn it off in the game's
+  settings for a game that does not need it.
 - A game you allow network access can also accept connections on every
   network interface of your computer, and can learn the address of your
   computer on the local network.

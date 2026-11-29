@@ -27,10 +27,13 @@ Each game in the library keeps its own:
 | Setting | What it does | Default |
 | --- | --- | --- |
 | Volume | From silent to full in tenths | Full |
-| Allow network access | Whether the game may open connections | Off |
+| Allow network access | Whether the game may open connections | On |
 | Text encoding | The game's `microedition.encoding` | ISO-8859-1 |
 | Phone | A phone profile, or the app's default phone | The app's default |
-| Touch screen | Gives the phone a touch screen, whatever its profile | Off |
+| Touch screen | Gives the phone a touch screen, whatever its profile | On |
+
+A game added before FastEmu 0.2.0 keeps the settings it had, which had
+the network and the touch screen off.
 
 The volume changes at once. The phone, the touch screen, the network and
 the encoding apply when the game starts again: use **Restart** on its tile.
@@ -61,8 +64,9 @@ If a game looks too small or too large, try a profile that matches the
 screen size it was made for. The game's name or its download page often
 says which phone it targets. Games that are played by touch need a touch
 screen: on the others, clicks and taps on the screen do not reach the
-game. Pick the touch profile, or turn on **Touch screen** in the game's
-settings to keep another screen size, as a 320x240 touch game needs. The
+game. Every game you add has **Touch screen** on in its settings, so its
+phone takes touch at any screen size, as a 320x240 touch game needs.
+Turn it off for a game that shows touch controls you do not want. The
 ids are what `fastemu run --profile` takes; `--touch` adds the touch
 screen there.
 
@@ -99,19 +103,19 @@ another and restart the game.
 
 ## Network
 
-Network access is off by default. Every connection a game opens, HTTP,
-HTTPS, socket, secure socket or datagram, then fails at once with an
-`IOException`, as on a phone with no signal, and the game cannot listen
-for connections either. Nothing reaches the network. Turn
-**Allow network access** on for a game that needs it. Only allow games
-you trust, since a game with network access can send data out.
+Network access is on for every game you add, so online games connect.
+Turn **Allow network access** off for a game that does not need it.
+Every connection the game opens, HTTP, HTTPS, socket, secure socket or
+datagram, then fails at once with an `IOException`, as on a phone with
+no signal, and the game cannot listen for connections either. Nothing
+reaches the network. A game with network access can send data out, so
+turn it off for games you do not trust.
 
 Network access means the whole network, not only the internet. A game
 with network access can reach programs on your own computer, devices on
 your local network and link-local addresses. It can also listen for
 connections on every network interface of your computer, and learn your
-computer's address on the local network. Leave it off for games that do
-not need it.
+computer's address on the local network.
 
 Text messages are never sent, with or without network access. A game
 that sends an SMS, often a paid one, is told the send failed, and the

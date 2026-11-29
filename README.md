@@ -161,8 +161,9 @@ FastEmu targets the platform that games of that time were written for:
   life cycle
 - The MIDP 2.0 game API
 - The Generic Connection Framework: HTTP, HTTPS, sockets and datagrams,
-  for the games you allow network access, which is off by default. Text
-  messages are never sent: a game that sends one is told it failed.
+  with network access, which every game you add has and you can turn off
+  per game. Text messages are never sent: a game that sends one is told
+  it failed.
 - Mobile Media API (MMAPI, JSR 135): tones, WAV, MIDI, MP3 and AMR
 - Nokia UI API: `FullCanvas`, `DirectGraphics`, `DirectUtils`,
   `DeviceControl` and `Sound`, on the Nokia, Sony Ericsson and generic
