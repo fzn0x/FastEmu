@@ -916,7 +916,6 @@ impl FastEmuView {
         let cache = tile.screen.clone();
         let frame = tile.session.frame.clone();
         let instance = tile.session.instance.id();
-        let factor = super::screen::upload_factor(&fit);
         let screen = div()
             .id("screen")
             .relative()
@@ -930,9 +929,7 @@ impl FastEmuView {
                     |_, _, _| {},
                     move |bounds, (), window, _| {
                         if let Some(frame) = &frame {
-                            cache
-                                .borrow_mut()
-                                .paint(bounds, instance, frame, factor, window);
+                            cache.borrow_mut().paint(bounds, instance, frame, window);
                         }
                     },
                 )

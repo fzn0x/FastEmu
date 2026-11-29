@@ -298,7 +298,7 @@ impl Harness<'_> {
     }
 
     /// The device pixels the screen of tile number `tile` was last drawn
-    /// at, and the width of the image it uploaded for that.
+    /// at, and the width of the image it uploaded.
     fn drawn_screen(&mut self, tile: usize) -> ((f32, f32), i32) {
         let screen = self.read(|v| v.tiles[tile].screen.clone());
         let drawn = screen.borrow().drawn().expect("the screen is drawn");
@@ -311,24 +311,6 @@ impl Harness<'_> {
             ),
             image.size(0).width.0,
         )
-    }
-}
-
-/// How many times a screen `phone_height` pixels tall, drawn `height`
-/// device pixels tall, is enlarged before upload: on the processor only
-/// where the GPU would blur it, and between whole factors by the whole
-/// factor above, which the GPU then draws down to the size.
-fn expected_upload_factor(height: f32, phone_height: u32) -> u32 {
-    let shown = height / phone_height as f32;
-    let whole = (shown - shown.round()).abs() < 0.01;
-    if whole && shown >= 0.99 {
-        if super::screen::GPU_ENLARGES_CRISPLY {
-            1
-        } else {
-            shown.round() as u32
-        }
-    } else {
-        (shown.ceil() as u32).max(1)
     }
 }
 
@@ -798,9 +780,10 @@ fn new_frames_replace_the_uploaded_image(cx: &mut TestAppContext) {
         .cloned()
         .expect("the first frame is uploaded");
     assert_eq!(screen.borrow().uploads(), 1);
+    // Uploaded at the game's own size, whatever size it is drawn at.
     let ((_, height), width) = h.drawn_screen(0);
-    assert!(height >= 320.0);
-    assert_eq!(width, 240 * expected_upload_factor(height, 320) as i32);
+    assert!(height > 320.0, "drawn larger than the game: {height}");
+    assert_eq!(width, 240);
 
     h.redraw();
     assert_eq!(
@@ -865,11 +848,7 @@ fn screens_fit_their_tiles_unless_sharp_is_chosen(cx: &mut TestAppContext) {
                     shown < 1.0 || (shown - shown.round()).abs() < 0.01,
                     "{what}: Sharp takes whole steps, not {shown}"
                 );
-                assert_eq!(
-                    sharp_upload,
-                    240 * expected_upload_factor(sharp_h, 320) as i32
-                );
-                assert_eq!(fit_upload, 240 * expected_upload_factor(fit_h, 320) as i32);
+                assert_eq!((fit_upload, sharp_upload), (240, 240), "{what}");
                 let fit_shown = fit_h / 320.0;
                 if fit_shown > 1.0 && (fit_shown - fit_shown.round()).abs() >= 0.01 {
                     between += 1;
@@ -879,6 +858,13 @@ fn screens_fit_their_tiles_unless_sharp_is_chosen(cx: &mut TestAppContext) {
         }
     }
     assert!(between > 0, "some sizes fall between whole factors");
+    for tile in 0..2 {
+        let uploads = h.read(|v| v.tiles[tile].screen.borrow().uploads());
+        assert_eq!(
+            uploads, 1,
+            "resizes, layouts and the scaling choice upload nothing new"
+        );
+    }
     let saved = Store::new(h.dir.path().join("config"))
         .load_settings()
         .value;
