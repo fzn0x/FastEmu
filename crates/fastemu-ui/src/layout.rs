@@ -37,12 +37,9 @@ pub const TILE_PADDING: f32 = 8.0;
 pub const MIN_TILE_WIDTH: f32 = 236.0;
 /// Space between the screen and the keypad, and between tiles.
 pub const GAP: f32 = 10.0;
-/// The largest side of a screen texture, to keep atlas uploads bounded.
-pub const MAX_TEXTURE_SIDE: u32 = 4096;
 /// A Fit screen this close to a whole factor, as a share of its size, takes
-/// the whole factor: the space it leaves is too thin to notice, every phone
-/// pixel is the same square, and the frame uploads at a whole factor, not
-/// the one above it.
+/// the whole factor: the space it leaves is too thin to notice, and every
+/// phone pixel is the same square.
 pub const FIT_SNAP: f32 = 0.02;
 
 /// One keypad button.
@@ -63,20 +60,15 @@ pub const NUM_CLUSTER: Extent = Extent::new(
     4.0 * KEY_HEIGHT + 3.0 * KEY_GAP,
 );
 
-/// How a screen is drawn in the space it has.
+/// How a screen is drawn in the space it has. The frame itself is always
+/// uploaded at the game's own size: the GPU draws it at this size, sharp
+/// at any scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenFit {
-    /// Each phone pixel becomes this many texture pixels a side, copied
-    /// with nearest-neighbour sampling before upload, for a renderer that
-    /// samples images linearly. Always at least 1. Between whole factors it
-    /// is the whole factor above the size, and the GPU draws the texture
-    /// down to the size: edges stay sharp, and no column of phone pixels
-    /// comes out wider than its neighbours.
-    pub texture_factor: u32,
-    /// Whether the screen is drawn at exactly `texture_factor` device
-    /// pixels per phone pixel. A renderer that magnifies images with the
-    /// nearest filter can then upload the frame at the game's own size.
-    pub whole: bool,
+    /// Device pixels per phone pixel. A whole number in Sharp, and in Fit
+    /// when the room is close to one; any number above 1 between them in
+    /// Fit; below 1 when the screen shrinks.
+    pub scale: f32,
     /// The size to draw the screen at.
     pub size: Extent,
 }
@@ -106,40 +98,26 @@ pub fn fit_screen(
     };
     // Device pixels per phone pixel that the space has room for.
     let room = (space.width * scale_factor / w).min(space.height * scale_factor / h);
-    let cap = (MAX_TEXTURE_SIDE / width.max(height).max(1)).max(1);
     if room.is_nan() || room < 1.0 {
         let s = (space.width / w).min(space.height / h).max(0.0);
         return ScreenFit {
-            texture_factor: 1,
-            whole: false,
+            scale: s * scale_factor,
             size: Extent::new(w * s, h * s),
         };
     }
     let below = room.floor();
-    if scaling == ScalingMode::Sharp {
-        let factor = (below as u32).min(cap);
-        let f = factor as f32 / scale_factor;
-        return ScreenFit {
-            texture_factor: factor,
-            whole: true,
-            size: Extent::new(w * f, h * f),
-        };
-    }
     // Within a device pixel of a whole factor, the whole factor is the
     // size the screen floors to anyway.
-    let exact = (room - below) * w.max(h) < 1.0 || room - below < FIT_SNAP * room;
-    let (steps, device) = if exact {
-        (below as u32, (w * below, h * below))
+    let whole = scaling == ScalingMode::Sharp
+        || (room - below) * w.max(h) < 1.0
+        || room - below < FIT_SNAP * room;
+    let (scale, device) = if whole {
+        (below, (w * below, h * below))
     } else {
-        (
-            (below as u32).saturating_add(1),
-            ((w * room).floor(), (h * room).floor()),
-        )
+        (room, ((w * room).floor(), (h * room).floor()))
     };
-    let texture_factor = steps.min(cap);
     ScreenFit {
-        texture_factor,
-        whole: exact && texture_factor == steps,
+        scale,
         size: Extent::new(device.0 / scale_factor, device.1 / scale_factor),
     }
 }
@@ -360,18 +338,15 @@ mod tests {
     #[test]
     fn sharp_screens_scale_by_whole_device_pixels() {
         let fit = fit_screen((240, 320), Extent::new(800.0, 1000.0), 1.0, Sharp);
-        assert_eq!(fit.texture_factor, 3);
-        assert!(fit.whole);
+        assert_eq!(fit.scale, 3.0);
         assert_eq!(fit.size, Extent::new(720.0, 960.0));
     }
 
     #[test]
     fn fit_screens_fill_the_space_between_whole_factors() {
-        // 3.125 device pixels per phone pixel: enlarged 4 times, then drawn
-        // down to the height the space has.
+        // 3.125 device pixels per phone pixel: the height the space has.
         let fit = fit_screen((240, 320), Extent::new(800.0, 1000.0), 1.0, Fit);
-        assert_eq!(fit.texture_factor, 4);
-        assert!(!fit.whole);
+        assert!(close(fit.scale, 3.125));
         assert_eq!(fit.size, Extent::new(750.0, 1000.0));
         // The issue's case: a 360x640 game gets 1x in Sharp, as 2x needs
         // 1280 pixels of height, and fills the height in Fit.
@@ -379,26 +354,26 @@ mod tests {
         let sharp = fit_screen((360, 640), room, 1.0, Sharp);
         assert_eq!(sharp.size, Extent::new(360.0, 640.0));
         let fit = fit_screen((360, 640), room, 1.0, Fit);
-        assert_eq!(fit.texture_factor, 2);
+        assert!(close(fit.scale, 1.5625));
         assert_eq!(fit.size, Extent::new(562.0, 1000.0));
     }
 
     #[test]
     fn fit_screens_take_a_whole_factor_close_to_their_room() {
         let fit = fit_screen((240, 320), Extent::new(480.5, 640.9), 1.0, Fit);
-        assert_eq!((fit.texture_factor, fit.whole), (2, true));
+        assert_eq!(fit.scale, 2.0);
         assert_eq!(fit.size, Extent::new(480.0, 640.0));
         let fit = fit_screen((240, 320), Extent::new(720.0, 1000.0), 1.0, Fit);
-        assert_eq!((fit.texture_factor, fit.whole), (3, true));
+        assert_eq!(fit.scale, 3.0);
         assert_eq!(fit.size, Extent::new(720.0, 960.0));
-        // Two pixels short of 3.006 times, in a 1080p window: 3 times, not
-        // 4 times drawn down.
+        // 3.006 times, in a 1080p window: 3 times, two pixels short.
         let fit = fit_screen((240, 320), Extent::new(1500.0, 962.0), 1.0, Fit);
-        assert_eq!((fit.texture_factor, fit.whole), (3, true));
+        assert_eq!(fit.scale, 3.0);
         assert_eq!(fit.size, Extent::new(720.0, 960.0));
         // 3.1 times is more than the snap.
         let fit = fit_screen((240, 320), Extent::new(1500.0, 992.0), 1.0, Fit);
-        assert_eq!((fit.texture_factor, fit.whole), (4, false));
+        assert!(close(fit.scale, 3.1));
+        assert_eq!(fit.size, Extent::new(744.0, 992.0));
     }
 
     #[test]
@@ -406,11 +381,11 @@ mod tests {
         // 500 logical pixels at 1.5x are 750 device pixels: three phone
         // pixels wide, drawn at 480 logical pixels.
         let fit = fit_screen((240, 320), Extent::new(500.0, 1000.0), 1.5, Sharp);
-        assert_eq!(fit.texture_factor, 3);
+        assert_eq!(fit.scale, 3.0);
         assert!(close(fit.size.width, 480.0) && close(fit.size.height, 640.0));
         // Fit takes all 750: 3.125 device pixels per phone pixel.
         let fit = fit_screen((240, 320), Extent::new(500.0, 1000.0), 1.5, Fit);
-        assert_eq!(fit.texture_factor, 4);
+        assert!(close(fit.scale, 3.125));
         assert!(close(fit.size.width, 500.0) && close(fit.size.height, 1000.0 / 1.5));
     }
 
@@ -418,7 +393,7 @@ mod tests {
     fn too_little_room_shrinks_smoothly() {
         for scaling in [Fit, Sharp] {
             let fit = fit_screen((240, 320), Extent::new(120.0, 400.0), 1.0, scaling);
-            assert_eq!(fit.texture_factor, 1);
+            assert!(close(fit.scale, 0.5));
             assert!(close(fit.size.width, 120.0) && close(fit.size.height, 160.0));
             let none = fit_screen((240, 320), Extent::new(-5.0, 10.0), 1.0, scaling);
             assert_eq!(none.size, Extent::new(0.0, 0.0));
@@ -426,19 +401,18 @@ mod tests {
     }
 
     #[test]
-    fn texture_size_is_capped() {
+    fn nothing_caps_a_large_screen() {
+        // The frame uploads at its own size whatever size it is drawn at.
         let huge = Extent::new(100_000.0, 100_000.0);
-        let sharp = fit_screen((128, 160), huge, 1.0, Sharp);
-        assert_eq!(sharp.texture_factor, MAX_TEXTURE_SIDE / 160);
-        // Fit still fills the space; the GPU enlarges the capped texture.
-        let fit = fit_screen((128, 160), huge, 1.0, Fit);
-        assert_eq!(fit.texture_factor, MAX_TEXTURE_SIDE / 160);
-        assert!(!fit.whole);
-        assert!(close(fit.size.height, 100_000.0));
+        for scaling in [Fit, Sharp] {
+            let fit = fit_screen((128, 160), huge, 1.0, scaling);
+            assert_eq!(fit.scale, 625.0);
+            assert!(close(fit.size.height, 100_000.0));
+        }
     }
 
     #[test]
-    fn fit_keeps_the_shape_the_bounds_and_the_texture_limit() {
+    fn fit_keeps_the_shape_and_the_bounds() {
         let screens = [
             (128, 128),
             (128, 160),
@@ -453,13 +427,14 @@ mod tests {
                     let space = Extent::new(side as f32, (side * 7 / 5) as f32);
                     let fit = fit_screen((w, h), space, scale, Fit);
                     let sharp = fit_screen((w, h), space, scale, Sharp);
-                    let cap = MAX_TEXTURE_SIDE / w.max(h);
                     let what = format!("{w}x{h} in {space:?} at {scale}: {fit:?}");
-                    assert!(fit.texture_factor >= 1, "{what}");
-                    assert!(fit.texture_factor * w.max(h) <= MAX_TEXTURE_SIDE, "{what}");
                     assert!(fit.size.width <= space.width + 0.01, "{what}");
                     assert!(fit.size.height <= space.height + 0.01, "{what}");
                     assert!(fit.size.area() >= sharp.size.area() * 0.9999, "{what}");
+                    assert!(fit.scale >= sharp.scale, "{what}");
+                    if sharp.scale >= 1.0 {
+                        assert_eq!(sharp.scale.fract(), 0.0, "{what}");
+                    }
                     // One side fills the space, to the device pixel or
                     // within the snap to a whole factor.
                     let room = (space.width / w as f32).min(space.height / h as f32);
@@ -470,19 +445,13 @@ mod tests {
                     // pixel.
                     let skew = (fit.size.width * h as f32 - fit.size.height * w as f32).abs();
                     assert!(skew * scale < w.max(h) as f32 + 0.5, "{what}");
-                    // Drawn at the texture's size, or down from the whole
-                    // factor just above the size, along the longer side.
-                    let shown = if w >= h {
-                        fit.size.width * scale / w as f32
-                    } else {
-                        fit.size.height * scale / h as f32
-                    };
-                    if fit.whole {
-                        assert!(close(shown, fit.texture_factor as f32), "{what}");
-                    } else if shown >= 1.0 && fit.texture_factor < cap {
-                        let factor = fit.texture_factor as f32;
-                        assert!(shown <= factor && shown > factor - 1.0, "{what}");
-                    }
+                    // The size is the scale's, to the device pixel below.
+                    let longer = fit.size.width.max(fit.size.height) * scale;
+                    let expected = w.max(h) as f32 * fit.scale;
+                    assert!(
+                        longer <= expected + 0.01 && longer > expected - 1.0,
+                        "{what}"
+                    );
                 }
             }
         }
@@ -505,14 +474,13 @@ mod tests {
     fn tiles_hug_their_contents() {
         let cell = Extent::new(2000.0, 2000.0);
         let layout = tile_layout(cell, (128, 160), false, 1.0, Sharp);
-        let factor = layout.screen.texture_factor as f32;
         assert!(close(
             layout.frame.height,
-            160.0 * factor + 2.0 * TILE_PADDING + TITLE_BAR_HEIGHT
+            160.0 * layout.screen.scale + 2.0 * TILE_PADDING + TITLE_BAR_HEIGHT
         ));
         let cell = Extent::new(2000.0, 1900.0);
         let fit = tile_layout(cell, (128, 160), false, 1.0, Fit);
-        assert!(!fit.screen.whole);
+        assert!(fit.screen.scale.fract() > 0.0);
         assert!(close(
             fit.frame.height,
             fit.screen.size.height + 2.0 * TILE_PADDING + TITLE_BAR_HEIGHT
