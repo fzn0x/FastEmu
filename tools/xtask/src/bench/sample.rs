@@ -25,6 +25,12 @@ pub const SCRIPT: &str = include_str!("../../bench/sampler.ps1");
 /// How long one sample may take before the sampler counts as stuck.
 const ANSWER: Duration = Duration::from_secs(20);
 
+/// How long the sampler may take to start and give its rate. It compiles
+/// its C# with `Add-Type` and times a busy thread first, and on a machine
+/// busy with other work, as a CI runner running the rest of the tests,
+/// that took more than 20 s (#133).
+const START: Duration = Duration::from_secs(120);
+
 /// What one line of the sampler says about one process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proc {
@@ -219,11 +225,25 @@ pub fn other_load(a: &Sample, b: &Sample, indices: &[usize]) -> f64 {
     (system_busy(a, b) - usage(a, b, 0.0, indices).tick_ms_per_s).max(0.0)
 }
 
+/// `why`, with the last lines the sampler wrote to its errors, if any, so
+/// that a fault in the script shows where a slow start would not.
+fn with_errors(why: String, err_path: &Path) -> String {
+    let errors = std::fs::read_to_string(err_path).unwrap_or_default();
+    let lines: Vec<&str> = errors.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return why;
+    }
+    let last = &lines[lines.len().saturating_sub(10)..];
+    format!("{why}; it wrote: {}", last.join(" / "))
+}
+
 /// The running sampler.
 pub struct Sampler {
     child: Child,
     input: ChildStdin,
     lines: Receiver<String>,
+    /// Where the sampler's errors go.
+    err_path: std::path::PathBuf,
     /// Cycles a second of a busy thread.
     pub rate: f64,
 }
@@ -264,9 +284,10 @@ impl Sampler {
             child,
             input,
             lines,
+            err_path,
             rate: 0.0,
         };
-        let first = sampler.answer()?;
+        let first = sampler.answer(START)?;
         sampler.rate = first
             .strip_prefix("rate ")
             .and_then(|r| r.trim().parse().ok())
@@ -275,15 +296,15 @@ impl Sampler {
         Ok(sampler)
     }
 
-    fn answer(&mut self) -> Result<String, String> {
-        match self.lines.recv_timeout(ANSWER) {
-            Ok(line) => Ok(line),
-            Err(RecvTimeoutError::Timeout) => Err(format!(
-                "the sampler did not answer within {} s",
-                ANSWER.as_secs()
-            )),
-            Err(RecvTimeoutError::Disconnected) => Err("the sampler ended".into()),
-        }
+    fn answer(&mut self, within: Duration) -> Result<String, String> {
+        let why = match self.lines.recv_timeout(within) {
+            Ok(line) => return Ok(line),
+            Err(RecvTimeoutError::Timeout) => {
+                format!("the sampler did not answer within {} s", within.as_secs())
+            }
+            Err(RecvTimeoutError::Disconnected) => "the sampler ended".to_owned(),
+        };
+        Err(with_errors(why, &self.err_path))
     }
 
     /// Samples the processes `asked` (process ids, or `audiodg`).
@@ -291,7 +312,7 @@ impl Sampler {
         writeln!(self.input, "{}", asked.join(" "))
             .and_then(|()| self.input.flush())
             .map_err(|e| format!("asking the sampler: {e}"))?;
-        let line = self.answer()?;
+        let line = self.answer(ANSWER)?;
         Sample::parse(&line).ok_or_else(|| format!("the sampler said {line:?}"))
     }
 
@@ -311,6 +332,30 @@ impl Drop for Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_sampler_says_what_it_wrote() {
+        let dir = std::env::temp_dir().join(format!("fastemu-sampler-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sampler.err");
+        std::fs::write(
+            &path,
+            "
+Add-Type : cannot compile
+
+  at line 22
+",
+        )
+        .unwrap();
+        assert_eq!(
+            with_errors("the sampler ended".into(), &path),
+            "the sampler ended; it wrote: Add-Type : cannot compile /   at line 22"
+        );
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(with_errors("slow".into(), &path), "slow");
+        assert_eq!(with_errors("gone".into(), &dir.join("none")), "gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cpu_and_memory_from_two_samples() {
