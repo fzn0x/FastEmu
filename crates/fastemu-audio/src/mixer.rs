@@ -200,6 +200,19 @@ impl Mixer {
         }
     }
 
+    /// Whether nothing would be heard: no voice started in a group that
+    /// plays, and no tail fading out.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.tails.is_empty()
+            && !self.slots.values().any(|slot| {
+                slot.voice.state == PlayerState::Started
+                    && self
+                        .groups
+                        .get(&slot.group)
+                        .is_some_and(|group| !group.paused)
+            })
+    }
+
     /// Renders `out.len() / 2` stereo frames.
     pub fn render(&mut self, out: &mut [f32], events: &EventQueue) {
         out.fill(0.0);
@@ -804,6 +817,42 @@ mod tests {
             fn now_ns(&self) -> u64 {
                 self.0.fetch_add(1, Ordering::Relaxed)
             }
+        }
+
+        #[test]
+        fn starts_wake_the_output_and_quiet_follows_what_plays() {
+            let engine = Engine::new(EngineConfig { sample_rate: RATE });
+            let wakes = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&wakes);
+            engine.set_output_waker(Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })));
+            let group = engine.create_group();
+            assert!(engine.is_quiet());
+            let wav = crate::wav::tests::pcm16_wav(RATE, 1, &vec![1000; 32_000]);
+            let player = group.create_player(&wav, None).unwrap();
+            assert!(engine.is_quiet(), "made, not started");
+            player.start().unwrap();
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            assert!(!engine.is_quiet());
+            // A paused game is not heard once its fade ends; its resume
+            // wakes the output.
+            group.set_paused(true);
+            slices(&engine, 10);
+            assert!(engine.is_quiet());
+            group.set_paused(false);
+            assert_eq!(wakes.load(Ordering::Relaxed), 2);
+            assert!(!engine.is_quiet());
+            // A stop fades out, then all is quiet.
+            player.stop().unwrap();
+            slices(&engine, 10);
+            assert!(engine.is_quiet());
+            group.play_tone(69, 50, 100).unwrap();
+            assert_eq!(wakes.load(Ordering::Relaxed), 3);
+            assert!(!engine.is_quiet());
+            engine.set_output_waker(None);
+            player.start().unwrap();
+            assert_eq!(wakes.load(Ordering::Relaxed), 3);
         }
 
         #[test]

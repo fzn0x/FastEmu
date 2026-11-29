@@ -6,7 +6,9 @@ mod app;
 mod picker;
 mod text_entry;
 
-use fastemu_audio::{AudioOutput, Engine, NullOutput, RenderBudget};
+use std::time::Duration;
+
+use fastemu_audio::{AudioOutput, Engine, NullOutput, OutputOptions, RenderBudget};
 use futures::channel::mpsc;
 use gpui_android::android_activity::AndroidApp;
 use log::LevelFilter;
@@ -14,6 +16,11 @@ use log::LevelFilter;
 /// Where android-activity logs "Spurious ALOOPER_POLL_CALLBACK" for every
 /// Choreographer callback; nothing else useful comes from it.
 const SPURIOUS_VSYNC_LOG_MODULE: &str = "android_activity::activity_impl";
+
+/// How long the sound output runs with nothing to play before it pauses.
+/// A quiet game then keeps no audio thread busy; the first sound after the
+/// pause starts as late as the phone is to start a stream again.
+const PAUSE_WHEN_QUIET: Duration = Duration::from_secs(2);
 
 /// What keeps the sound engine rendering; dropping it stops the sound.
 struct Sound {
@@ -25,7 +32,10 @@ struct Sound {
 /// silent output when it does not open, so games waiting for a sound to
 /// end still go on.
 fn start_sound(engine: &Engine) -> Sound {
-    match AudioOutput::open(engine) {
+    let options = OutputOptions {
+        pause_when_quiet: Some(PAUSE_WHEN_QUIET),
+    };
+    match AudioOutput::open_with(engine, options) {
         Ok(output) => {
             let info = output.info();
             log::info!(

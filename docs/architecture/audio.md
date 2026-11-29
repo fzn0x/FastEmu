@@ -493,6 +493,15 @@ What the budget does not do:
   rate and format (f32, f64, i32, i16, i8, u16 or u8), with stereo folded
   to mono or padded for wider layouts. A thread owns the stream. When the
   device goes away it reopens the default device, retrying every second.
+- `AudioOutput::open_with(&engine, options)` can pause the stream once
+  nothing has played for `pause_when_quiet`. Nothing plays when no player
+  is started in a group that plays and no sound is fading out. The first
+  player started, tone played or group resumed after that starts the
+  stream again, as late as the device is to start a stream. The Android
+  app pauses after 2 s: a quiet game then keeps no audio thread busy,
+  where AAudio's thread took 5 to 10 ms of processor time a second on the
+  Android emulator to play silence. The desktop app keeps its stream
+  running.
 - Without a device, `NullOutput::start(&engine)` renders in real time and
   throws the sound away. Games that wait for `END_OF_MEDIA` (an intro
   jingle, a voice line) need time to move, so the apps should fall back

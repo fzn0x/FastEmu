@@ -66,7 +66,7 @@ pub use midi::soundfont::SoundFont;
 pub use mixer::GroupId;
 pub use output::NullOutput;
 #[cfg(feature = "output")]
-pub use output::{AudioOutput, OutputError, OutputInfo};
+pub use output::{AudioOutput, OutputError, OutputInfo, OutputOptions};
 pub use pcm::MAX_DECODED_BYTES;
 pub use player::{MAX_STARTED_PER_GROUP, MAX_STARTED_TOTAL, Player};
 pub use voice::PlayerState;
