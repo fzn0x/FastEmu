@@ -33,6 +33,16 @@ use std::time::Duration;
 use fastemu_core::{LogLevel, LogLine};
 use fastemu_jvm::{DirSource, JitConfig, JitMode, JitStats, Value, Vm, VmConfig};
 
+/// The reference JVM's flags that keep its own messages out of the
+/// output compared: no perf-data file, whose lock HotSpot warns about
+/// when tests run JVMs at once, and its log's warnings on stderr, not
+/// stdout, where it writes them by default (#121).
+const QUIET_JVM: [&str; 3] = [
+    "-XX:-UsePerfData",
+    "-Xlog:disable",
+    "-Xlog:all=warning:stderr",
+];
+
 /// The JDK tool `name`, from `JAVA_HOME` first, then the `PATH`.
 fn tool(name: &str) -> Option<PathBuf> {
     let exe = if cfg!(windows) {
@@ -107,6 +117,7 @@ fn compiled(test: &str) -> Option<&'static Path> {
 fn on_jdk(classes: &Path, class: &str) -> String {
     let java = tool("java").expect("the JDK that compiled the programs");
     let output = Command::new(java)
+        .args(QUIET_JVM)
         .args(["-Xss8m", "-cp"])
         .arg(classes)
         .arg(class)
