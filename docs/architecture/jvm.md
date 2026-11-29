@@ -1286,7 +1286,12 @@ A check that fails, and an integer division by zero, leave compiled code
 before the instruction. The code writes its operand stack back to the
 slots and returns where the interpreter goes on, and the interpreter
 runs the instruction, throws as it always does and runs the rest of the
-method. A handler of the method runs interpreted, and a loop is entered
+method. The checks of one instruction share the code that writes the
+stack back, and every exit, and every helper's status that ends the
+function, goes through one return at the function's end: so in the
+code a check is a compare and a branch, and Stick Fight's compiled code
+came to 1.3 MB, from 2.9 MB with a return at each check. A handler of
+the method runs interpreted, and a loop is entered
 compiled again at its next run of the budget. A value that a helper
 gives back of another kind than the code expects leaves compiled code
 too, after the instruction; only a method the check refused can have

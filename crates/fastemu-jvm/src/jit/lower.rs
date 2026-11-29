@@ -37,8 +37,8 @@ use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, Function, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type,
-    UserFuncName, Value, types,
+    AbiParam, Block, BlockArg, Function, InstBuilder, JumpTableData, MemFlagsData, SigRef,
+    Signature, Type, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -210,6 +210,15 @@ struct Edge {
     stack: Vec<Entry>,
 }
 
+/// A block that leaves for the interpreter at an instruction, filled
+/// once the body is translated. The checks of one instruction share it.
+struct Exit {
+    block: Block,
+    at: u32,
+    /// The stack it writes back.
+    stack: Vec<Entry>,
+}
+
 /// A slot's contents while the stack is rearranged.
 #[derive(Clone, Copy)]
 enum Moved {
@@ -256,6 +265,7 @@ pub(crate) fn lower(
     lower.sites = sites.as_ptr().expose_provenance();
     lower.prologue(&headers)?;
     lower.body()?;
+    lower.fill_exits();
     lower.b.seal_all_blocks();
     lower.b.finalize(isa.frontend_config());
 
@@ -362,6 +372,15 @@ struct Lower<'a, 'b> {
     /// entries hold until the next helper call, which empties them. An
     /// empty entry has handle 0 and length 0, which fails every index.
     cache: Vec<[Variable; 4]>,
+    /// The blocks that leave for the interpreter, filled after the body.
+    exits: Vec<Exit>,
+    /// Where every exit ends, with the instruction and the stack's depth
+    /// as parameters: it stores them and the budget, and returns. Made on
+    /// first use, and filled after the body, as is `leave`.
+    tail: Option<Block>,
+    /// Where a helper's status other than 0 ends: it returns the status,
+    /// its parameter.
+    leave: Option<Block>,
     /// The address of the first cell of the call sites, and the next
     /// site's index.
     sites: usize,
@@ -406,6 +425,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             stack: Vec::new(),
             edges: Vec::new(),
             cache: Vec::new(),
+            exits: Vec::new(),
+            tail: None,
+            leave: None,
             sites: 0,
             next_site: 0,
             safepoint: None,
@@ -605,26 +627,98 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// is before it.
     fn exit(&mut self, at: u32) {
         self.spill();
-        let pc = self.int(at as i32);
-        self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
-        let depth = self.int(self.stack.len() as i32);
-        self.b
-            .ins()
-            .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
-        self.store_budget();
-        let status = self.int(EXITED as i32);
-        self.b.ins().return_(&[status]);
+        let depth = self.stack.len();
+        self.exit_written(at, depth);
     }
 
     /// Leaves for the interpreter at instruction `at` when `cond` holds.
     fn exit_if(&mut self, cond: Value, at: u32) {
-        let out = self.b.create_block();
+        let out = self.exit_block(at);
         let on = self.b.create_block();
-        self.b.set_cold_block(out);
         self.b.ins().brif(cond, out, &[], on, &[]);
-        self.b.switch_to_block(out);
-        self.exit(at);
         self.b.switch_to_block(on);
+    }
+
+    /// The block that leaves for the interpreter at `at` with the stack as
+    /// it is now. The checks of one instruction share it, so it is made
+    /// once for each, and [`Lower::fill_exits`] fills it after the body.
+    fn exit_block(&mut self, at: u32) -> Block {
+        if let Some(e) = self.exits.last()
+            && e.at == at
+            && e.stack == self.stack
+        {
+            return e.block;
+        }
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.exits.push(Exit {
+            block,
+            at,
+            stack: self.stack.clone(),
+        });
+        block
+    }
+
+    /// The `tail` block, made on first use.
+    fn tail(&mut self) -> Block {
+        if let Some(b) = self.tail {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.b.append_block_param(b, types::I32);
+        self.b.append_block_param(b, types::I32);
+        self.b.set_cold_block(b);
+        self.tail = Some(b);
+        b
+    }
+
+    /// The `leave` block, made on first use.
+    fn leave(&mut self) -> Block {
+        if let Some(b) = self.leave {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.b.append_block_param(b, types::I32);
+        self.b.set_cold_block(b);
+        self.leave = Some(b);
+        b
+    }
+
+    /// Returns `status` from the function when it is not 0, else goes on
+    /// in `on`.
+    fn leave_if(&mut self, status: Value, on: Block) {
+        let leave = self.leave();
+        self.b
+            .ins()
+            .brif(status, leave, &[BlockArg::Value(status)], on, &[]);
+    }
+
+    /// Fills the exits' blocks, then the blocks they and the helpers end
+    /// in. Each exit writes its stack back. The values come from the
+    /// branches to it, which all leave the stack's slots as they were.
+    fn fill_exits(&mut self) {
+        for exit in std::mem::take(&mut self.exits) {
+            self.b.switch_to_block(exit.block);
+            self.stack = exit.stack;
+            self.exit(exit.at);
+        }
+        self.stack.clear();
+        if let Some(tail) = self.tail {
+            self.b.switch_to_block(tail);
+            let (pc, depth) = (self.b.block_params(tail)[0], self.b.block_params(tail)[1]);
+            self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
+            self.b
+                .ins()
+                .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
+            self.store_budget();
+            let status = self.int(EXITED as i32);
+            self.b.ins().return_(&[status]);
+        }
+        if let Some(leave) = self.leave {
+            self.b.switch_to_block(leave);
+            let status = self.b.block_params(leave)[0];
+            self.b.ins().return_(&[status]);
+        }
     }
 
     fn ret(&mut self, k: Option<K>) {
@@ -707,11 +801,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.reload_base();
             // A collection there may have freed an object.
             self.forget_views();
-            let stop = self.b.create_block();
-            self.b.set_cold_block(stop);
-            self.b.ins().brif(status, stop, &[], target, &[]);
-            self.b.switch_to_block(stop);
-            self.b.ins().return_(&[status]);
+            self.leave_if(status, target);
         }
         self.stack = after;
     }
@@ -728,14 +818,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// of stack that are in the frame already, as a helper left them.
     fn exit_written(&mut self, at: u32, depth: usize) {
         let pc = self.int(at as i32);
-        self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
         let depth = self.int(depth as i32);
+        let tail = self.tail();
         self.b
             .ins()
-            .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
-        self.store_budget();
-        let status = self.int(EXITED as i32);
-        self.b.ins().return_(&[status]);
+            .jump(tail, &[BlockArg::Value(pc), BlockArg::Value(depth)]);
     }
 
     /// Calls the helper at address `f` for instruction `at`, with the
@@ -760,12 +847,8 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// Returns a helper's `status` from the function unless it is 0, and
     /// reads again what the helper may have changed.
     fn after_helper(&mut self, status: Value) {
-        let out = self.b.create_block();
         let on = self.b.create_block();
-        self.b.set_cold_block(out);
-        self.b.ins().brif(status, out, &[], on, &[]);
-        self.b.switch_to_block(out);
-        self.b.ins().return_(&[status]);
+        self.leave_if(status, on);
         self.b.switch_to_block(on);
         self.reload_base();
         self.reload_budget();
@@ -1134,11 +1217,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .ins()
                 .call_indirect(sig, f, &[self.env, pc, top, last]);
             let status = self.b.inst_results(call)[0];
-            let out = self.b.create_block();
-            self.b.set_cold_block(out);
-            self.b.ins().brif(status, out, &[], join, &[]);
-            self.b.switch_to_block(out);
-            self.b.ins().return_(&[status]);
+            self.leave_if(status, join);
         }
         self.b.switch_to_block(join);
         self.reload_base();
@@ -1879,7 +1958,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .ins()
                     .call_indirect(sig, helper, &[self.env, pc, top]);
                 let status = self.b.inst_results(call)[0];
-                self.b.ins().return_(&[status]);
+                let leave = self.leave();
+                self.b.ins().jump(leave, &[BlockArg::Value(status)]);
                 return Ok(false);
             }
 
