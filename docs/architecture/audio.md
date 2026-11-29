@@ -370,7 +370,10 @@ each game a part of the audio thread's time instead.
   each sound, charges the time to the sound's game, and keeps a running
   average of what a frame of each sound costs. A render is charged at
   most its slice, so a thread the system stopped in the middle charges no
-  more than that. A game's debt stops at the burst.
+  more than that. A game's debt stops at the burst. A slice with no sound
+  playing reads no clock. In a quiet game that is every slice, 375 a
+  second at 48 kHz, and on the Android emulator each read of the clock is
+  a call into its kernel.
 - A game's sounds are offered in the order they started. Its oldest sound
   always plays. A later one plays while its average cost, added to those
   of the sounds before it, fits in the game's part of the slice, less an
