@@ -25,7 +25,7 @@ use crate::layout::{
 use crate::library::EntryId;
 use crate::screenshot;
 use crate::session::{NotStarted, Session, free_slot, phone_pixel, status_label};
-use crate::settings::{LayoutMode, profile_by_id};
+use crate::settings::{LayoutMode, resolve_profile};
 use crate::theme::Theme;
 
 /// How faint the link prompt's buttons look while they ignore clicks.
@@ -83,13 +83,8 @@ impl FastEmuView {
     /// entry's current settings.
     fn request_for(&self, entry: EntryId, slot: u32) -> Option<LaunchRequest> {
         let e = self.library.get(entry)?;
-        let profile = e
-            .settings
-            .profile
-            .clone()
-            .unwrap_or_else(|| self.settings.default_profile.clone());
         let mut request = LaunchRequest::new(e.path.clone(), self.paths.game_dir(entry, slot));
-        request.profile = profile_by_id(&profile);
+        request.profile = resolve_profile(&e.settings, &self.settings.default_profile).0;
         request.profile.touch |= e.settings.touch;
         request.settings = e.settings.instance_settings();
         request.notify = Some(self.wake.callback());

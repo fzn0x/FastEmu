@@ -14,7 +14,9 @@ use super::{Dialog, FastEmuView, SettingsTab};
 use crate::assets::Icon;
 use crate::bindings::{KeyBindings, host_label};
 use crate::library::EntryId;
-use crate::settings::{ENCODINGS, GameSettings, LayoutMode, ThemeMode, profile_by_id};
+use crate::settings::{
+    ENCODINGS, GameSettings, LayoutMode, PhoneReason, ThemeMode, profile_by_id, resolve_profile,
+};
 use crate::theme::Theme;
 
 /// The log drawer's height.
@@ -390,6 +392,12 @@ impl FastEmuView {
         let entry = self.library.get(id)?;
         let settings = entry.settings.clone();
         let default_name = profile_by_id(&self.settings.default_profile).name;
+        let (phone, why) = resolve_profile(&settings, &self.settings.default_profile);
+        let phone_note = phone_note(&phone.name, why);
+        let follow_label = match why {
+            PhoneReason::Declared(..) => format!("Size the game declares ({})", phone.name),
+            _ => format!("App default ({default_name})"),
+        };
         let percent = (settings.volume * 100.0).round() as u32;
         let volume = div()
             .flex()
@@ -474,10 +482,17 @@ impl FastEmuView {
                 )
                 .child(encodings)
                 .child(heading("Phone", &theme))
+                .child(
+                    div()
+                        .pb(px(4.0))
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child(phone_note),
+                )
                 .child(Self::render_profiles(
                     "game-profile",
                     settings.profile.as_deref(),
-                    Some(format!("App default ({default_name})")),
+                    Some(follow_label),
                     cx,
                     move |this, profile, cx| {
                         this.update_game_settings(id, cx, |s| {
@@ -584,5 +599,30 @@ impl FastEmuView {
                     ),
             )
             .child(list)
+    }
+}
+
+/// The line of the game's settings that says which phone it starts on and
+/// why.
+fn phone_note(name: &str, why: PhoneReason) -> String {
+    match why {
+        PhoneReason::Chosen => format!("Phone: {name}, chosen for this game"),
+        PhoneReason::Declared(w, h) => format!("Phone: {name}, the game declares {w}x{h}"),
+        PhoneReason::AppDefault => format!("Phone: {name}, the app's default"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_phone_note_says_why() {
+        assert_eq!(
+            phone_note("Generic 360x640 (touch)", PhoneReason::Declared(360, 640)),
+            "Phone: Generic 360x640 (touch), the game declares 360x640"
+        );
+        assert!(phone_note("A", PhoneReason::Chosen).ends_with("chosen for this game"));
+        assert!(phone_note("A", PhoneReason::AppDefault).ends_with("the app's default"));
     }
 }

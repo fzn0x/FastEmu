@@ -74,6 +74,11 @@ pub struct GameSettings {
     /// Gives the phone a touch screen whatever its profile, for games
     /// played by touch on a screen size no touch profile has.
     pub touch: bool,
+    /// The screen size the game's suite declared when it was added, as
+    /// `(width, height)`. While `profile` is `None` and a built-in phone has
+    /// this size, that phone is the game's. A library saved before this
+    /// field existed reads `None`, so its games keep the phones they had.
+    pub declared_size: Option<(u32, u32)>,
 }
 
 impl Default for GameSettings {
@@ -85,6 +90,7 @@ impl Default for GameSettings {
             network: base.network == NetworkPolicy::Allow,
             encoding: base.encoding,
             touch: false,
+            declared_size: None,
         }
     }
 }
@@ -149,6 +155,32 @@ pub fn profile_by_id(id: &str) -> DeviceProfile {
         .unwrap_or_else(fastemu_core::default_profile)
 }
 
+/// Why a game starts on the phone it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneReason {
+    /// The player picked the phone in the game's settings.
+    Chosen,
+    /// The game declares a screen size and a built-in phone has it.
+    Declared(u32, u32),
+    /// The app's default phone.
+    AppDefault,
+}
+
+/// The phone `settings` starts a game on and why: the player's choice
+/// first, then a phone of the size the game declares, then the app's
+/// default phone `app_default` (an id).
+pub fn resolve_profile(settings: &GameSettings, app_default: &str) -> (DeviceProfile, PhoneReason) {
+    if let Some(id) = &settings.profile {
+        return (profile_by_id(id), PhoneReason::Chosen);
+    }
+    if let Some((w, h)) = settings.declared_size
+        && let Some(profile) = fastemu_core::profile_for_size(w, h)
+    {
+        return (profile, PhoneReason::Declared(w, h));
+    }
+    (profile_by_id(app_default), PhoneReason::AppDefault)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +226,7 @@ mod tests {
             network: true,
             encoding: "windows-1251".into(),
             touch: false,
+            declared_size: None,
         };
         let s = game.instance_settings();
         assert_eq!(s.network, NetworkPolicy::Allow);
@@ -220,5 +253,52 @@ mod tests {
     fn unknown_profiles_fall_back_to_the_default() {
         assert_eq!(profile_by_id("nokia-s40-128x160").screen_width, 128);
         assert_eq!(profile_by_id("gone").id, fastemu_core::default_profile().id);
+    }
+
+    #[test]
+    fn a_declared_size_picks_its_phone() {
+        let settings = GameSettings {
+            declared_size: Some((360, 640)),
+            ..GameSettings::default()
+        };
+        let (profile, why) = resolve_profile(&settings, "generic-240x320");
+        assert_eq!(profile.id, "generic-360x640");
+        assert_eq!(why, PhoneReason::Declared(360, 640));
+    }
+
+    #[test]
+    fn a_declared_size_no_phone_has_keeps_the_default() {
+        let settings = GameSettings {
+            declared_size: Some((240, 400)),
+            ..GameSettings::default()
+        };
+        let (profile, why) = resolve_profile(&settings, "nokia-s40-128x160");
+        assert_eq!(profile.id, "nokia-s40-128x160");
+        assert_eq!(why, PhoneReason::AppDefault);
+    }
+
+    #[test]
+    fn the_players_phone_wins_over_the_declared_size() {
+        let settings = GameSettings {
+            profile: Some("nokia-s40-128x160".into()),
+            declared_size: Some((360, 640)),
+            ..GameSettings::default()
+        };
+        let (profile, why) = resolve_profile(&settings, "generic-240x320");
+        assert_eq!(profile.id, "nokia-s40-128x160");
+        assert_eq!(why, PhoneReason::Chosen);
+    }
+
+    #[test]
+    fn settings_saved_before_the_declared_size_load_unchanged() {
+        let old: GameSettings =
+            serde_json::from_str(r#"{"profile":null,"volume":0.5,"touch":true}"#).expect("parses");
+        assert_eq!(old.declared_size, None);
+        let (profile, why) = resolve_profile(&old, "generic-240x320");
+        assert_eq!(profile.id, "generic-240x320");
+        assert_eq!(why, PhoneReason::AppDefault);
+        let new: GameSettings =
+            serde_json::from_str(r#"{"declared_size":[360,640]}"#).expect("parses");
+        assert_eq!(new.declared_size, Some((360, 640)));
     }
 }

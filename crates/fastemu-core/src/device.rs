@@ -199,6 +199,15 @@ pub fn default_profile() -> DeviceProfile {
         .expect("the built-in profiles are not empty")
 }
 
+/// The built-in profile whose screen is exactly `width` x `height`, the
+/// first listed when several share the size, or `None` when no phone
+/// FastEmu ships has that screen.
+pub fn profile_for_size(width: u32, height: u32) -> Option<DeviceProfile> {
+    builtin_profiles()
+        .into_iter()
+        .find(|p| p.screen_width == width && p.screen_height == height)
+}
+
 /// The phones FastEmu ships profiles for. The first is the default.
 pub fn builtin_profiles() -> Vec<DeviceProfile> {
     use DeviceProfile as P;
@@ -309,6 +318,19 @@ pub fn builtin_profiles() -> Vec<DeviceProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_picks_the_first_profile_of_that_size() {
+        assert_eq!(
+            profile_for_size(360, 640).expect("has").id,
+            "generic-360x640"
+        );
+        assert_eq!(
+            profile_for_size(176, 220).expect("has").id,
+            "sonyericsson-176x220"
+        );
+        assert!(profile_for_size(240, 400).is_none());
+    }
 
     #[test]
     fn codes_round_trip_through_keys() {

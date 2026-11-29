@@ -21,7 +21,9 @@ pub mod mock;
 pub mod suite;
 pub mod text;
 
-pub use device::{DeviceProfile, FontSizes, KeyCodes, builtin_profiles, default_profile};
+pub use device::{
+    DeviceProfile, FontSizes, KeyCodes, builtin_profiles, default_profile, profile_for_size,
+};
 pub use frame::Frame;
 pub use input::{InputEvent, Key, KeyAction, PointerAction};
 pub use instance::{
