@@ -20,6 +20,19 @@ pub enum LayoutMode {
     Focus,
 }
 
+/// How a game's screen is scaled to the space its tile has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScalingMode {
+    /// The screen fills the space at any size, keeping its shape. Edges
+    /// stay sharp: no phone pixel is drawn wider than its neighbours.
+    #[default]
+    Fit,
+    /// Whole numbers of device pixels per phone pixel only, so every phone
+    /// pixel is the same square. It can leave room around the screen.
+    Sharp,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -36,6 +49,8 @@ pub struct AppSettings {
     /// settings pick another.
     pub default_profile: String,
     pub layout: LayoutMode,
+    /// How screens are scaled to their tiles.
+    pub scaling: ScalingMode,
     /// Whether tiles show the on-screen phone keypad.
     pub keypad: bool,
     pub theme: ThemeMode,
@@ -47,6 +62,7 @@ impl Default for AppSettings {
         Self {
             default_profile: fastemu_core::default_profile().id,
             layout: LayoutMode::default(),
+            scaling: ScalingMode::default(),
             keypad: true,
             theme: ThemeMode::default(),
             bindings: KeyBindings::default(),
@@ -190,8 +206,25 @@ mod tests {
         let s: AppSettings = serde_json::from_str(r#"{"layout":"focus"}"#).expect("parses");
         assert_eq!(s.layout, LayoutMode::Focus);
         assert_eq!(s.theme, ThemeMode::Dark);
+        assert_eq!(
+            s.scaling,
+            ScalingMode::Fit,
+            "settings saved before the choice fit screens to their tiles"
+        );
         assert!(s.keypad);
         assert_eq!(s.bindings, KeyBindings::default());
+    }
+
+    #[test]
+    fn scaling_is_saved_by_name() {
+        let s = AppSettings {
+            scaling: ScalingMode::Sharp,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&s).expect("serializes");
+        assert!(json.contains(r#""scaling":"sharp""#), "{json}");
+        let back: AppSettings = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back.scaling, ScalingMode::Sharp);
     }
 
     #[test]
