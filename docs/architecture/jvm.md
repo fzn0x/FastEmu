@@ -1212,7 +1212,7 @@ monitors go through the interpreter's own Rust code, called from
 compiled code, so they count, limit and throw as they always do. The
 code leaves its method to the interpreter only when a check fails.
 
-**When a method compiles.** A method is hot after 1000 calls, from
+**When a method compiles.** A method is hot after 10000 calls, from
 bytecode or from native code, or when the safepoint budget ran out twice
 while its frame ran, which samples its loops: each time is 4096 backward
 branches or calls. Each method keeps the compiler's state, 32 bytes: the
@@ -1236,12 +1236,21 @@ drawing and its key handling, which spend their time in the library's
 natives, so they gain little from compiling. The benchmark's kernels
 are 107 instructions at the most.
 
+The calls are 10000, as HotSpot's server compiler counts them, for the
+same reason. A game's methods that run once a frame, or a few times,
+reached 1000 calls within the first 30 seconds and compiled while the
+game played, for little gain each: Stick Fight took 35 ms of processor
+time a second against 30 interpreted. At 10000 calls they wait minutes,
+and the game took 30. A method a loop calls reaches 10000 within a
+frame or two, and a loop of its own makes its method hot after 8192
+branches, so the kernels compile as early as before.
+
 `VmConfig::jit` is a `JitConfig`:
 
 | Field | Default | What it sets |
 | --- | --- | --- |
 | `mode` | `FASTEMU_JIT`, else `On` | `Off` compiles nothing, `On` compiles hot methods, `Eager` compiles every method at its first call, for tests |
-| `call_threshold` | 1000 | calls that make a method hot; 0 for none |
+| `call_threshold` | 10000 | calls that make a method hot; 0 for none |
 | `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot; 0 for none |
 | `max_insns` | 500 | instructions a hot method may have and compile; a longer one stays interpreted |
 

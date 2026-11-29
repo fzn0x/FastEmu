@@ -122,7 +122,7 @@ impl Default for JitConfig {
     fn default() -> Self {
         Self {
             mode: JitMode::default(),
-            call_threshold: 1000,
+            call_threshold: 10_000,
             loop_threshold: 2,
             max_insns: 500,
         }
@@ -697,9 +697,9 @@ mod tests {
     }
 
     #[test]
-    fn hot_takes_1000_calls_or_2_loop_runs_and_a_game_gets_8_mib_of_code() {
+    fn hot_takes_10000_calls_or_2_loop_runs_and_a_game_gets_8_mib_of_code() {
         let config = JitConfig::default();
-        assert_eq!((config.call_threshold, config.loop_threshold), (1000, 2));
+        assert_eq!((config.call_threshold, config.loop_threshold), (10_000, 2));
         assert_eq!(config.max_insns, 500);
         assert_eq!(crate::VmLimits::default().max_code_bytes, 8 << 20);
         assert_eq!(std::mem::size_of::<JitSlot>(), 32);
