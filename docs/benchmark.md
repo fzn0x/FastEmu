@@ -20,60 +20,65 @@ measurement, with no window.
 
 | What | Value |
 | --- | --- |
-| Date | 2026-11-28, from 15:57 to 17:22 UTC |
-| FastEmu | main at commit `b580901` with the interpreter changes of issue [#77](https://github.com/fzn0x/FastEmu/issues/77), the release build, with the sound engine on a silent output |
+| Date | 2026-11-29, from 08:36 to 10:12 UTC |
+| FastEmu | main at commit `a2b80bb`, with the compiler of issues [#114](https://github.com/fzn0x/FastEmu/issues/114) and [#115](https://github.com/fzn0x/FastEmu/issues/115), the release build, with the sound engine on a silent output |
 | MicroEmulator | 2.0.4, headless through MeBench, relaxed class loading, the JVM's default options |
 | Java | Java SE 21.0.2, HotSpot 64-Bit Server VM |
 | Processor | Intel Core i7-12700F, 12 cores, 20 logical processors |
 | Memory | 31.8 GB |
 | Windows | Windows 11 Pro, build 22621, the Balanced power plan |
-| Load | idle baseline 614 ms a second; other load during the measurements 456 (284 to 1268) |
+| Load | idle baseline 653 ms a second; other load during the measurements 625 (329 to 3480) |
 
 Each number is the median of the 4 runs, with the smallest and the
 largest in brackets. Times are in milliseconds and memory in MiB.
 
 ### In short
 
-- **Start.** FastEmu showed a game's first frame 4.0 to 7.7 times
-  sooner: 28 to 52 ms against 201 to 225 ms in the six games compared.
-- **Memory.** In the six games compared, one game took 47 to 59 MiB of
-  RAM in FastEmu and 68 to 191 MiB in MicroEmulator, 1.4 to 3.9 times
-  more. All eight games at once took 95 MiB in FastEmu and 802 MiB in
-  MicroEmulator's eight processes, or 673 MiB with the small heap.
+- **Start.** FastEmu showed a game's first frame 2.6 to 7.6 times
+  sooner: 30 to 88 ms against 226 to 261 ms in the six games compared.
+- **Memory.** In the six games compared, one game took 47 to 61 MiB of
+  RAM in FastEmu and 67 to 193 MiB in MicroEmulator, 1.3 to 3.9 times
+  more. All eight games at once took 99 MiB in FastEmu and 800 MiB in
+  MicroEmulator's eight processes, or 684 MiB with the small heap.
 - **Processor time in real games.** At the same frame rate, FastEmu used
-  less processor time in all five games compared, 1.1 to 6.0 times
-  less. Stick Fight comes closest: 25.4 ms a second against 27.1. All
-  eight at once used 56.3 ms a second in FastEmu and 175.8 in
+  less processor time in all five games compared, 1.2 to 6.5 times
+  less. Stick Fight comes closest: 24.6 ms a second against 28.8. All
+  eight at once used 56.9 ms a second in FastEmu and 209.1 in
   MicroEmulator.
-- **Game code.** MicroEmulator ran the CPU kernels 4.3 to 104 times
-  faster once its compiler warmed up, and 3.0 to 36.4 times faster on
-  the very first repetition. See
+- **Game code.** FastEmu now compiles the methods a game runs most to
+  machine code. Compiled, the CPU kernels ran 1.1 to 21.2 times faster
+  than in FastEmu's interpreter, and FastEmu ran floating point 2.5
+  times faster than MicroEmulator. MicroEmulator was still faster in the
+  other eight: 1.1 times in integer arithmetic, 1.9 to 2.4 times in
+  arrays, sorting and `long` arithmetic, and 4.1 to 48.4 times in method
+  calls, objects, strings and collections. See
   [Where MicroEmulator is faster](#where-microemulator-is-faster).
-- **Drawing.** Mixed: FastEmu was faster in six of the eight drawing
-  kernels, MicroEmulator in two.
+- **Drawing.** FastEmu was faster in six of the eight drawing kernels,
+  1.3 to 7.0 times, and MicroEmulator at text, 1.7 times. Lines took
+  about the same.
 
 ### Headline
 
 | Measure | FastEmu | MicroEmulator | Ratio |
 | --- | --- | --- | --- |
-| Start to first frame, scene, ms | 31 (27 to 61) | 214 (205 to 219) | FastEmu 6.9x faster |
-| Real games, start to first frame | see below | see below | FastEmu 4.0x to 7.7x faster in 6 |
-| Real games, CPU at the same frame rate | see below | see below | FastEmu 1.1x to 6.0x less in 5 |
-| Real games, peak working set | see below | see below | FastEmu 1.4x to 3.9x less in 6 |
-| Scene at 30 fps, CPU ms a second | 7.1 (6.9 to 7.9) | 12.0 (11.5 to 12.3) | FastEmu 1.7x less |
-| Scene, peak working set, MiB | 32.7 (32.5 to 32.7) | 77.0 (77.0 to 77.3) | FastEmu 2.4x less |
-| Scene, private bytes, MiB | 18.0 (17.9 to 18.1) | 626.8 (626.6 to 627.1) | FastEmu 34.7x less |
-| Scene, peak working set, MiB, MicroEmulator small heap | 32.7 (32.5 to 32.7) | 72.5 (72.4 to 72.7) | FastEmu 2.2x less |
-| Eight at once, peak working set, MiB (MicroEmulator: sum of 8 processes) | 94.5 (94.3 to 95.7) | 801.7 (800.1 to 811.2) | FastEmu 8.5x less |
-| Eight at once, private bytes, MiB (MicroEmulator: sum) | 80.4 (79.3 to 81.9) | 5057.2 (5053.8 to 5067.5) | FastEmu 62.9x less |
-| Eight at once, CPU ms a second | 56.3 (54.9 to 57.3) | 175.8 (168.6 to 189.7) | FastEmu 3.1x less |
-| CPU kernels, warm | see below | see below | MicroEmulator 4.3x to 103.8x faster in 9 |
-| CPU kernels, cold | see below | see below | MicroEmulator 3.0x to 36.4x faster in 9 |
-| Memory kernels, warm | see below | see below | MicroEmulator 3.7x to 61.1x faster in 2; FastEmu 4.2x faster in 1 |
-| Drawing kernels, warm | see below | see below | FastEmu 1.1x to 6.9x faster in 6; MicroEmulator 1.2x to 1.7x faster in 2 |
-| Drawing kernels, cold | see below | see below | FastEmu 1.2x to 6.8x faster in 5; MicroEmulator 1.4x faster in 2 |
-| Unpaced frame loop, frames a second | 18489.3 (18450.3 to 18696.7) | 7930.3 (7334.0 to 8025.0) | FastEmu 2.3x more frames |
-| Kernel run, cores in use (CPU time over wall time) | 0.99 (0.98 to 0.99) | 1.03 (1.03 to 1.03) | about the same |
+| Start to first frame, scene, ms | 31 (28 to 35) | 291 (215 to 355) | FastEmu 9.4x faster |
+| Real games, start to first frame | see below | see below | FastEmu 2.6x to 7.6x faster in 6 |
+| Real games, CPU at the same frame rate | see below | see below | FastEmu 1.2x to 6.5x less in 5 |
+| Real games, peak working set | see below | see below | FastEmu 1.3x to 3.9x less in 6 |
+| Scene at 30 fps, CPU ms a second | 7.1 (6.8 to 7.2) | 11.9 (11.9 to 12.4) | FastEmu 1.7x less |
+| Scene, peak working set, MiB | 31.6 (26.5 to 36.9) | 76.5 (76.4 to 76.5) | FastEmu 2.4x less |
+| Scene, private bytes, MiB | 18.6 (18.4 to 18.7) | 626.7 (626.4 to 626.9) | FastEmu 33.6x less |
+| Scene, peak working set, MiB, MicroEmulator small heap | 31.6 (26.5 to 36.9) | 72.1 (72.0 to 72.2) | FastEmu 2.3x less |
+| Eight at once, peak working set, MiB (MicroEmulator: sum of 8 processes) | 98.5 (94.6 to 103.4) | 800.0 (792.0 to 812.0) | FastEmu 8.1x less |
+| Eight at once, private bytes, MiB (MicroEmulator: sum) | 85.0 (82.7 to 86.7) | 5063.1 (5053.6 to 5076.7) | FastEmu 59.6x less |
+| Eight at once, CPU ms a second | 56.9 (55.6 to 57.5) | 209.1 (189.1 to 219.4) | FastEmu 3.7x less |
+| CPU kernels, warm | see below | see below | MicroEmulator 1.1x to 48.4x faster in 8; FastEmu 2.5x faster in 1 |
+| CPU kernels, cold | see below | see below | MicroEmulator 1.1x to 19.7x faster in 7; FastEmu 1.1x to 1.9x faster in 2 |
+| Memory kernels, warm | see below | see below | MicroEmulator 4.5x to 56.2x faster in 2; FastEmu 3.8x faster in 1 |
+| Drawing kernels, warm | see below | see below | FastEmu 1.3x to 7.0x faster in 6; MicroEmulator 1.7x faster in 1; about the same in 1 |
+| Drawing kernels, cold | see below | see below | FastEmu 1.2x to 6.5x faster in 5; MicroEmulator 1.2x to 1.3x faster in 2 |
+| Unpaced frame loop, frames a second | 17872.7 (17693.3 to 18209.7) | 7753.2 (7389.7 to 7801.0) | FastEmu 2.3x more frames |
+| Kernel run, cores in use (CPU time over wall time) | 0.99 (0.98 to 1.00) | 1.03 (1.03 to 1.03) | about the same |
 
 ### The real games
 
@@ -86,28 +91,28 @@ rest.
 
 | Game | Emulator | First frame, ms | fps | CPU ms/s | CPU ms/frame | Peak WS, MiB | Private, MiB | Screen |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Scene, 30 fps | FastEmu | 31 (27 to 61) | 30.0 | 7.1 (6.9 to 7.9) | 0.24 | 32.7 | 18.0 | 240x320 |
-| Scene, 30 fps | MicroEmulator | 214 (205 to 219) | 30.0 | 12.0 (11.5 to 12.3) | 0.40 | 77.0 | 626.8 | 240x320 |
-| Scene, 30 fps | MicroEmulator, small heap | 213 (204 to 220) | 30.0 | 11.6 (11.0 to 11.9) | 0.39 | 72.5 | 53.7 | 240x320 |
-| Block Fall | FastEmu | 50 (46 to 53) | 19.9 | 5.8 (5.8 to 5.8) | 0.29 | 46.7 | 32.3 | 240x320 |
-| Block Fall | MicroEmulator | 201 (195 to 214) | 19.2 | 25.5 (24.8 to 26.5) | 1.33 | 91.8 | 634.7 | 240x320 |
-| BombMan | FastEmu | 28 (27 to 28) | 29.7 | 16.8 (16.7 to 17.0) | 0.57 | 49.1 | 34.4 | 240x320 |
-| BombMan | MicroEmulator | 216 (213 to 219) | 39.6 | 68.0 (66.2 to 71.1) | 1.72 | 191.2 | 637.5 | 240x320 |
-| Shooter | FastEmu | 30 (27 to 34) | 0.0 | 1.9 (1.8 to 1.9) | n/a | 46.6 | 31.9 | 240x320 |
-| Shooter | MicroEmulator | 206 (194 to 211) | 0.0 | 1.0 (1.0 to 1.1) | n/a | 58.3 | 625.1 | 176x176 |
-| Skocko | FastEmu | 30 (28 to 32) | 1.0 | 2.1 (2.0 to 2.1) | 2.07 | 33.0 | 18.3 | 240x320 |
-| Skocko | MicroEmulator | 201 (199 to 210) | 1.0 | 1.7 (1.6 to 4.5) | 1.70 | 59.0 | 626.0 | 176x176 |
-| Star Defender | FastEmu | 49 (47 to 53) | 19.9 | 5.6 (5.6 to 7.0) | 0.28 | 46.7 | 32.0 | 240x320 |
-| Star Defender | MicroEmulator | 203 (199 to 213) | 19.7 | 22.9 (21.1 to 27.6) | 1.16 | 91.2 | 637.7 | 240x320 |
-| Stick Fight | FastEmu | 52 (52 to 53) | 30.0 | 25.4 (24.7 to 26.6) | 0.85 | 58.7 | 44.4 | 240x320 |
-| Stick Fight | MicroEmulator | 225 (219 to 228) | 29.4 | 27.1 (26.0 to 27.7) | 0.92 | 106.0 | 636.1 | 240x320 |
-| Tower Guard | FastEmu | 50 (47 to 57) | 19.9 | 6.3 (6.2 to 6.4) | 0.32 | 47.0 | 32.5 | 240x320 |
-| Tower Guard | MicroEmulator | 211 (202 to 214) | 19.1 | 38.0 (37.9 to 45.8) | 1.99 | 90.0 | 629.1 | 240x320 |
-| Traffic Dash | FastEmu | 50 (46 to 55) | 19.9 | 6.6 (6.1 to 7.9) | 0.33 | 46.9 | 32.3 | 240x320 |
-| Traffic Dash | MicroEmulator | 213 (200 to 230) | 19.3 | 13.0 (11.8 to 13.3) | 0.68 | 67.5 | 628.8 | 240x320 |
-| All at once | FastEmu | 74 (71 to 77) | 140.3 | 56.3 (54.9 to 57.3) | 0.40 | 94.5 | 80.4 | 240x320 |
-| All at once | MicroEmulator | 429 (392 to 480) | 147.2 | 175.8 (168.6 to 189.7) | 1.19 | 801.7 | 5057.2 | 176x176, 240x320 |
-| All at once | MicroEmulator, small heap | 430 (404 to 461) | 147.2 | 159.7 (147.6 to 186.5) | 1.08 | 672.9 | 505.4 | 176x176, 240x320 |
+| Scene, 30 fps | FastEmu | 31 (28 to 35) | 30.0 | 7.1 (6.8 to 7.2) | 0.24 | 31.6 | 18.6 | 240x320 |
+| Scene, 30 fps | MicroEmulator | 291 (215 to 355) | 30.0 | 11.9 (11.9 to 12.4) | 0.40 | 76.5 | 626.7 | 240x320 |
+| Scene, 30 fps | MicroEmulator, small heap | 220 (212 to 235) | 30.0 | 11.5 (10.8 to 11.8) | 0.38 | 72.1 | 54.7 | 240x320 |
+| Block Fall | FastEmu | 55 (48 to 90) | 19.9 | 5.9 (5.4 to 6.2) | 0.30 | 47.1 | 33.1 | 240x320 |
+| Block Fall | MicroEmulator | 228 (216 to 237) | 19.1 | 28.3 (25.3 to 38.9) | 1.48 | 91.0 | 634.6 | 240x320 |
+| BombMan | FastEmu | 30 (28 to 31) | 29.7 | 17.0 (16.5 to 17.2) | 0.57 | 49.0 | 35.0 | 240x320 |
+| BombMan | MicroEmulator | 228 (223 to 230) | 39.6 | 70.5 (66.4 to 73.1) | 1.78 | 193.0 | 637.4 | 240x320 |
+| Shooter | FastEmu | 35 (30 to 41) | 0.0 | 1.8 (1.7 to 2.0) | n/a | 44.9 | 31.8 | 240x320 |
+| Shooter | MicroEmulator | 214 (204 to 227) | 0.0 | 1.1 (1.0 to 1.1) | n/a | 57.4 | 625.1 | 176x176 |
+| Skocko | FastEmu | 33 (29 to 36) | 1.0 | 1.9 (1.9 to 2.0) | 1.94 | 31.1 | 18.4 | 240x320 |
+| Skocko | MicroEmulator | 221 (217 to 239) | 1.0 | 1.6 (1.6 to 4.3) | 1.58 | 58.9 | 626.3 | 176x176 |
+| Star Defender | FastEmu | 78 (50 to 97) | 19.9 | 6.1 (5.9 to 6.4) | 0.31 | 50.8 | 33.7 | 240x320 |
+| Star Defender | MicroEmulator | 236 (214 to 309) | 19.7 | 21.6 (20.8 to 24.5) | 1.10 | 89.7 | 629.8 | 240x320 |
+| Stick Fight | FastEmu | 61 (57 to 66) | 30.0 | 24.6 (22.8 to 25.8) | 0.82 | 60.5 | 47.1 | 240x320 |
+| Stick Fight | MicroEmulator | 244 (242 to 266) | 29.3 | 28.8 (27.1 to 31.7) | 0.98 | 106.2 | 636.5 | 240x320 |
+| Tower Guard | FastEmu | 88 (50 to 129) | 19.9 | 6.5 (6.2 to 6.7) | 0.33 | 48.2 | 34.3 | 240x320 |
+| Tower Guard | MicroEmulator | 226 (214 to 233) | 19.2 | 42.6 (40.5 to 48.4) | 2.21 | 89.8 | 629.5 | 240x320 |
+| Traffic Dash | FastEmu | 58 (56 to 73) | 19.9 | 7.1 (6.2 to 7.6) | 0.36 | 51.1 | 34.8 | 240x320 |
+| Traffic Dash | MicroEmulator | 261 (210 to 276) | 19.2 | 12.4 (11.0 to 13.1) | 0.64 | 66.6 | 628.7 | 240x320 |
+| All at once | FastEmu | 76 (70 to 78) | 140.3 | 56.9 (55.6 to 57.5) | 0.41 | 98.5 | 85.0 | 240x320 |
+| All at once | MicroEmulator | 487 (477 to 512) | 147.1 | 209.1 (189.1 to 219.4) | 1.42 | 800.0 | 5063.1 | 176x176, 240x320 |
+| All at once | MicroEmulator, small heap | 483 (471 to 499) | 147.2 | 177.7 (167.5 to 198.4) | 1.21 | 684.1 | 503.6 | 176x176, 240x320 |
 
 Three games are left out of some ratios:
 
@@ -127,14 +132,17 @@ Three games are left out of some ratios:
 
 Block Fall, Star Defender, Tower Guard and Traffic Dash ran at 19.9
 frames a second on FastEmu and at 19.1 to 19.7 on MicroEmulator. Stick
-Fight ran at 30.0 and 29.4.
+Fight ran at 30.0 and 29.3.
 
-FastEmu's working set is about 8 MiB more in every row than in the run
-of `e945f8b` this page showed before, with the same private bytes. That
-part moves between runs of one build: two runs of main in the measuring
-of issue [#77](https://github.com/fzn0x/FastEmu/issues/77) gave the
-scene 32.6 MiB and 24.3 MiB, both with 18.0 MiB private. So it is not
-the interpreter's changes.
+Compiling costs a game processor time while it compiles, on the game's
+own thread. A first build of the compiler compiled every method after
+1000 calls, at any length. In this bench Stick Fight then took 32.1 ms
+a second and 96 MiB at its peak, more than it took interpreted. Its
+main loop alone, 3278 instructions, took 145 ms to compile. FastEmu now
+leaves methods of more than 500 instructions interpreted, and makes a
+method hot only after 10000 calls, as HotSpot's server compiler counts
+them, so a method that runs once a frame waits minutes. Stick Fight
+took 24.6 ms a second here and 60.5 MiB at its peak.
 
 ### CPU kernels
 
@@ -144,15 +152,15 @@ it is within S ms of the true time.
 
 | Kernel | FastEmu warm | FastEmu cold | MicroEmulator warm | MicroEmulator cold | Warm ratio |
 | --- | --- | --- | --- | --- | --- |
-| cpu.int | 259.50 (256.00 to 262.25) | 256 | 13.59 (13.49 to 13.88) | 16 (+/-2) | MicroEmulator 19.1x faster |
-| cpu.call | 83.00 (83.00 to 86.83) | 86 | 2.28 (2.26 to 2.30) | 3 (+/-2) | MicroEmulator 36.4x faster |
-| cpu.sieve | 110.50 (110.20 to 111.20) | 112 | 6.12 (6.02 to 6.30) | 10 (+/-2) | MicroEmulator 18.1x faster |
-| cpu.sort | 121.50 (119.70 to 123.70) | 124 | 8.31 (8.29 to 8.42) | 10 (+/-2) | MicroEmulator 14.6x faster |
-| cpu.actors | 143.88 (141.75 to 148.12) | 146 | 1.39 (1.27 to 1.48) | 4 (+/-2) | MicroEmulator 103.8x faster |
-| cpu.long | 157.38 (156.25 to 160.62) | 158 | 3.89 (3.84 to 3.93) | 5 (+/-2) | MicroEmulator 40.5x faster |
-| cpu.float | 166.65 (164.12 to 169.17) | 165 | 22.78 (22.65 to 23.00) | 21 (+/-2) | MicroEmulator 7.3x faster |
-| cpu.string | 108.90 (106.70 to 120.40) | 113 | 10.92 (10.82 to 10.98) | 18 (+/-2) | MicroEmulator 10.0x faster |
-| cpu.collections | 125.28 (123.30 to 127.40) | 128 | 29.34 (29.19 to 30.15) | 42 | MicroEmulator 4.3x faster |
+| cpu.int | 14.46 (14.37 to 14.54) | 15 (+/-1) | 13.55 (13.51 to 13.66) | 16 (+/-2) | MicroEmulator 1.1x faster |
+| cpu.call | 60.47 (58.44 to 61.51) | 59 | 2.27 (2.26 to 2.29) | 3 (+/-2) | MicroEmulator 26.7x faster |
+| cpu.sieve | 11.73 (11.62 to 12.34) | 13 (+/-1) | 6.11 (6.02 to 6.22) | 12 (+/-2) | MicroEmulator 1.9x faster |
+| cpu.sort | 19.95 (19.35 to 20.28) | 24 | 8.36 (8.28 to 8.41) | 12 (+/-2) | MicroEmulator 2.4x faster |
+| cpu.actors | 64.56 (64.31 to 66.25) | 73 | 1.33 (1.27 to 1.40) | 5 (+/-2) | MicroEmulator 48.4x faster |
+| cpu.long | 7.45 (6.80 to 8.02) | 8 (+/-1) | 3.93 (3.85 to 3.95) | 6 (+/-2) | MicroEmulator 1.9x faster |
+| cpu.float | 9.19 (9.04 to 9.34) | 11 (+/-1) | 22.71 (22.63 to 22.84) | 21 (+/-2) | FastEmu 2.5x faster |
+| cpu.string | 101.90 (99.00 to 106.00) | 114 | 10.87 (10.86 to 10.90) | 19 (+/-2) | MicroEmulator 9.4x faster |
+| cpu.collections | 119.65 (114.00 to 128.12) | 121 | 29.29 (28.81 to 29.65) | 40 | MicroEmulator 4.1x faster |
 
 ### Memory kernels
 
@@ -160,12 +168,39 @@ Time of one repetition, ms; `mem.gc` is one full collection.
 
 | Kernel | FastEmu warm | FastEmu cold | MicroEmulator warm | MicroEmulator cold | Warm ratio |
 | --- | --- | --- | --- | --- | --- |
-| mem.small | 157.94 (156.75 to 163.00) | 155 | 2.58 (2.54 to 3.34) | 6 (+/-2) | MicroEmulator 61.1x faster |
-| mem.arrays | 48.98 (42.46 to 62.94) | 94 | 13.30 (13.08 to 14.06) | 16 (+/-2) | MicroEmulator 3.7x faster |
-| mem.gc | 2.57 (2.28 to 2.81) | 2 (+/-1) | 10.88 (10.82 to 11.07) | 12 (+/-2) | FastEmu 4.2x faster |
+| mem.small | 147.81 (145.75 to 151.88) | 150 | 2.63 (2.52 to 2.88) | 6 (+/-2) | MicroEmulator 56.2x faster |
+| mem.arrays | 62.30 (58.83 to 69.92) | 89 | 13.79 (13.18 to 16.82) | 18 (+/-2) | MicroEmulator 4.5x faster |
+| mem.gc | 2.99 (2.81 to 3.40) | 3 (+/-1) | 11.43 (11.23 to 11.79) | 13 (+/-2) | FastEmu 3.8x faster |
 
 Every CPU and memory kernel printed the same check value on both
-emulators.
+emulators, compiled and interpreted.
+
+### Compiled and interpreted
+
+The same kernels on FastEmu with compiling on, the default, and with
+`FASTEMU_JIT=0`, which leaves everything to the interpreter. Compiled
+code was 1.1 to 21.2 times faster in ten of the twelve, and about the
+same in `mem.arrays` and `mem.gc`.
+
+| Kernel | Compiled warm | Compiled cold | Interpreted warm | Interpreted cold | Warm ratio |
+| --- | --- | --- | --- | --- | --- |
+| cpu.int | 14.46 (14.37 to 14.54) | 15 (+/-1) | 258.38 (255.00 to 284.25) | 259 | compiled 17.9x faster |
+| cpu.call | 60.47 (58.44 to 61.51) | 59 | 90.92 (90.42 to 102.80) | 90 | compiled 1.5x faster |
+| cpu.sieve | 11.73 (11.62 to 12.34) | 13 (+/-1) | 112.65 (108.30 to 119.80) | 113 | compiled 9.6x faster |
+| cpu.sort | 19.95 (19.35 to 20.28) | 24 | 128.88 (127.00 to 130.62) | 138 | compiled 6.5x faster |
+| cpu.actors | 64.56 (64.31 to 66.25) | 73 | 144.06 (143.50 to 144.62) | 143 | compiled 2.2x faster |
+| cpu.long | 7.45 (6.80 to 8.02) | 8 (+/-1) | 157.94 (157.50 to 162.75) | 160 | compiled 21.2x faster |
+| cpu.float | 9.19 (9.04 to 9.34) | 11 (+/-1) | 166.92 (165.38 to 170.58) | 168 | compiled 18.2x faster |
+| cpu.string | 101.90 (99.00 to 106.00) | 114 | 110.55 (108.50 to 116.80) | 116 | compiled 1.1x faster |
+| cpu.collections | 119.65 (114.00 to 128.12) | 121 | 126.70 (123.30 to 128.88) | 138 | compiled 1.1x faster |
+| mem.small | 147.81 (145.75 to 151.88) | 150 | 167.29 (163.25 to 170.42) | 160 | compiled 1.1x faster |
+| mem.arrays | 62.30 (58.83 to 69.92) | 89 | 63.28 (56.72 to 74.79) | 107 | about the same |
+| mem.gc | 2.99 (2.81 to 3.40) | 3 (+/-1) | 2.96 (2.67 to 3.25) | 4 (+/-1) | about the same |
+
+The kernels that gain least spend their time outside the game's own
+code: strings and collections in the library's native code, small
+objects and arrays in the heap's allocation, which compiled code still
+calls as the interpreter does, and a collection in the collector.
 
 ### Drawing kernels
 
@@ -173,33 +208,35 @@ Time of one repetition, ms, into a 240x320 image.
 
 | Kernel | FastEmu warm | FastEmu cold | MicroEmulator warm | MicroEmulator cold | Warm ratio |
 | --- | --- | --- | --- | --- | --- |
-| draw.fillrect | 120.90 (120.20 to 123.20) | 122 | 224.83 (196.17 to 236.33) | 230 | FastEmu 1.9x faster |
-| draw.line | 204.92 (201.83 to 207.17) | 211 | 167.15 (153.96 to 187.17) | 152 | MicroEmulator 1.2x faster |
-| draw.image | 104.60 (104.30 to 107.40) | 104 | 113.45 (111.30 to 114.10) | 121 | FastEmu 1.1x faster |
-| draw.alpha | 167.48 (165.96 to 176.17) | 167 | 285.75 (278.50 to 292.50) | 298 | FastEmu 1.7x faster |
-| draw.region | 210.83 (207.33 to 219.33) | 206 | 658.75 (654.00 to 672.00) | 672 | FastEmu 3.1x faster |
-| draw.text | 182.83 (179.00 to 190.83) | 182 | 105.15 (102.20 to 109.80) | 132 | MicroEmulator 1.7x faster |
-| draw.rgb | 138.88 (137.62 to 140.62) | 137 | 960.75 (950.00 to 977.50) | 936 | FastEmu 6.9x faster |
-| draw.scene | 0.05 (0.04 to 0.05) | 0 (+/-1) | 0.11 (0.10 to 0.11) | 1 (+/-2) | FastEmu 2.3x faster |
+| draw.fillrect | 91.79 (90.75 to 93.50) | 92 | 248.00 (229.83 to 258.00) | 245 | FastEmu 2.7x faster |
+| draw.line | 181.67 (180.00 to 187.00) | 184 | 179.33 (165.50 to 190.00) | 156 | about the same |
+| draw.image | 89.88 (88.83 to 90.50) | 107 | 118.10 (111.60 to 121.70) | 125 | FastEmu 1.3x faster |
+| draw.alpha | 175.17 (171.17 to 180.67) | 174 | 293.50 (283.50 to 301.50) | 302 | FastEmu 1.7x faster |
+| draw.region | 231.58 (223.50 to 240.67) | 232 | 667.00 (663.00 to 673.50) | 682 | FastEmu 2.9x faster |
+| draw.text | 179.67 (177.17 to 187.67) | 180 | 107.15 (105.20 to 124.05) | 142 | MicroEmulator 1.7x faster |
+| draw.rgb | 141.19 (139.25 to 142.62) | 144 | 994.25 (969.00 to 1034.00) | 940 | FastEmu 7.0x faster |
+| draw.scene | 0.05 (0.04 to 0.06) | 0 (+/-1) | 0.11 (0.10 to 0.11) | 0 (+/-2) | FastEmu 2.3x faster |
 
 ### The kernel run
 
-| Emulator | Clock step, ms | CPU time, ms | Wall time, ms | Cores in use | Unpaced frames a second |
-| --- | --- | --- | --- | --- | --- |
-| FastEmu | 1 | 59690 (59303 to 60310) | 60456 (59840 to 60982) | 0.99 | 18489.3 (18450.3 to 18696.7) |
-| MicroEmulator | 2 | 60055 (59597 to 60343) | 58379 (58053 to 58651) | 1.03 | 7930.3 (7334.0 to 8025.0) |
+| Emulator | Screen | Clock step, ms | CPU time, ms | Wall time, ms | Cores in use | Unpaced frames a second |
+| --- | --- | --- | --- | --- | --- | --- |
+| FastEmu | 240x320 | 1 | 56922 (56803 to 57145) | 57868 (56989 to 57912) | 0.99 (0.98 to 1.00) | 17872.7 (17693.3 to 18209.7) |
+| FastEmu, interpreted | 240x320 | 1 | 59706 (59341 to 60206) | 60495 (59995 to 60995) | 0.99 (0.98 to 0.99) | 16662.8 (16254.2 to 16862.7) |
+| MicroEmulator | 240x320 | 2 | 60363 (60176 to 60715) | 58537 (58256 to 59114) | 1.03 (1.03 to 1.03) | 7753.2 (7389.7 to 7801.0) |
 
 ### What the bench flagged
 
-- Twelve of the 88 measurements of the scene, the games and all at once ran while
-  other load passed the threshold, at 715 to 1268 ms a second: four on
-  FastEmu and eight on MicroEmulator. No row has more than two of them.
-- Processor time spread more than 15 percent in six rows. In three, one
-  run of the four is high and the median sits with the other three:
-  Skocko and Tower Guard on MicroEmulator, and Star Defender on FastEmu.
-  In the other three the runs spread out: on MicroEmulator, Star
-  Defender from 21.1 to 27.6 ms a second and all at once with the small
-  heap from 147.6 to 186.5; on FastEmu, Traffic Dash from 6.1 to 7.9.
+- In the fourth run, other work started on the computer, and 21 of its
+  25 measurements ran while the other load passed the threshold, at 858
+  to 1289 ms a second. Twelve more in runs 1 to 3 did, at 776 to 3480.
+  The
+  medians of all four runs are within 3 percent of the medians of runs 1
+  to 3 for every FastEmu row, and within 9 percent for MicroEmulator's,
+  and no ratio above changes with run 4 left out.
+- Processor time spread more than 15 percent in three rows: Block Fall
+  and Skocko on MicroEmulator, from 25.3 to 38.9 and from 1.6 to 4.3 ms
+  a second, and Shooter on FastEmu, from 1.7 to 2.0.
 
 The run was on the Balanced power plan, with other programs open, not
 in the best performance mode that
@@ -209,26 +246,35 @@ numbers above say how quiet the computer was.
 ## Where MicroEmulator is faster
 
 MicroEmulator is a Java program. It runs a game's code on the Java
-virtual machine you installed, and that machine compiles the code to
-machine code as it runs. FastEmu has a virtual machine of its own that
-interprets the code, one instruction at a time. So in long loops of
-arithmetic, method calls and array work, MicroEmulator runs game code
-many times faster. In the CPU kernels it was 4.3 to 104 times faster
-once warm, and 3.0 to 36.4 times faster on the very first repetition,
-before its compiler had warmed up. It also made small objects and
-arrays 61.1 and 3.7 times faster. FastEmu was faster at one of them: a
-full collection took 2.57 ms against 10.88.
+virtual machine you installed, whose compilers turn the busy code into
+machine code with inlining, allocation in the compiled code and years
+of tuning. FastEmu has a virtual machine of its own: it interprets a
+method first, and compiles it with Cranelift once it is hot, a method at
+a time, with every call, allocation and library method going through
+the virtual machine's own Rust code.
 
-In drawing, MicroEmulator was faster at lines, 1.2 times, and at text,
-1.7 times.
+So FastEmu now runs arithmetic about as fast as MicroEmulator, and
+floating point 2.5 times faster: 9.19 ms against 22.71 a repetition. In
+integer arithmetic MicroEmulator was 1.1 times faster, in arrays,
+sorting and `long` arithmetic 1.9 to 2.4 times. Where code calls methods
+and makes objects, it was far faster: 26.7 times in calls, 48.4 times in
+the actors kernel, 9.4 times in strings, 4.1 times in collections, and
+56.2 and 4.5 times in making small objects and arrays. FastEmu was
+faster at a full collection: 2.99 ms against 11.43. The next steps are
+issues of FastEmu's
+[v0.3.0](https://github.com/fzn0x/FastEmu/milestone/4): calls between
+compiled methods and inlining, allocation in compiled code, and the
+library's own classes.
+
+In drawing, MicroEmulator was faster at text, 1.7 times. Lines took
+about the same.
 
 A game that draws a few sprites a frame and then sleeps until the next
 one spends little time in such loops. For it, the costs that show are
 starting up, memory, and the processor time a frame takes, and there
 FastEmu used less in all five games compared. Stick Fight comes
-closest: 25.4 ms a second against 27.1. A game that runs more of its
-own code each frame than these can cost more on FastEmu, by up to the
-kernels' ratios.
+closest: 24.6 ms a second against 28.8. A game that makes many objects
+or calls many small methods each frame can still cost more on FastEmu.
 
 The Java virtual machine's compiler and garbage collector run on other
 cores beside the game, and the bench counts the processor time of every
