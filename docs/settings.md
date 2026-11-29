@@ -52,6 +52,7 @@ FastEmu ships these profiles:
 | --- | --- | --- | --- | --- |
 | Generic 240x320 (the default) | `generic-240x320` | 240x320 | no | Nokia |
 | Generic 320x240 (landscape) | `generic-320x240` | 320x240 | no | Nokia |
+| Generic 240x400 (touch) | `generic-240x400` | 240x400 | yes | Nokia |
 | Generic 360x640 (touch) | `generic-360x640` | 360x640 | yes | Nokia |
 | Nokia Series 40 128x160 | `nokia-s40-128x160` | 128x160 | no | Nokia |
 | Nokia Series 60 176x208 | `nokia-s60-176x208` | 176x208 | no | Nokia |
