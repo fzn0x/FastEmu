@@ -134,9 +134,19 @@ impl Launcher for FakeLauncher {
         }
         // A reader that trusts the file too much.
         assert!(!name.starts_with("panics"), "the reader panicked on {name}");
+        // A suite named `wide...` declares the screen of a touch phone.
+        let properties = if name.starts_with("wide") {
+            vec![(
+                "Nokia-MIDlet-Original-Display-Size".to_owned(),
+                "360,640".to_owned(),
+            )]
+        } else {
+            Vec::new()
+        };
         Ok(SuiteInfo {
             name: name.to_uppercase(),
             vendor: "Test".into(),
+            properties,
             ..SuiteInfo::default()
         })
     }
@@ -1245,6 +1255,28 @@ fn every_layout_and_dialog_renders(cx: &mut TestAppContext) {
             .count()
     });
     assert_eq!(drawn, 3, "every tile drew its screen");
+}
+
+#[gpui::test]
+fn a_game_starts_on_the_phone_it_declares(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    h.add(&["wide.jar"]);
+    h.launch_first();
+    let request = h.launcher.request(0);
+    assert_eq!(request.profile.id, "generic-360x640");
+    assert!(request.profile.touch);
+}
+
+#[gpui::test]
+fn the_players_phone_beats_the_declared_one(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    h.add(&["wide.jar"]);
+    let id = h.read(|v| v.library.entries()[0].id);
+    h.view.update(h.cx, |v, cx| {
+        v.update_game_settings(id, cx, |s| s.profile = Some("generic-240x320".into()));
+    });
+    h.launch_first();
+    assert_eq!(h.launcher.request(0).profile.id, "generic-240x320");
 }
 
 #[gpui::test]
