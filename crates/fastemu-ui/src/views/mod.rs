@@ -533,8 +533,13 @@ impl Focusable for FastEmuView {
 
 impl Render for FastEmuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let now = cx.background_executor().now();
-        self.poll_tiles(now);
+        // The clock is read only for a link prompt: the window draws a frame
+        // for each frame of a game, and on some devices, such as the Android
+        // emulator, each read is a call into the kernel.
+        let executor = cx.background_executor().clone();
+        let mut read = None;
+        let mut now = || *read.get_or_insert_with(|| executor.now());
+        self.poll_tiles(&mut now);
         self.ask_for_text(cx);
         // A running game asks for no frames of its own: its notification
         // wakes the window when it has a new frame, status, log lines or
@@ -543,7 +548,7 @@ impl Render for FastEmuView {
         self.animating = self
             .tiles
             .iter()
-            .any(|t| t.shows_link() && !t.session.link_armed(now));
+            .any(|t| t.shows_link() && !t.session.link_armed(now()));
         if self.animating {
             window.request_animation_frame();
         }
