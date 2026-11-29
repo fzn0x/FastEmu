@@ -29,7 +29,7 @@ Each game in the library keeps its own:
 | Volume | From silent to full in tenths | Full |
 | Allow network access | Whether the game may open connections | On |
 | Text encoding | The game's `microedition.encoding` | ISO-8859-1 |
-| Phone | A phone profile, or the app's default phone | The app's default |
+| Phone | A phone profile, or the phone the game declares, or the app's default phone | The declared phone, else the app's default |
 | Touch screen | Gives the phone a touch screen, whatever its profile | On |
 
 A game added before FastEmu 0.2.0 keeps the settings it had, which had
@@ -69,6 +69,42 @@ phone takes touch at any screen size, as a 320x240 touch game needs.
 Turn it off for a game that shows touch controls you do not want. The
 ids are what `fastemu run --profile` takes; `--touch` adds the touch
 screen there.
+
+## The screen size a game declares
+
+When you add a game, FastEmu reads the screen size its JAD and manifest
+declare. If a built-in profile has exactly that size, the game starts on
+that phone. When several profiles share a size, the first in the table
+above wins. A size no profile has changes nothing: the game keeps the
+app's default phone.
+
+FastEmu reads these attributes:
+
+- `Nokia-MIDlet-Original-Display-Size: <width>,<height>`, for example
+  `176,208`. Nokia defines it as the resolution the MIDlet was designed
+  for (Nokia's Java Developer's Library, "JAD and JAR manifest
+  attributes", S60 3rd Edition and later, as reproduced at
+  <https://wupp.cc/2011/02/20/nokia-jad-and-jar-manifest-attributes/>).
+- `LGE-MIDlet-Width` and `LGE-MIDlet-Height`, each a number, as LG phones'
+  suites carry them. No LG document was found: the names come from suites
+  in the wild and community posts, such as the Stack Overflow question
+  "how to remove virtual keypad from games apps". The Nokia attribute wins
+  when a game has both.
+
+`Nokia-MIDlet-Target-Display-Size` is not read. It is the size a phone
+scales the game to, not the size the game was made for. A value that is
+not two whole numbers from 1 to 4096 is ignored. Attribute names are
+matched without regard to case.
+
+The game's settings panel says which phone it has and why, for example
+"Phone: Generic 360x640 (touch), the game declares 360x640". A phone you pick
+in the panel always wins, and a game added before this version keeps the
+phone it had, because only games added now remember a declared size. To go
+back to the declared phone, pick **Size the game declares** in the list.
+
+Touch needs no attribute here. `Nokia-MIDlet-On-Screen-Keypad` only says
+whether a touch phone shows its on-screen keys, and `MIDlet-Touch-Support`
+is a Samsung and LG flag from community posts, so neither is read.
 
 ## Vendor key codes
 
