@@ -1,0 +1,7 @@
+MIDlet-Name: Seed
+MIDlet-Vendor: FastEmu
+MIDlet-Version: 1.0
+MIDlet-Jar-URL: games/seed.jar
+MIDlet-Jar-Size: 1024
+MIDlet-1: Seed, /icon.png, Game
+MIDlet-2: Other,, com.example.Other

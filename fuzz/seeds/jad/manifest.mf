@@ -1,0 +1,5 @@
+﻿Manifest-Version: 1.0
+MIDlet-1: Seed,
+  /icon.png, Game
+MIDlet-3: Gap, , Gap
+MIDlet-Jar-URL: file:///C:/x/../seed.jar?a#b
