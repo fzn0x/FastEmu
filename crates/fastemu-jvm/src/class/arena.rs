@@ -20,6 +20,19 @@ use super::Method;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MethodId(u32);
 
+#[cfg(feature = "jit")]
+impl MethodId {
+    /// The id as a number, which compiled code passes to a helper.
+    pub(crate) fn to_raw(self) -> u32 {
+        self.0
+    }
+
+    /// The id of number `raw`, which [`MethodId::to_raw`] gave.
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
 const CHUNK_BITS: u32 = 10;
 const CHUNK: usize = 1 << CHUNK_BITS;
 const CHUNKS: usize = 1024;

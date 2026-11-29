@@ -323,6 +323,24 @@ Rust value attached to the object for classes implemented in Rust (a
 string's characters, a buffer's contents, a thread's state, later an
 image's pixels).
 
+**Views for compiled code.** Compiled code cannot rely on how Rust lays
+out an object's body, so beside the slab the heap keeps a table of views,
+16 bytes for each slot: the address of the body, its length in fields or
+elements, the kind of body and the class. The kinds are fields, each
+array type with `boolean[]` apart from `byte[]`, and a free slot.
+Compiled code finds an object's view by its handle and checks three
+things before it reads or writes the body: the handle is inside the
+table, the kind is the one the instruction needs, and the index is below
+the length. A free slot fails every check. So a wrong handle gives a
+wrong value inside the same game, never a read or write outside its
+objects. The heap sets a slot's view when it places an object there,
+clears it when a collection frees the object, and cuts the table with
+the slab. A body never moves or changes size once it is placed. Debug
+builds compare every live object with its view at each collection. A
+machine that compiles nothing keeps no views: one with `FASTEMU_JIT=0`,
+one whose system refused compiling, and every machine of a build
+without the `jit` feature.
+
 The collector is a precise, non-moving mark and sweep. Its roots:
 
 - every thread's frames: the locals and operand stacks of each frame,
@@ -403,12 +421,14 @@ count. The `OutOfMemoryError` itself is made without a check, so it can
 always be thrown.
 
 The count follows a phone, not the host. An object counts 8 bytes and 4 or
-8 for each field, while the host gives it a slab entry and 16 bytes a
-field, so a game made of very many tiny objects holds several times its
-heap in real memory, about ten times in a test with many small timer
-tasks. A monitor entry for each locked object and a second copy of each
-interned string also live outside the count. The heap lives as long as the
-machine, which is freed when the last `Vm` handle and the last of its
+8 for each field, while the host gives it a slab entry of 48 bytes, the
+view of 16 bytes above and 16 bytes a field. So a game made of very many
+tiny objects holds several times its heap in real memory: about eight
+times for objects with no fields, and about 15 times in a test with many
+small timer tasks. `HeapStats::view_bytes` reports what the views take.
+A monitor entry for each locked object and a second copy of each
+interned string also live outside the count. The heap lives as long as
+the machine, which is freed when the last `Vm` handle and the last of its
 threads let go of it: a game that has ended gives its memory back once its
 threads have ended, while its tile stays open (see [Using a virtual machine
 from the host](#using-a-virtual-machine-from-the-host)).
@@ -1080,8 +1100,9 @@ It checks kinds, not classes: `int`, `float`, `long`, `double` and
 reference. A `boolean`, `byte`, `char` or `short` is an `int`. `null`, an
 object of any class and an object not yet initialized are all references.
 So the check loads no class and makes one pass over the instructions, in
-order. Compiled code needs no more: it reaches no heap object and calls no
-method itself, but leaves those instructions to the interpreter.
+order. Compiled code needs no more: it reaches a heap object only
+through its view, which checks the object's kind of body on each access,
+and leaves classes to the interpreter's paths.
 
 **The maps.** A method keeps the bytes of its map as the class file has
 them, and the check reads both formats:
@@ -1164,7 +1185,7 @@ that come into compiled code from memory, the arguments and the locals
 and stack of a loop it is entered at, are read at the kind the checked
 code expects, as the interpreter's typed loads read them. So a bug in the
 check can give a game a wrong value of its own, not a read or a write
-outside its frame.
+outside its frame and its objects.
 
 **Results.** Every method of the differential programs and of the bench
 MIDlet's kernels passes: 314 methods in 102 classes, besides their 19
@@ -1183,12 +1204,15 @@ method's first locals and for the locals and stack of every frame.
 ## Compiled code
 
 With the `jit` feature, on by default, a method that runs often compiles
-to machine code with Cranelift 0.137.1. This step compiles arithmetic:
-the methods of game loops that count, mix numbers and branch. The code
-runs in the interpreter's own frame, and leaves it to the interpreter at
-any instruction it does not compile.
+to machine code with Cranelift 0.137.1. The code runs in the
+interpreter's own frame. It does arithmetic, locals and branches itself,
+and reads and writes fields, statics and array elements in place,
+through checked views of the heap. Calls, allocation, casts, throws and
+monitors go through the interpreter's own Rust code, called from
+compiled code, so they count, limit and throw as they always do. The
+code leaves its method to the interpreter only when a check fails.
 
-**When a method compiles.** A method is hot after 1000 calls, from
+**When a method compiles.** A method is hot after 10000 calls, from
 bytecode or from native code, or when the safepoint budget ran out twice
 while its frame ran, which samples its loops: each time is 4096 backward
 branches or calls. Each method keeps the compiler's state, 32 bytes: the
@@ -1201,19 +1225,34 @@ check](#the-type-check) compiles at once, on the thread that found it
 hot, with the lock held, and the game's other threads wait for it. It
 runs compiled from its next call on. A method the check or the compiler
 refuses, or one past the machine's limit of code, stays interpreted and
-is never tried again. So does a method whose every path from its start
-leaves compiled code before it returns or loops, such as a constructor,
-which calls its superclass's first: the entry and the exit would cost
-more than the instructions between. In eager mode such methods compile
-all the same, so tests run as much compiled code as they can.
+is never tried again.
+
+A method of more than 500 instructions stays interpreted too. Cranelift
+takes about 25 microseconds an instruction for game code, and the
+thread that found the method hot waits for it: Stick Fight's main loop,
+3278 instructions, took 145 ms, four frames at 30 a second, and the
+game's 82 methods 0.7 s. A game's longest methods are its main loop, its
+drawing and its key handling, which spend their time in the library's
+natives, so they gain little from compiling. The benchmark's kernels
+are 107 instructions at the most.
+
+The calls are 10000, as HotSpot's server compiler counts them, for the
+same reason. A game's methods that run once a frame, or a few times,
+reached 1000 calls within the first 30 seconds and compiled while the
+game played, for little gain each: Stick Fight took 35 ms of processor
+time a second against 30 interpreted. At 10000 calls they wait minutes,
+and the game took 30. A method a loop calls reaches 10000 within a
+frame or two, and a loop of its own makes its method hot after 8192
+branches, so the kernels compile as early as before.
 
 `VmConfig::jit` is a `JitConfig`:
 
 | Field | Default | What it sets |
 | --- | --- | --- |
 | `mode` | `FASTEMU_JIT`, else `On` | `Off` compiles nothing, `On` compiles hot methods, `Eager` compiles every method at its first call, for tests |
-| `call_threshold` | 1000 | calls that make a method hot; 0 for none |
+| `call_threshold` | 10000 | calls that make a method hot; 0 for none |
 | `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot; 0 for none |
+| `max_insns` | 500 | instructions a hot method may have and compile; a longer one stays interpreted |
 
 `FASTEMU_JIT` is read once per process. `0` or `off` turns compiling
 off and `eager` makes it eager; anything else, or no variable, leaves it
@@ -1237,14 +1276,82 @@ by -1 negates, so Cranelift's division never traps. A lookup switch whose
 keys do not increase, which only a crafted class has, is refused, since
 the interpreter's search could pick another case than compiled code's.
 
-Every other instruction leaves compiled code before it: fields and
-statics, arrays, calls, `new`, casts, `athrow`, monitors and pool
-constants other than numbers. So does an integer division by zero. The
-code writes its operand stack back to the slots and returns where the
-interpreter goes on, and the interpreter runs the instruction, throws as
-it always does and runs the rest of the method. Compiled code makes no
-exception and calls no method, so the interpreter stays the one place
-where exceptions, calls, allocation and monitors happen.
+Fields, statics and array elements compile to loads and stores in
+place. An object is reached through its view, which [The heap and the
+collector](#the-heap-and-the-collector) describes: the handle must be
+inside the heap's table, the view of the kind of body the instruction
+needs, and the index or the field's slot below its length. A field or a
+static is read with its tag checked, and `bastore` keeps the low bit for
+a `boolean[]`. `arraylength` reads the view's length. The view checked
+last for each kind of body stays in registers, so a loop over one array
+checks only its index; a call of a helper, which may collect, empties
+them. A static compiles in place when its class was initialized when
+the method compiled, and a field when its entry was resolved then.
+Compiled code decides a cast itself for `null`, which passes `checkcast`
+and is no instance, and for an object whose class is the one the cast
+names. A string constant already resolved is the interned string's
+handle.
+
+Everything else goes through a helper: `step` runs the one instruction
+on the interpreter's own paths, with the operand stack written back, and
+the results come back through the slots. That is calls, allocation,
+`aastore` of a reference, casts of other classes, `athrow`, monitors,
+the class constants, and fields, statics and strings not resolved when
+the method compiled. Allocation counts, collects when the heap is full
+and throws `OutOfMemoryError` at the same allocation as the interpreter,
+and a monitor waits as it always does.
+
+A check that fails, and an integer division by zero, leave compiled code
+before the instruction. The code writes its operand stack back to the
+slots and returns where the interpreter goes on, and the interpreter
+runs the instruction, throws as it always does and runs the rest of the
+method. The checks of one instruction share the code that writes the
+stack back, and every exit, and every helper's status that ends the
+function, goes through one return at the function's end: so in the
+code a check is a compare and a branch, and Stick Fight's compiled code
+came to 1.3 MB, from 2.9 MB with a return at each check. A handler of
+the method runs interpreted, and a loop is entered
+compiled again at its next run of the budget. A value that a helper
+gives back of another kind than the code expects leaves compiled code
+too, after the instruction; only a method the check refused can have
+stored such a value in a field or a static.
+
+**Calls from compiled code.** An invoke writes the stack back, with the
+arguments in the slots where the callee's frame starts, as in the
+interpreter, and calls a helper. The helper counts the call in the
+budget, picks the method and calls it as the interpreter does, so
+natives, empty methods and synchronized methods run as they do from
+bytecode, the frame limit throws `StackOverflowError` and a static call
+initializes its class. A callee with compiled code runs in it; one
+without runs in the interpreter until it returns. Its result comes back
+where its return leaves it. A known target is called without being
+selected again: a static method of a class that was initialized when
+the caller compiled, the method an `invokespecial` selected, and a final
+or private method. Every other virtual or interface call site keeps,
+in a cell of the method's code, the receiver's view and the method it
+took for that receiver: a method depends on the receiver's class alone,
+and a class never changes. A receiver whose view is the one the site saw
+goes to that method without a selection, and any other is selected as
+in the interpreter and kept. A native that compiled code calls runs from
+the helper at once, with the same arguments, frame and result as from
+the interpreter's call. So a call of a library method costs less from
+compiled code than from the interpreter.
+
+Compiled code that calls compiled code recurses on the thread's own
+stack, through the helper and the interpreter's call. So compiled code
+is entered only with 128 KiB of that stack left. A Java thread knows its
+stack, 16 MiB; a thread that attaches is taken to have 256 KiB below the
+point where it entered. With less left, the callee runs in the
+interpreter's loop, which takes no more stack for its own calls, so a
+recursion of 4096 frames never overflows a thread's stack.
+
+**Exceptions and stack traces.** Compiled code makes no exception
+itself. A helper writes the frame back at its instruction first, so a
+trace names the same methods and instructions, and the same lines, as
+the interpreter's. A helper that throws leaves its fault on the thread,
+and compiled code returns. The interpreter then throws it from the
+compiled frame, and its handlers, those of its callers, or those of a
+callee that threw run as in the interpreter.
 
 **The frame.** Compiled code of a method runs for a frame of it that the
 interpreter pushed: the same slots, the same frame record, the same
@@ -1256,7 +1363,7 @@ gives. Locals
 are Cranelift variables, and every store also writes its slot, so the
 slots always hold what the interpreter would have there. The operand
 stack lives in variables, one for each slot and kind, and reaches the
-slots at an exit and at a safepoint. A return writes the result to the
+slots at an exit and before each helper. A return writes the result to the
 frame's first slots, where the interpreter's return leaves it, and the
 call pops the frame as a return does. The record `env` holds the address
 of the slots, the safepoint budget, where an exit goes on, and what the
@@ -1270,12 +1377,13 @@ answers the call as a native does, and one that exits leaves its frame
 for the interpreter to run.
 
 **Loops and safepoints.** A backward branch in compiled code takes one
-off the thread's budget, as the interpreter's does. When it runs out,
-compiled code writes the stack back and calls a helper, which does what
-the interpreter's safepoint does: it stops, pauses, collects and lets
-other threads have the lock. So pause, stop and the collector reach a
-compiled loop within the same 4096 branches as an interpreted one. The
-collector sees the slots it always scans, all written back.
+off the thread's budget, as the interpreter's does, and so does a call.
+When it runs out, compiled code writes the stack back and calls a
+helper, which does what the interpreter's safepoint does: it stops,
+pauses, collects and lets other threads have the lock. So pause, stop
+and the collector reach a compiled loop within the same 4096 branches or
+calls as an interpreted one. The collector sees the slots it always
+scans, all written back, at a safepoint and in every helper.
 
 A loop that becomes hot while the interpreter runs it is entered in the
 middle. The compiled function has an entry for each loop header, a
@@ -1328,30 +1436,44 @@ release build alternating, with `FASTEMU_JIT=0` and with the default:
 
 | Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted |
 | --- | ---: | ---: | ---: |
-| `cpu.int` | 256.62 | 14.28 | 0.056 |
-| `cpu.call` | 88.31 | 74.06 | 0.84 |
-| `cpu.sieve` | 107.23 | 107.22 | 1.00 |
-| `cpu.sort` | 118.93 | 117.05 | 0.98 |
-| `cpu.actors` | 141.89 | 142.10 | 1.00 |
-| `cpu.long` | 165.43 | 7.14 | 0.043 |
-| `cpu.float` | 170.15 | 9.01 | 0.053 |
-| `cpu.string` | 110.10 | 108.22 | 0.98 |
-| `cpu.collections` | 120.81 | 118.42 | 0.98 |
-| `mem.small` | 159.15 | 159.60 | 1.00 |
-| `mem.arrays` | 29.96 | 28.96 | 0.97 |
-| `mem.gc` | 2.39 | 2.21 | 0.92 |
+| `cpu.int` | 252.00 | 14.55 | 0.058 |
+| `cpu.call` | 90.09 | 59.49 | 0.66 |
+| `cpu.sieve` | 110.29 | 11.33 | 0.10 |
+| `cpu.sort` | 122.14 | 18.94 | 0.16 |
+| `cpu.actors` | 145.84 | 65.25 | 0.45 |
+| `cpu.long` | 150.03 | 6.95 | 0.046 |
+| `cpu.float` | 173.92 | 9.23 | 0.053 |
+| `cpu.string` | 110.50 | 100.76 | 0.91 |
+| `cpu.collections` | 121.77 | 110.69 | 0.91 |
+| `mem.small` | 164.62 | 144.86 | 0.88 |
+| `mem.arrays` | 30.27 | 28.01 | 0.93 |
+| `mem.gc` | 2.47 | 2.31 | 0.94 |
 
 `cpu.int`, `cpu.long` and `cpu.float` are loops of arithmetic on locals.
 Their loop compiles in its first repetition and is entered from the
-interpreter, and they run 18, 23 and 19 times faster. `cpu.call`'s
-recursion returns compiled at its leaves and leaves for the interpreter
-at each call. The other kernels spend their time in fields, arrays, calls
-and allocation, which compiled code leaves to the interpreter, and run as
-interpreted. The two columns come from one build, so the layout noise of
-[Where the time goes](#where-the-time-goes) is the same on both sides; the
-interpreted column moves by up to 15 percent from build to build. A
-method takes about half a millisecond to compile in a release build: the
-kernels' 9 methods took 4.7 ms in all.
+interpreter, and they run 17, 22 and 19 times faster. `cpu.sieve` and
+`cpu.sort` are loops over an array, which compiled code reads and
+writes in place with only the index checked, and run 9.7 and 6.4 times
+faster. `cpu.actors` reads fields and calls small methods, 2.2 times
+faster, and `cpu.call`'s recursion, 1.5 times.
+
+The kernels that gain least spend their time in code that is the same
+Rust code compiled or not. `cpu.string` and `cpu.collections` call
+library natives, `StringBuffer`, `Hashtable` and `Vector`, on every
+pass, and run a tenth faster: compiled code saves the interpreter's
+instructions between the calls and the selection of each method, but
+the natives themselves do the same work. `mem.small`, `mem.arrays` and
+`mem.gc` allocate and collect, which the helper runs as the interpreter
+does, and gain 6 to 12 percent. Every call still pushes a frame, which
+is most of what is left of `cpu.call`. Calling natives without a frame,
+fast paths for the library's own classes and allocation in compiled code
+are for after this.
+
+The two columns come from one build, so the layout noise of [Where the
+time goes](#where-the-time-goes) is the same on both sides; the
+interpreted column moves by up to 15 percent from build to build. Every
+method of the kernels that runs compiles, 21 of them, and none leaves
+compiled code at any instruction.
 
 ## Where the time goes
 
@@ -1644,6 +1766,22 @@ What natives and games can rely on:
   may throw, and runs it on the JDK, interpreted and with every method
   compiled at its first call. The three outputs must match.
   `FASTEMU_AGREE_SEED` and `FASTEMU_AGREE_METHODS` make another run.
+- `tests/jit_paths.rs` runs the programs in `tests/jit_java/` on the
+  JDK, interpreted, compiled once hot and compiled at the first call:
+  fields, statics and arrays of every type, calls of every kind,
+  natives, synchronized methods, allocation, casts, throws, monitors,
+  and the exceptions their checks throw. The four outputs must match.
+  It also changes methods of the programs and of the kernels at random,
+  and runs each one the type check still accepts interpreted and
+  compiled; both must print and end the same. `FASTEMU_CRAFTED` runs
+  more of them.
+- `tests/jit_rules.rs` checks that compiled code keeps the machine's
+  rules: a pause and a stop reach a compiled loop that calls and
+  allocates, a collection from a callee keeps and frees what the
+  interpreter does, the frame limit and eight exceptions give the same
+  traces, a native's panic ends only its machine, deep recursions fit
+  the stacks of Java and host threads, `OutOfMemoryError` comes at the
+  same allocation, and past the code limit nothing compiles.
 - Every test runs in either mode: `FASTEMU_JIT=0` interprets everything,
   and `FASTEMU_JIT=eager FASTEMU_JIT_STRICT=1` compiles every method at
   its first call where the check lets it. CI runs the emulator crates'
@@ -1676,7 +1814,8 @@ What natives and games can rely on:
   `StringBuffer.append`.
 - `tests/kernels.rs` runs the bench MIDlet's CPU and memory kernels on
   the virtual machine alone: at scale 1 each must give HotSpot's answer,
-  and an ignored test times them as the bench does.
+  also compiled, where each method that runs compiles and never leaves
+  compiled code, and an ignored test times them as the bench does.
 - `tests/java/Fused.java` runs every fused sequence at the edges of its
   operands (shifts by 0, 31, 32, 33 and -1, `MIN_VALUE`, NaN compares)
   against the JDK.

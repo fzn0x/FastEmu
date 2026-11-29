@@ -14,7 +14,9 @@
 //! - [`EXITED`]: the method goes on in the interpreter at
 //!   [`JitEnv::exit_pc`], with [`JitEnv::exit_depth`] slots of stack, all
 //!   written back.
-//! - [`THROWN`]: a helper threw; the throw is in the record.
+//! - [`THROWN`]: a helper threw. The fault waits on the thread, in
+//!   [`crate::thread::ThreadStack::pending`], with the frame written back
+//!   at the instruction that threw.
 //! - [`PANICKED`]: a helper panicked; the payload is in the record, and
 //!   the panic goes on unwinding once compiled code has returned, so no
 //!   unwinding ever crosses it.
@@ -23,9 +25,14 @@ use std::any::Any;
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::code::Chunk;
+use crate::class::{MethodBody, MethodId};
 use crate::ctx::{Ctx, Throw};
+use crate::heap::{KIND_BITS, NO_CLASS};
+use crate::interp::{Fault, Insn, exec};
+use crate::thread::YIELD_INTERVAL;
 
 /// The method returned.
 pub(crate) const RETURNED: u32 = 0;
@@ -52,9 +59,17 @@ pub(crate) struct JitEnv {
     exit_pc: u32,
     /// The slots of operand stack written back for [`EXITED`].
     exit_depth: u32,
+    /// How many views the heap's table has.
+    views_len: u32,
+    /// The address of the heap's table of views, 16 bytes a slot of the
+    /// slab. Helpers refresh it, since the table grows with the slab.
+    views: usize,
+    /// The address of the class table's static values, and how many
+    /// there are. They grow as classes load, which a helper can do.
+    statics: usize,
+    statics_len: u32,
     /// The `Ctx` of the thread, for the helpers.
     ctx: usize,
-    thrown: Option<Throw>,
     panic: Option<Box<dyn Any + Send>>,
 }
 
@@ -63,6 +78,26 @@ pub(crate) const ENV_SLOTS: i32 = offset_of!(JitEnv, slots) as i32;
 pub(crate) const ENV_BUDGET: i32 = offset_of!(JitEnv, budget) as i32;
 pub(crate) const ENV_EXIT_PC: i32 = offset_of!(JitEnv, exit_pc) as i32;
 pub(crate) const ENV_EXIT_DEPTH: i32 = offset_of!(JitEnv, exit_depth) as i32;
+pub(crate) const ENV_VIEWS: i32 = offset_of!(JitEnv, views) as i32;
+pub(crate) const ENV_VIEWS_LEN: i32 = offset_of!(JitEnv, views_len) as i32;
+pub(crate) const ENV_STATICS: i32 = offset_of!(JitEnv, statics) as i32;
+pub(crate) const ENV_STATICS_LEN: i32 = offset_of!(JitEnv, statics_len) as i32;
+
+impl JitEnv {
+    /// Reads again the addresses that can change while Java runs: the
+    /// thread's slots, the heap's views and the static values.
+    fn refresh(&mut self, ctx: &mut Ctx<'_>) {
+        self.slots = ctx.thread.slots.as_mut_ptr().expose_provenance();
+        let (views, views_len) = ctx.state.heap.views_table();
+        self.views = views;
+        self.views_len = views_len;
+        let statics = &mut ctx.state.classes.statics;
+        self.statics = statics.as_mut_ptr().expose_provenance();
+        // Classes count 512 bytes each against the class limit and a
+        // static value 16, so the values never reach 2^32.
+        self.statics_len = u32::try_from(statics.len()).unwrap_or(u32::MAX);
+    }
+}
 
 /// A compiled method: its code and what running it needs.
 pub(crate) struct Compiled {
@@ -74,6 +109,12 @@ pub(crate) struct Compiled {
     max_locals: u32,
     /// The slots from the frame's first that the code may touch.
     slots: u32,
+    /// One cell for each virtual and interface call of the method, which
+    /// the code reads at its address: the receiver's view `meta` plus 1
+    /// in the high half, and the method the call took for it in the low
+    /// half; 0 before the first call. The memory is a box of its own, so
+    /// its address holds while the code lives.
+    sites: Box<[AtomicU64]>,
 }
 
 impl Compiled {
@@ -82,12 +123,14 @@ impl Compiled {
         headers: Vec<u32>,
         max_locals: u16,
         max_stack: u16,
+        sites: Box<[AtomicU64]>,
     ) -> Self {
         Self {
             chunk,
             headers: headers.into_boxed_slice(),
             max_locals: u32::from(max_locals),
             slots: u32::from(max_locals) + u32::from(max_stack),
+            sites,
         }
     }
 
@@ -111,8 +154,10 @@ pub(crate) enum Outcome {
 
 /// Runs `code`, the compiled code of the method of the frame on top of
 /// the thread's stack, from entry `entry`: 0 for its start, or the
-/// [`Compiled::loop_entry`] of the instruction the frame is at.
-pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outcome, Throw> {
+/// [`Compiled::loop_entry`] of the instruction the frame is at. A fault
+/// comes back with the frame on top, written back at the instruction that
+/// raised it.
+pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outcome, Fault> {
     debug_assert!(entry as usize <= code.headers.len(), "an entry of the code");
     let t = &mut *ctx.thread;
     let bp = t.frames.last().expect("compiled code runs in a frame").bp;
@@ -122,17 +167,21 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
         bp as usize + code.slots as usize <= t.slots.len(),
         "a compiled frame has its slots"
     );
-    let slots = t.slots.as_mut_ptr().expose_provenance();
     let budget = t.budget;
     let mut env = JitEnv {
-        slots,
+        slots: 0,
         budget,
         exit_pc: 0,
         exit_depth: 0,
-        ctx: ptr::from_mut(ctx).expose_provenance(),
-        thrown: None,
+        views_len: 0,
+        views: 0,
+        statics: 0,
+        statics_len: 0,
+        ctx: 0,
         panic: None,
     };
+    env.refresh(ctx);
+    env.ctx = ptr::from_mut(ctx).expose_provenance();
     let start = ptr::with_exposed_provenance::<u8>(code.chunk.entry());
     // SAFETY: the chunk holds the function Cranelift made for the method
     // of this frame with this signature, in the host's default calling
@@ -155,7 +204,11 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
             frame.sp = bp + code.max_locals + env.exit_depth;
             Ok(Outcome::Exited)
         }
-        THROWN => Err(env.thrown.take().unwrap_or(Throw::Stop)),
+        THROWN => Err(ctx
+            .thread
+            .pending
+            .take()
+            .map_or(Fault::Throw(Throw::Stop), |fault| *fault)),
         _ => match env.panic.take() {
             Some(payload) => resume_unwind(payload),
             None => panic!("compiled code ended with status {status}"),
@@ -203,15 +256,27 @@ pub(crate) extern "C" fn safepoint(env: *mut JitEnv, pc: u32, top: u32) -> u32 {
             tests::PANIC_IN.load(std::sync::atomic::Ordering::Relaxed) != ctx.shared.id,
             "a helper of compiled code panicked, as the test asked"
         );
-        ctx.safepoint()
+        ctx.safepoint().map_err(Fault::Throw)
     }));
-    // The slots do not move in a safepoint; compiled code reads their
-    // address again all the same.
-    env.slots = ctx.thread.slots.as_mut_ptr().expose_provenance();
+    finish(env, ctx, outcome)
+}
+
+/// What a helper answers compiled code once it has run: 0 to go on, or
+/// [`THROWN`] with the fault waiting on the thread, or [`PANICKED`] with
+/// the payload in the record. Other threads may run in a helper and load
+/// classes, so the addresses compiled code reads and its budget are
+/// written back first.
+fn finish(
+    env: &mut JitEnv,
+    ctx: &mut Ctx<'_>,
+    outcome: Result<Result<(), Fault>, Box<dyn Any + Send>>,
+) -> u32 {
+    env.refresh(ctx);
+    env.budget = ctx.thread.budget;
     match outcome {
         Ok(Ok(())) => 0,
-        Ok(Err(thrown)) => {
-            env.thrown = Some(thrown);
+        Ok(Err(fault)) => {
+            ctx.thread.pending = Some(Box::new(fault));
             THROWN
         }
         Err(payload) => {
@@ -219,6 +284,185 @@ pub(crate) extern "C" fn safepoint(env: *mut JitEnv, pc: u32, top: u32) -> u32 {
             PANICKED
         }
     }
+}
+
+/// Runs instruction `pc` of the frame on top as the interpreter does, for
+/// an instruction compiled code leaves to the interpreter's own paths.
+/// The frame's operand stack is written back and ends `top` slots from
+/// its first, and the results go back to the slots. When the instruction
+/// pushes a frame, as a call of a method without compiled code does, the
+/// interpreter runs that frame until it returns. Returns 0 to go on, or
+/// [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn step(env: *mut JitEnv, pc: u32, top: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        step_in(ctx, pc, top)
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    let m = shared.methods.method(ctx.thread.frames[fi].method);
+    let (Some(Ok(code)), Some(pool)) = (m.code(), m.pool()) else {
+        unreachable!("compiled code runs in a frame of decoded bytecode")
+    };
+    let insn = code.insns[pc as usize].plain();
+    let call = matches!(
+        insn,
+        Insn::InvokeVirtual(_)
+            | Insn::InvokeSpecial(_)
+            | Insn::InvokeStatic(_)
+            | Insn::InvokeInterface(_)
+    );
+    if call {
+        count_call(ctx)?;
+    }
+    let called = exec::step(ctx, fi, pool, insn, &mut sp);
+    after_call(ctx, fi, called)
+}
+
+/// Writes the frame on top back at instruction `pc` with `top` slots,
+/// as the interpreter has it while it runs the instruction: a trace names
+/// `pc`, and a collection sees the whole stack. Returns the frame's index
+/// and where its stack ends.
+fn write_back(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> (usize, usize) {
+    let fi = ctx.thread.frames.len() - 1;
+    let frame = &mut ctx.thread.frames[fi];
+    frame.pc = pc + 1;
+    frame.sp = frame.bp + top;
+    (fi, frame.sp as usize)
+}
+
+/// Counts a call in the budget, as the interpreter's invoke does.
+fn count_call(ctx: &mut Ctx<'_>) -> Result<(), Fault> {
+    let t = &mut *ctx.thread;
+    t.budget -= 1;
+    if t.budget == 0 {
+        t.budget = YIELD_INTERVAL;
+        exec::safepoint(ctx)?;
+    }
+    Ok(())
+}
+
+/// What follows a call from compiled frame `fi`, which `called` says
+/// whether it pushed a frame for: the interpreter runs a pushed callee
+/// until it returns into this frame, and puts its result where the
+/// return leaves it.
+fn after_call(ctx: &mut Ctx<'_>, fi: usize, called: Result<bool, Fault>) -> Result<(), Fault> {
+    let pushed = match called {
+        Ok(pushed) => pushed,
+        // A compiled callee threw, and its frame is still on top: its
+        // handlers come first, as in the interpreter.
+        Err(fault) if ctx.thread.frames.len() > fi + 1 => {
+            ctx.thread.pending = Some(Box::new(fault));
+            true
+        }
+        Err(fault) => return Err(fault),
+    };
+    if pushed {
+        let shared = ctx.shared;
+        let callee = shared.methods.method(ctx.thread.frames[fi + 1].method);
+        let v = crate::interp::resume(ctx, fi + 1).map_err(Fault::Throw)?;
+        exec::give_result(&mut ctx.thread, callee.ret, v);
+    }
+    Ok(())
+}
+
+/// Calls `method`, which instruction `pc` of the frame on top calls
+/// without a choice: a static method of a class that is initialized, the
+/// method an `invokespecial` selected once, or a final or private one.
+/// It runs as the interpreter's call does once it has selected the
+/// method, so the stack is as for `step`. Returns 0 to go on, or
+/// [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn call(env: *mut JitEnv, pc: u32, top: u32, method: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        call_in(ctx, pc, top, MethodId::from_raw(method))
+    }));
+    finish(env, ctx, outcome)
+}
+
+/// Calls through virtual or interface call site `site` of the frame on
+/// top, at instruction `pc`, when the receiver is not the one the site
+/// last called on: picks the method as the interpreter does, remembers it
+/// for the receiver's class, and calls it as [`call`] does. Returns 0 to
+/// go on, or [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn call_site(env: *mut JitEnv, pc: u32, top: u32, site: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        site_in(ctx, pc, top, site as usize)
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn site_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, site: usize) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(ctx.thread.frames[fi].method);
+    let (Some(Ok(code)), Some(pool)) = (m.code(), m.pool()) else {
+        unreachable!("compiled code runs in a frame of decoded bytecode")
+    };
+    let insn = code.insns[pc as usize].plain();
+    let target = exec::select(ctx, pool, insn, sp)?;
+    // The method a call picks depends on the receiver's class alone, and
+    // a class never changes, so the site keeps it for that class. A class
+    // whose id the view does not hold is not kept.
+    if let (Some(compiled), Some(receiver)) = (
+        m.jit.compiled(),
+        ctx.thread.slots[sp - target.arg_slots as usize].obj(),
+    ) {
+        let meta = ctx.state.heap.view_meta(receiver);
+        if meta >> KIND_BITS != NO_CLASS {
+            let cell = (u64::from(meta + 1) << 32) | u64::from(target.id.to_raw());
+            compiled.sites[site].store(cell, Ordering::Relaxed);
+        }
+    }
+    let called = exec::call(ctx, fi, target, &mut sp).and_then(|pushed| {
+        if !pushed {
+            exec::after_native(ctx, fi, sp)?;
+        }
+        Ok(pushed)
+    });
+    after_call(ctx, fi, called)
+}
+
+fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(method);
+    // The receiver, which the interpreter's selection checks.
+    if !m.is_static() && ctx.thread.slots[sp - m.arg_slots as usize].obj().is_none() {
+        return Err(Fault::NullPointer);
+    }
+    // A native runs straight away, as the interpreter's call runs it.
+    if let (MethodBody::Native(f), Some(new_bp)) = (&m.body, sp.checked_sub(m.arg_slots as usize)) {
+        exec::run_native(ctx, m, f, new_bp, &mut sp)?;
+        exec::after_native(ctx, fi, sp)?;
+        return Ok(());
+    }
+    let called = exec::call(ctx, fi, m, &mut sp).and_then(|pushed| {
+        if !pushed {
+            exec::after_native(ctx, fi, sp)?;
+        }
+        Ok(pushed)
+    });
+    after_call(ctx, fi, called)
 }
 
 /// `frem`: Java's remainder of floats is Rust's.

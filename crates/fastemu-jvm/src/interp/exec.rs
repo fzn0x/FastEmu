@@ -5,6 +5,12 @@
 //! that can look at the frame from outside: a call, a collection, a wait,
 //! creating an exception (its stack trace reads the frame) or running a
 //! static initializer (which pushes frames above this one).
+//!
+//! Compiled code shares the interpreter's paths for what it does not do
+//! itself. [`invoke`], [`call`] and [`after_native`] make calls,
+//! [`resume`] goes on in a frame at an instruction or with a fault, and
+//! [`new_object`] and the array functions allocate. Both run the same
+//! Rust code, so they count, limit and throw the same way.
 
 use std::sync::atomic::Ordering;
 
@@ -19,7 +25,8 @@ use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
 use crate::jit::{self, Heat};
 use crate::lang;
-use crate::thread::YIELD_INTERVAL;
+use crate::native::NativeFn;
+use crate::thread::{ThreadStack, YIELD_INTERVAL};
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
 
@@ -80,10 +87,11 @@ fn unsupported(op: u8) -> Fault {
     ))
 }
 
-/// The safepoint when the budget runs out on a call.
+/// The safepoint when the budget runs out on a call, from the run loop
+/// or from compiled code.
 #[cold]
 #[inline(never)]
-fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
+pub(crate) fn safepoint(ctx: &mut Ctx<'_>) -> JResult<()> {
     charge_loop(ctx);
     ctx.safepoint()
 }
@@ -103,6 +111,7 @@ fn branch_safepoint(ctx: &mut Ctx<'_>) -> Result<(), Fault> {
     if m.jit
         .compiled()
         .is_some_and(|c| c.loop_entry(frame.pc).is_some())
+        && jit::has_room(ctx)
     {
         return Err(Fault::Osr);
     }
@@ -116,7 +125,7 @@ fn charge_loop(ctx: &Ctx<'_>) {
     if let Some(frame) = ctx.thread.frames.last() {
         let m = shared.methods.method(frame.method);
         if m.jit.count_loop() {
-            jit::hot(shared, m, Heat::Loops);
+            jit::hot(ctx, m, Heat::Loops);
         }
     }
 }
@@ -125,7 +134,7 @@ fn charge_loop(ctx: &Ctx<'_>) {
 #[cold]
 #[inline(never)]
 fn hot_by_calls(ctx: &Ctx<'_>, m: &Method) {
-    jit::hot(ctx.shared, m, Heat::Calls);
+    jit::hot(ctx, m, Heat::Calls);
 }
 
 /// Goes on in the compiled code of the loop the frame on top is at.
@@ -136,7 +145,7 @@ fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Flow, Fault> {
         Ok(jit::Resumed::Returned(v)) => Ok(Flow::Return(v)),
         // The frame is written back: go on with it.
         Ok(jit::Resumed::Exited) => Ok(Flow::Call),
-        Err(t) => Err(Fault::Throw(t)),
+        Err(fault) => Err(fault),
     }
 }
 
@@ -199,7 +208,7 @@ fn instance_field(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<(usize
 
 /// `new`: resolves and initializes the class, and allocates the object.
 #[inline(never)]
-fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fault> {
+pub(crate) fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fault> {
     let cid = class_res(ctx, pool, index)?;
     if ctx.state.classes.init[cid.index()] != InitState::Done {
         initialize(ctx, cid)?;
@@ -218,7 +227,7 @@ fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fa
 
 /// `newarray`: an array of `n` primitives of type `atype`.
 #[inline(never)]
-fn new_prim_array(ctx: &mut Ctx<'_>, atype: u8, n: i32) -> Result<ObjRef, Fault> {
+pub(crate) fn new_prim_array(ctx: &mut Ctx<'_>, atype: u8, n: i32) -> Result<ObjRef, Fault> {
     if n < 0 {
         return Err(Fault::NegativeSize(n));
     }
@@ -232,7 +241,12 @@ fn new_prim_array(ctx: &mut Ctx<'_>, atype: u8, n: i32) -> Result<ObjRef, Fault>
 
 /// `anewarray`: an array of `n` references to the class of entry `index`.
 #[inline(never)]
-fn new_ref_array(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16, n: i32) -> Result<ObjRef, Fault> {
+pub(crate) fn new_ref_array(
+    ctx: &mut Ctx<'_>,
+    pool: &RtPool,
+    index: u16,
+    n: i32,
+) -> Result<ObjRef, Fault> {
     let elem = class_res(ctx, pool, index)?;
     if n < 0 {
         return Err(Fault::NegativeSize(n));
@@ -249,7 +263,7 @@ fn new_ref_array(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16, n: i32) -> Result
 /// `counts`.
 #[cold]
 #[inline(never)]
-fn new_multi_array(
+pub(crate) fn new_multi_array(
     ctx: &mut Ctx<'_>,
     pool: &RtPool,
     index: u16,
@@ -392,7 +406,7 @@ fn abstract_error(m: &Method) -> Fault {
 /// Picks the method an invoke instruction runs. The method is the
 /// machine's, borrowed from its arena, so the call counts no reference.
 #[inline(never)]
-fn select<'vm>(
+pub(crate) fn select<'vm>(
     ctx: &mut Ctx<'vm>,
     pool: &RtPool,
     insn: Insn,
@@ -501,10 +515,54 @@ fn select<'vm>(
     }
 }
 
+/// Runs invoke instruction `insn` of frame `fi`, whose operand stack ends
+/// at `sp`: picks the method with [`select`] and calls it with [`call`].
+/// A method that pushes no frame, a native or an empty one, has run when
+/// this returns, and [`after_native`] has made the check after it.
+/// Returns whether a callee frame was pushed.
+///
+/// The frame is written back and the call counted in the thread's budget
+/// before this, by the interpreter's invoke instruction and by compiled
+/// code alike.
+#[inline]
+pub(crate) fn invoke(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    pool: &RtPool,
+    insn: Insn,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
+    let target = select(ctx, pool, insn, *sp)?;
+    let pushed = call(ctx, fi, target, sp)?;
+    if !pushed {
+        after_native(ctx, fi, *sp)?;
+    }
+    Ok(pushed)
+}
+
+/// The check after a native or an empty method returned into frame `fi`,
+/// whose operand stack now ends at `sp`: a collection the heap asked for,
+/// a stop or a pause runs now, at [`Ctx::safepoint_after_native`], which
+/// also judges what the native allocated.
+#[inline]
+pub(crate) fn after_native(ctx: &mut Ctx<'_>, fi: usize, sp: usize) -> JResult<()> {
+    if ctx.state.heap.gc_requested() || ctx.shared.is_stopping() || ctx.shared.is_paused() {
+        // The result is on the stack now, and the collection must see it.
+        ctx.thread.frames[fi].sp = sp as u32;
+        return safepoint_after_native(ctx);
+    }
+    Ok(())
+}
+
 /// Calls `m` with its arguments on top of frame `fi`'s operand stack.
 /// Returns whether a callee frame was pushed; for natives, runs them and
 /// leaves the result on the stack.
-fn call(ctx: &mut Ctx<'_>, fi: usize, m: &Method, sp: &mut usize) -> Result<bool, Fault> {
+pub(crate) fn call(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    m: &Method,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
     // The stack walk counted these arguments, so this holds for code that
     // passed it. A release build would wrap on a bug and run far off the
     // frame.
@@ -589,13 +647,45 @@ fn call_native(ctx: &mut Ctx<'_>, m: &Method, new_bp: usize, sp: &mut usize) -> 
             unreachable!("call runs bytecode and empty methods itself")
         }
     };
-    let args: SmallVec<[Value; 8]> = ctx.thread.slots[new_bp..*sp]
-        .iter()
-        .copied()
-        .filter(|v| !matches!(v, Value::Void))
-        .collect();
+    run_native(ctx, m, f, new_bp, sp)
+}
+
+/// Runs `f`, the body of native method `m`, with its arguments on the
+/// stack from `new_bp` to `sp`, and leaves its result there, `sp` past it:
+/// the interpreter's call of a native, and compiled code's call of one it
+/// knows.
+#[inline]
+pub(crate) fn run_native(
+    ctx: &mut Ctx<'_>,
+    m: &Method,
+    f: &NativeFn,
+    new_bp: usize,
+    sp: &mut usize,
+) -> Result<(), Fault> {
+    // One value for each parameter: the second slot of a long or a double
+    // is left out.
+    let mut few = [Value::Void; 8];
+    let many: Vec<Value>;
+    let slots = &ctx.thread.slots[new_bp..*sp];
+    let args: &[Value] = if slots.len() <= few.len() {
+        let mut n = 0;
+        for &v in slots {
+            if !matches!(v, Value::Void) {
+                few[n] = v;
+                n += 1;
+            }
+        }
+        &few[..n]
+    } else {
+        many = slots
+            .iter()
+            .copied()
+            .filter(|v| !matches!(v, Value::Void))
+            .collect();
+        &many
+    };
     ctx.baseline = ctx.state.heap.used();
-    let v = ctx.call_native(m, f, new_bp, &args)?;
+    let v = ctx.call_native(m, f, new_bp, args)?;
     let s = &mut ctx.thread.slots;
     let mut top = new_bp;
     match m.ret {
@@ -1426,26 +1516,9 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                     // Selecting can run a static initializer, and a call a
                     // native that calls Java, so after them the thread's
                     // budget is the one to count on.
-                    let target = match select(ctx, pool, *insn, sp) {
-                        Ok(m) => m,
-                        Err(f) => {
-                            budget = ctx.thread.budget;
-                            break Err(f);
-                        }
-                    };
-                    match call(ctx, fi, target, &mut sp) {
+                    match invoke(ctx, fi, pool, *insn, &mut sp) {
                         Ok(true) => break Ok(Flow::Call),
-                        Ok(false) => {
-                            if ctx.state.heap.gc_requested()
-                                || ctx.shared.is_stopping()
-                                || ctx.shared.is_paused()
-                            {
-                                budget = ctx.thread.budget;
-                                sync!();
-                                tri!(safepoint_after_native(ctx));
-                            }
-                            again!();
-                        }
+                        Ok(false) => again!(),
                         Err(f) => {
                             budget = ctx.thread.budget;
                             break Err(f);
@@ -1665,6 +1738,13 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
             Err(Fault::Osr) => {
                 let resumed = resume_loop(ctx);
                 budget = ctx.thread.budget;
+                if let Err(fault) = resumed {
+                    // Compiled code wrote the frame back at the
+                    // instruction that raised the fault, so it is not
+                    // written again from this loop's locals.
+                    throw_fault(ctx, base, fault, locals_mark)?;
+                    continue;
+                }
                 resumed
             }
             other => other,
@@ -1682,65 +1762,284 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
                     ctx.thread.locals.truncate(locals_mark);
                     return Ok(v);
                 }
-                let t = &mut *ctx.thread;
-                let caller = t
-                    .frames
-                    .last_mut()
-                    .expect("a caller below the returning frame");
-                let at = caller.sp as usize;
-                // As many slots as the callee declares, whatever it
-                // returned: the caller's stack walk counted on that, and
-                // bytecode can load a long as one slot or the second half
-                // of one.
-                match method.ret.slots() {
-                    0 => {}
-                    2 => {
-                        t.slots[at] = v;
-                        t.slots[at + 1] = Value::Void;
-                        caller.sp += 2;
-                    }
-                    _ => {
-                        t.slots[at] = v;
-                        caller.sp += 1;
-                    }
-                }
+                give_result(&mut ctx.thread, method.ret, v);
             }
             Err(fault) => {
                 sync!();
-                let thrown = match fault.into_throw(ctx) {
-                    Throw::Exception(exc) => ctx.judge_thrown(exc),
-                    stop @ Throw::Stop => stop,
-                };
-                ctx.thread.locals.truncate(locals_mark);
-                match thrown {
-                    Throw::Stop => {
-                        ctx.thread.frames.truncate(base);
-                        return Err(Throw::Stop);
-                    }
-                    Throw::Exception(exc) => {
-                        if !catch(ctx, base, exc) {
-                            return Err(Throw::Exception(exc));
-                        }
-                        // A handler has the exception on its stack, and
-                        // the frame is written back, so a collection here
-                        // sees it. Without this a handler that throws
-                        // again is a loop with no safepoint. Making the
-                        // exception may have run Java, so this counts on
-                        // the thread's budget, not the local.
-                        let t = &mut *ctx.thread;
-                        t.budget = t.budget.saturating_sub(HANDLER_COST);
-                        if t.budget == 0 {
-                            t.budget = YIELD_INTERVAL;
-                            if let Err(stop) = ctx.safepoint() {
-                                ctx.thread.frames.truncate(base);
-                                return Err(stop);
-                            }
-                        }
-                    }
-                }
+                throw_fault(ctx, base, fault, locals_mark)?;
             }
         }
     }
+}
+
+/// Puts `v`, which a method that returns `ret` returned, on the operand
+/// stack of the frame on top, its caller's, as a return does. It takes as
+/// many slots as the method declares, whatever it returned: the caller's
+/// stack walk counted on that, and bytecode can load a long as one slot
+/// or the second half of one.
+#[inline]
+pub(crate) fn give_result(t: &mut ThreadStack, ret: Kind, v: Value) {
+    let caller = t
+        .frames
+        .last_mut()
+        .expect("a caller below the returning frame");
+    let at = caller.sp as usize;
+    match ret.slots() {
+        0 => {}
+        2 => {
+            t.slots[at] = v;
+            t.slots[at + 1] = Value::Void;
+            caller.sp += 2;
+        }
+        _ => {
+            t.slots[at] = v;
+            caller.sp += 1;
+        }
+    }
+}
+
+/// Runs the thread's frames above `base`, as [`run`] does, from where the
+/// top frame stands. When a fault waits on the thread, in
+/// [`ThreadStack::pending`](crate::thread::ThreadStack::pending), it is
+/// thrown from the top frame first, as if the instruction before the
+/// frame's `pc` had raised it, so a handler in that frame or below it
+/// runs next. The top frame is written back before this.
+///
+/// Natives that call Java start their frame here. Compiled code that
+/// leaves its frame to the interpreter, at an instruction or with a
+/// fault, goes on here too.
+pub(crate) fn resume(ctx: &mut Ctx<'_>, base: usize) -> JResult<Value> {
+    if let Some(fault) = ctx.thread.pending.take() {
+        let locals_mark = ctx.thread.locals.len();
+        throw_fault(ctx, base, *fault, locals_mark)?;
+    }
+    run(ctx, base)
+}
+
+/// Throws `fault` from the top frame, whose state is written back: makes
+/// the exception once, judges the heap with [`Ctx::judge_thrown`] and
+/// looks for a handler in the frames above `base`. `Ok` when a handler took it, with the handler's frame on top
+/// and the exception on its stack; otherwise the frames above `base` are
+/// gone and the exception, or the stop, is the error. The native locals
+/// past `locals_mark` are dropped, since the exception is on a frame or
+/// returned by then.
+#[inline(never)]
+fn throw_fault(ctx: &mut Ctx<'_>, base: usize, fault: Fault, locals_mark: usize) -> JResult<()> {
+    let thrown = match fault.into_throw(ctx) {
+        Throw::Exception(exc) => ctx.judge_thrown(exc),
+        stop @ Throw::Stop => stop,
+    };
+    ctx.thread.locals.truncate(locals_mark);
+    match thrown {
+        Throw::Stop => {
+            ctx.thread.frames.truncate(base);
+            Err(Throw::Stop)
+        }
+        Throw::Exception(exc) => {
+            if !catch(ctx, base, exc) {
+                return Err(Throw::Exception(exc));
+            }
+            // A handler has the exception on its stack, and the frame is
+            // written back, so a collection here sees it. Without this a
+            // handler that throws again is a loop with no safepoint. Making
+            // the exception may have run Java, so this counts on the
+            // thread's budget, not the local.
+            let t = &mut *ctx.thread;
+            t.budget = t.budget.saturating_sub(HANDLER_COST);
+            if t.budget == 0 {
+                t.budget = YIELD_INTERVAL;
+                if let Err(stop) = ctx.safepoint() {
+                    ctx.thread.frames.truncate(base);
+                    return Err(stop);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs instruction `insn` of frame `fi` for compiled code, as the run
+/// loop's arm for it does, through the same paths: resolution, class
+/// initialization, the heap's checks, allocation and its collections,
+/// monitors, calls. The frame is written back at the instruction, with
+/// its operand stack ending at `sp`. The results go to the slots, and
+/// `sp` past them. Returns whether a callee frame was pushed, which only
+/// a call does; the caller runs it.
+#[cfg(feature = "jit")]
+pub(crate) fn step(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    pool: &RtPool,
+    insn: Insn,
+    sp: &mut usize,
+) -> Result<bool, Fault> {
+    match insn {
+        Insn::InvokeVirtual(_)
+        | Insn::InvokeSpecial(_)
+        | Insn::InvokeStatic(_)
+        | Insn::InvokeInterface(_) => return invoke(ctx, fi, pool, insn, sp),
+        Insn::GetStatic(i) | Insn::PutStatic(i) => {
+            let (class, index, wide) = match pool.cache[i as usize].get() {
+                Some(Resolved::Field(FieldRes::Static { class, index, wide })) => {
+                    (*class, *index, *wide)
+                }
+                _ => static_field(ctx, pool, i)?,
+            };
+            if ctx.state.classes.init[class.index()] != InitState::Done {
+                initialize(ctx, class)?;
+            }
+            let (index, width) = (index as usize, if wide { 2 } else { 1 });
+            let s = &mut ctx.thread.slots;
+            if matches!(insn, Insn::GetStatic(_)) {
+                s[*sp] = ctx.state.classes.statics[index];
+                if wide {
+                    s[*sp + 1] = Value::Void;
+                }
+                *sp += width;
+            } else {
+                *sp -= width;
+                ctx.state.classes.statics[index] = s[*sp];
+            }
+        }
+        Insn::GetField(i) | Insn::PutField(i) => {
+            let (slot, wide) = match pool.cache[i as usize].get() {
+                Some(Resolved::Field(FieldRes::Instance { slot, wide })) => (*slot as usize, *wide),
+                _ => instance_field(ctx, pool, i)?,
+            };
+            let width = if wide { 2 } else { 1 };
+            let s = &mut ctx.thread.slots;
+            if matches!(insn, Insn::GetField(_)) {
+                let Some(obj) = s[*sp - 1].obj() else {
+                    return Err(Fault::NullPointer);
+                };
+                let v = match &ctx.state.heap.get(obj).body {
+                    Body::Fields(f) => *f.get(slot).ok_or_else(wrong_field)?,
+                    _ => return Err(wrong_field()),
+                };
+                s[*sp - 1] = v;
+                if wide {
+                    s[*sp] = Value::Void;
+                }
+                *sp += width - 1;
+            } else {
+                let v = s[*sp - width];
+                let Some(obj) = s[*sp - width - 1].obj() else {
+                    return Err(Fault::NullPointer);
+                };
+                match &mut ctx.state.heap.get_mut(obj).body {
+                    Body::Fields(f) => *f.get_mut(slot).ok_or_else(wrong_field)? = v,
+                    _ => return Err(wrong_field()),
+                }
+                *sp -= width + 1;
+            }
+        }
+        Insn::Aastore => {
+            let s = &ctx.thread.slots;
+            let (value, index, arr) = (s[*sp - 1].obj(), s[*sp - 2].int(), s[*sp - 3].obj());
+            let Some(arr) = arr else {
+                return Err(Fault::NullPointer);
+            };
+            let st = &mut *ctx.state;
+            let len = st.heap.get(arr).body.array_len().unwrap_or(0);
+            if index < 0 || index as usize >= len {
+                return Err(Fault::ArrayIndex { index, len });
+            }
+            if let Some(v) = value {
+                let ClassKind::RefArray(elem) = st.classes.get(st.heap.class_of(arr)).kind else {
+                    return Err(wrong_array());
+                };
+                let vc = st.heap.class_of(v);
+                if vc != elem && !st.classes.is_assignable(vc, elem) {
+                    return Err(Fault::ArrayStore(vc));
+                }
+            }
+            match &mut st.heap.get_mut(arr).body {
+                Body::Refs(a) => a[index as usize] = value,
+                _ => return Err(wrong_array()),
+            }
+            *sp -= 3;
+        }
+        Insn::LdcString(i) => {
+            let r = match pool.cache[i as usize].get() {
+                Some(Resolved::String(r)) => *r,
+                _ => ldc_string(ctx, pool, i)?,
+            };
+            ctx.thread.slots[*sp] = Value::from(r);
+            *sp += 1;
+        }
+        Insn::LdcClass(i) => {
+            let mirror = ldc_class(ctx, pool, i)?;
+            ctx.thread.slots[*sp] = Value::from(mirror);
+            *sp += 1;
+        }
+        Insn::New(i) => {
+            let obj = new_object(ctx, pool, i)?;
+            ctx.thread.slots[*sp] = Value::from(obj);
+            *sp += 1;
+        }
+        Insn::NewArray(atype) => {
+            let n = ctx.thread.slots[*sp - 1].int();
+            let arr = new_prim_array(ctx, atype, n)?;
+            ctx.thread.slots[*sp - 1] = Value::from(arr);
+        }
+        Insn::ANewArray(i) => {
+            let n = ctx.thread.slots[*sp - 1].int();
+            let arr = new_ref_array(ctx, pool, i, n)?;
+            ctx.thread.slots[*sp - 1] = Value::from(arr);
+        }
+        Insn::MultiANewArray(i, dims) => {
+            let dims = dims as usize;
+            let counts: SmallVec<[i32; 4]> = ctx.thread.slots[*sp - dims..*sp]
+                .iter()
+                .map(|v| v.int())
+                .collect();
+            let arr = new_multi_array(ctx, pool, i, &counts)?;
+            *sp -= dims;
+            ctx.thread.slots[*sp] = Value::from(arr);
+            *sp += 1;
+        }
+        Insn::CheckCast(i) | Insn::InstanceOf(i) => {
+            let obj = ctx.thread.slots[*sp - 1].obj();
+            let is = match obj {
+                None => false,
+                Some(obj) => {
+                    let target = match pool.cache[i as usize].get() {
+                        Some(Resolved::Class(c)) => *c,
+                        _ => resolve_class(ctx, pool, i)?,
+                    };
+                    let oc = ctx.state.heap.class_of(obj);
+                    if oc == target || ctx.state.classes.is_assignable(oc, target) {
+                        true
+                    } else if matches!(insn, Insn::CheckCast(_)) {
+                        return Err(Fault::ClassCast {
+                            from: oc,
+                            to: target,
+                        });
+                    } else {
+                        false
+                    }
+                }
+            };
+            if matches!(insn, Insn::InstanceOf(_)) {
+                ctx.thread.slots[*sp - 1] = Value::Int(i32::from(is));
+            }
+        }
+        Insn::Athrow => {
+            let Some(e) = ctx.thread.slots[*sp - 1].obj() else {
+                return Err(Fault::NullPointer);
+            };
+            return Err(athrow(ctx, e));
+        }
+        Insn::MonitorEnter | Insn::MonitorExit => {
+            let Some(obj) = ctx.thread.slots[*sp - 1].obj() else {
+                return Err(Fault::NullPointer);
+            };
+            monitor(ctx, obj, matches!(insn, Insn::MonitorEnter))?;
+            *sp -= 1;
+        }
+        _ => unreachable!("compiled code runs no other instruction through the interpreter"),
+    }
+    Ok(false)
 }
 
 /// `fcmpl`/`fcmpg` and `dcmpl`/`dcmpg`: `nan` is the result when either
@@ -1771,5 +2070,145 @@ impl Ctx<'_> {
             }
             Err(e) => Err(self.load_error(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{MemorySource, Vm, VmConfig};
+
+    /// A hand-assembled `public class T` with one method, `static int f()`.
+    /// Instruction 0 pushes 1 and instruction 1 returns it. A handler for
+    /// anything those two throw, at instruction 2, drops the exception and
+    /// returns 7.
+    fn class_t() -> Vec<u8> {
+        let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 49];
+        let utf8 = |b: &mut Vec<u8>, s: &str| {
+            b.push(1);
+            b.extend((s.len() as u16).to_be_bytes());
+            b.extend(s.as_bytes());
+        };
+        b.extend(8u16.to_be_bytes()); // 7 entries
+        utf8(&mut b, "T"); // 1
+        b.extend([7, 0, 1]); // 2: class T
+        utf8(&mut b, "java/lang/Object"); // 3
+        b.extend([7, 0, 3]); // 4: class Object
+        utf8(&mut b, "f"); // 5
+        utf8(&mut b, "()I"); // 6
+        utf8(&mut b, "Code"); // 7
+        b.extend(0x0021u16.to_be_bytes()); // public, super
+        b.extend(2u16.to_be_bytes());
+        b.extend(4u16.to_be_bytes());
+        b.extend(0u16.to_be_bytes()); // interfaces
+        b.extend(0u16.to_be_bytes()); // fields
+        b.extend(1u16.to_be_bytes()); // methods
+        b.extend(0x0008u16.to_be_bytes()); // static
+        b.extend(5u16.to_be_bytes());
+        b.extend(6u16.to_be_bytes());
+        b.extend(1u16.to_be_bytes()); // one attribute: Code
+        b.extend(7u16.to_be_bytes());
+        // iconst_1, ireturn; pop, bipush 7, ireturn
+        let code = [0x04, 0xac, 0x57, 0x10, 0x07, 0xac];
+        b.extend((2 + 2 + 4 + code.len() as u32 + 2 + 8 + 2).to_be_bytes());
+        b.extend(1u16.to_be_bytes()); // max_stack
+        b.extend(0u16.to_be_bytes()); // max_locals
+        b.extend((code.len() as u32).to_be_bytes());
+        b.extend(code);
+        b.extend(1u16.to_be_bytes()); // one handler: offsets 0 to 2, at 2, any class
+        for v in [0u16, 2, 2, 0] {
+            b.extend(v.to_be_bytes());
+        }
+        b.extend(0u16.to_be_bytes()); // no attributes of Code
+        b.extend(0u16.to_be_bytes()); // no attributes of the class
+        b
+    }
+
+    /// Runs `test` on a thread of a machine that has class `T`, with a
+    /// frame of `T.f` pushed whose next instruction is `pc`. `test` gets
+    /// the frame's index.
+    fn with_frame_of_f(pc: u32, test: impl FnOnce(&mut Ctx<'_>, usize)) {
+        let mut source = MemorySource::new();
+        source.add_class("T", class_t());
+        let vm = Vm::new(VmConfig::default(), Arc::new(source), Vec::new());
+        vm.attach("test", |ctx| {
+            let class = ctx.find_class("T").expect("T loads");
+            let f = Arc::clone(
+                ctx.state
+                    .classes
+                    .get(class)
+                    .declared_method("f", "()I")
+                    .expect("T has f"),
+            );
+            let base = ctx.thread.frames.len();
+            let top = ctx.thread.top();
+            assert!(push_frame(ctx, &f, top).is_ok(), "T.f decodes");
+            ctx.thread.frames[base].pc = pc;
+            test(ctx, base);
+        });
+    }
+
+    #[test]
+    fn without_a_pending_fault_the_top_frame_runs_from_its_next_instruction() {
+        with_frame_of_f(0, |ctx, base| {
+            assert_eq!(resume(ctx, base), Ok(Value::Int(1)));
+            assert_eq!(ctx.thread.frames.len(), base);
+        });
+    }
+
+    #[test]
+    fn a_pending_fault_is_thrown_from_the_top_frame_to_its_handler() {
+        // Instruction 0 runs, which the handler covers.
+        with_frame_of_f(1, |ctx, base| {
+            ctx.thread.pending = Some(Box::new(Fault::NullPointer));
+            assert_eq!(resume(ctx, base), Ok(Value::Int(7)));
+            assert_eq!(ctx.thread.frames.len(), base);
+            assert!(ctx.thread.pending.is_none(), "the fault was taken");
+        });
+    }
+
+    #[test]
+    fn a_pending_fault_without_a_handler_leaves_the_frames_with_its_trace() {
+        // Instruction 3 runs, which no handler covers.
+        with_frame_of_f(4, |ctx, base| {
+            ctx.thread.pending = Some(Box::new(Fault::NullPointer));
+            let Err(Throw::Exception(e)) = resume(ctx, base) else {
+                panic!("the fault is thrown out of the frame");
+            };
+            assert_eq!(
+                ctx.class_name(ctx.class_of(e)),
+                "java/lang/NullPointerException"
+            );
+            let trace = ctx.stack_trace(e);
+            assert!(trace[0].starts_with("T.f("), "{trace:?}");
+            assert_eq!(ctx.thread.frames.len(), base);
+        });
+    }
+
+    #[test]
+    fn a_pending_stop_unwinds_the_frames_without_running_a_handler() {
+        with_frame_of_f(1, |ctx, base| {
+            ctx.thread.pending = Some(Box::new(Fault::Throw(Throw::Stop)));
+            assert_eq!(resume(ctx, base), Err(Throw::Stop));
+            assert_eq!(ctx.thread.frames.len(), base);
+        });
+    }
+
+    #[test]
+    fn the_exception_of_a_pending_fault_is_a_root() {
+        with_frame_of_f(1, |ctx, base| {
+            let object = ctx.find_class("java/lang/Object").expect("Object");
+            // Neither is rooted as a native local.
+            let pending = ctx.state.alloc_instance(object);
+            let garbage = ctx.state.alloc_instance(object);
+            ctx.thread.pending = Some(Box::new(Fault::Throw(Throw::Exception(pending))));
+            ctx.collect();
+            assert!(ctx.state.heap.contains(pending));
+            assert!(!ctx.state.heap.contains(garbage));
+            ctx.thread.pending = None;
+            ctx.thread.frames.truncate(base);
+        });
     }
 }

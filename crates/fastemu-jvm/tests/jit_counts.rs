@@ -56,8 +56,11 @@ fn hot() -> Vec<u8> {
 fn vm(mode: JitMode) -> Vm {
     let config = VmConfig {
         log: Arc::new(|_| {}),
+        // 1000 calls, so a loop of 999 calls stays under the 4096 steps
+        // between safepoints.
         jit: JitConfig {
             mode,
+            call_threshold: 1000,
             ..JitConfig::default()
         },
         ..VmConfig::default()

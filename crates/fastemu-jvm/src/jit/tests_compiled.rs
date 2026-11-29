@@ -353,6 +353,32 @@ fn a_loop_entered_from_the_interpreter_finishes_in_compiled_code() {
     );
 }
 
+#[test]
+fn a_method_longer_than_the_limit_stays_interpreted() {
+    let mut source = MemorySource::new();
+    source.add_class("J", class(&methods()));
+    let config = VmConfig {
+        log: Arc::new(|_| {}),
+        jit: JitConfig {
+            mode: JitMode::Eager,
+            max_insns: 0,
+            ..JitConfig::default()
+        },
+        ..VmConfig::default()
+    };
+    let vm = Vm::new(config, Arc::new(source), Vec::new());
+    assert_eq!(
+        call(&vm, "sum", "(I)I", &[Value::Int(10)]),
+        Ok(Value::Int(45))
+    );
+    let stats = vm.jit_stats();
+    assert_eq!(
+        (stats.hot_by_calls, stats.compiled, stats.refused),
+        (1, 0, 1),
+        "{stats:?}"
+    );
+}
+
 /// Waits until `vm`'s threads all wait, as a pause leaves them.
 fn parks(vm: &Vm) -> bool {
     let start = Instant::now();
@@ -419,15 +445,17 @@ fn a_panic_in_a_helper_ends_only_its_own_game() {
 }
 
 #[test]
-fn a_method_with_no_loop_that_would_leave_stays_interpreted_when_hot() {
+fn a_hot_method_whose_check_always_fails_compiles_and_throws_as_interpreted() {
     let vm = vm_with(JitMode::On, 2, None);
     for _ in 0..3 {
-        assert!(call(&vm, "nullLoad", "()I", &[]).is_err());
+        let thrown = call(&vm, "nullLoad", "()I", &[]).unwrap_err();
+        assert!(thrown.contains("NullPointerException"), "{thrown}");
         call(&vm, "div", "(II)I", &[Value::Int(9), Value::Int(3)]).unwrap();
     }
     let stats = vm.jit_stats();
-    // `div` leaves only for a zero divisor, so it compiles.
-    assert_eq!((stats.compiled, stats.refused), (1, 1), "{stats:?}");
+    // `nullLoad`'s array load leaves for the interpreter at the check, and
+    // `div` for a zero divisor. Both compile.
+    assert_eq!((stats.compiled, stats.refused), (2, 0), "{stats:?}");
 }
 
 #[test]

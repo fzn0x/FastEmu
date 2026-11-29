@@ -65,7 +65,7 @@ impl Ctx<'_> {
         match &method.body {
             MethodBody::Bytecode(_) => {
                 if method.jit.count_call() {
-                    crate::jit::hot(self.shared, method, Heat::Calls);
+                    crate::jit::hot(self, method, Heat::Calls);
                 }
                 let base = self.thread.frames.len();
                 if let Err(fault) = interp::push_frame(self, method, top) {
@@ -75,7 +75,7 @@ impl Ctx<'_> {
                 let result = match self.enter_synchronized(method, args) {
                     Ok(()) => match method.jit.compiled() {
                         Some(code) => crate::jit::invoke(self, method, code, base),
-                        None => interp::run(self, base),
+                        None => interp::resume(self, base),
                     },
                     Err(e) => {
                         self.thread.frames.truncate(base);

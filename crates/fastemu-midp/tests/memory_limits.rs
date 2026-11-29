@@ -823,13 +823,15 @@ fn suite_with(name: &str, manifest: &str) -> Option<PathBuf> {
 
 /// SECURITY.md, known limits: the heap counts memory the way a phone
 /// does, so a game made of very many tiny objects uses several times its
-/// heap limit in real memory, about ten times in a test with many small
+/// heap limit in real memory, about 15 times in a test with many small
 /// timer tasks. This is that test. The tasks fill the heap and the game
-/// gets `OutOfMemoryError`; the host holds about ten times what the heap
-/// counted for them, and the bound leaves room for the moment a list of
-/// the host doubles.
+/// gets `OutOfMemoryError`; the host holds about 15 times what the heap
+/// counted for them when the machine compiles, 15.4 when measured, of
+/// which the views compiled code reads objects through are 2, and 13.3
+/// with `FASTEMU_JIT=0`. The bound leaves a sixth more, for the moment a
+/// list of the host doubles.
 #[test]
-fn tiny_timer_tasks_that_fill_the_heap_hold_about_ten_times_their_count() {
+fn tiny_timer_tasks_that_fill_the_heap_hold_about_fifteen_times_their_count() {
     let _alone = Alone::new();
     let Some(jar) = suite_with("timer-tasks", TIMER_MANIFEST) else {
         return;
@@ -858,7 +860,7 @@ fn tiny_timer_tasks_that_fill_the_heap_hold_about_ten_times_their_count() {
          {times:.1} times"
     );
     assert!(
-        times < 16.0,
+        times < 18.0,
         "{made} tasks counted {counted} bytes but the host held {held}: {times:.1} times"
     );
 }

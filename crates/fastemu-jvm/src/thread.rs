@@ -8,6 +8,7 @@ use fastemu_core::LogLevel;
 
 use crate::class::MethodId;
 use crate::ctx::{Ctx, JResult, Throw};
+use crate::interp::Fault;
 use crate::lang;
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
@@ -18,6 +19,20 @@ pub struct ThreadId(pub(crate) u32);
 
 /// Backward branches and calls between safepoints.
 pub(crate) const YIELD_INTERVAL: u32 = 4096;
+
+/// The address of a local of this function, which is where the caller's
+/// stack has reached, near enough. Stacks grow down on every system
+/// FastEmu runs on.
+#[inline(never)]
+pub(crate) fn stack_here() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(std::ptr::from_ref(&marker)).addr()
+}
+
+/// The part of a thread's stack kept free below the floor compiled code
+/// sees, for the guard page and what the thread's start used above the
+/// first local.
+const STACK_GUARD: usize = 64 * 1024;
 
 /// One activation on a thread's stack.
 pub(crate) struct Frame {
@@ -54,6 +69,13 @@ pub(crate) struct ThreadStack {
     /// runs a frame and writes it back with the frame, so a run nested in
     /// a native counts on from where its caller was.
     pub(crate) budget: u32,
+    /// A fault that waits to be thrown from the top frame. Compiled code
+    /// leaves one here when a path of the interpreter it called raised
+    /// it, and [`crate::interp::resume`] throws it. Its exception, if it
+    /// has one, is a root until then. It is boxed so the stack stays as
+    /// small as it was: the interpreter reaches `budget` with a one-byte
+    /// offset, which a fault of 40 bytes here would push past 127.
+    pub(crate) pending: Option<Box<Fault>>,
 }
 
 /// A frame asked for more slots than the thread may have.
@@ -70,6 +92,7 @@ impl ThreadStack {
             max_native_depth,
             max_slots,
             budget: YIELD_INTERVAL,
+            pending: None,
         }
     }
 
@@ -83,6 +106,7 @@ impl ThreadStack {
             max_native_depth: 0,
             max_slots: 0,
             budget: YIELD_INTERVAL,
+            pending: None,
         }
     }
 
@@ -285,6 +309,10 @@ fn unregister(state: &mut VmState, tid: ThreadId) {
 fn run(shared: &Arc<VmShared>, tid: ThreadId, body: ThreadBody) {
     let guard = shared.state.lock();
     let mut ctx = Ctx::enter(shared, guard, tid);
+    // The machine made this stack, so it knows how far down it goes.
+    ctx.stack_floor = stack_here()
+        .saturating_sub(shared.config.thread_stack_bytes)
+        .saturating_add(STACK_GUARD);
     let mut outcome = catch_unwind(AssertUnwindSafe(|| body(&mut ctx)));
     if let Ok(Err(Throw::Exception(e))) = outcome {
         // Bytecode can throw an object that is not a Throwable, which the

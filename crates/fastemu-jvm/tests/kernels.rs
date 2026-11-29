@@ -25,7 +25,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use fastemu_jvm::{Ctx, DirSource, JResult, Value, Vm, VmConfig};
+use fastemu_jvm::{Ctx, DirSource, JResult, JitConfig, JitMode, JitStats, Value, Vm, VmConfig};
 
 /// The kernels in the driver's order, with their answers at scale 1, as
 /// `tools/xtask/tests/bench.rs` has them from HotSpot.
@@ -144,9 +144,19 @@ fn on_vm<T: Send + 'static>(
     classes: &Path,
     body: impl FnOnce(&mut Ctx<'_>, &mpsc::Sender<T>) -> JResult<()> + Send + 'static,
 ) -> Vec<T> {
+    on_vm_with(classes, JitConfig::default(), body).0
+}
+
+/// [`on_vm`] with compiling set by `jit`, and the compiler's counts.
+fn on_vm_with<T: Send + 'static>(
+    classes: &Path,
+    jit: JitConfig,
+    body: impl FnOnce(&mut Ctx<'_>, &mpsc::Sender<T>) -> JResult<()> + Send + 'static,
+) -> (Vec<T>, JitStats) {
     let config = VmConfig {
         heap_bytes: HEAP_BYTES,
         log: Arc::new(|line| eprintln!("vm: {line:?}")),
+        jit,
         ..VmConfig::default()
     };
     let vm = Vm::new(config, Arc::new(DirSource::new(classes)), Vec::new());
@@ -168,7 +178,7 @@ fn on_vm<T: Send + 'static>(
         vm.wait_finished(Some(Duration::from_secs(60))),
         "the kernel thread did not finish"
     );
-    results
+    (results, vm.jit_stats())
 }
 
 #[test]
@@ -187,6 +197,48 @@ fn every_kernel_gives_hotspots_answer_at_scale_1() {
     for (id, answer) in answers {
         let (name, expected) = KERNELS[id];
         assert_eq!(answer, expected, "{name}");
+    }
+}
+
+#[test]
+fn every_kernel_gives_hotspots_answer_with_its_methods_compiled() {
+    let Some(classes) = compiled("every_kernel_gives_hotspots_answer_with_its_methods_compiled")
+    else {
+        return;
+    };
+    // Compiled once hot, after two calls, and compiled at the first call.
+    let hot = JitConfig {
+        mode: JitMode::On,
+        call_threshold: 2,
+        loop_threshold: 1,
+        max_insns: usize::MAX,
+    };
+    let eager = JitConfig {
+        mode: JitMode::Eager,
+        ..JitConfig::default()
+    };
+    for jit in [hot, eager] {
+        let (answers, stats) = on_vm_with(classes, jit, |ctx, tx| {
+            for id in 0..KERNELS.len() {
+                for _ in 0..3 {
+                    prepare(ctx, id, 1)?;
+                    tx.send((id, run(ctx, id, 1)?)).ok();
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(answers.len(), 3 * KERNELS.len(), "every kernel ran");
+        for (id, answer) in answers {
+            let (name, expected) = KERNELS[id];
+            assert_eq!(answer, expected, "{name}, {:?}", jit.mode);
+        }
+        if stats.mode != JitMode::Off {
+            // Every method of the kernels and the driver that ran
+            // compiled, and none left compiled code at any instruction.
+            assert!(stats.compiled >= 21, "{stats:?}");
+            assert_eq!((stats.refused, stats.failed), (0, 0), "{stats:?}");
+            assert_eq!(stats.exits, 0, "{stats:?}");
+        }
     }
 }
 

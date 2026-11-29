@@ -13,32 +13,50 @@
 //! stack, as the type check proved them: at every instruction with a frame
 //! the frame's kinds hold, and each instruction pushes the kinds it makes.
 //! Arithmetic, locals, constants, compares, branches, switches and returns
-//! compile. Any other instruction, and an integer division by zero, leave
-//! the function before the instruction with the stack written back, and
-//! the interpreter runs it. Compiled code makes no exception and calls no
-//! method.
+//! compile to machine code. So do fields, statics and array elements,
+//! read and written in place through the heap's views and checked first,
+//! as `heap::view` says. A check that fails, and an integer division by
+//! zero, leave the function before the instruction with the stack written
+//! back, and the interpreter runs it and throws as it always does.
+//!
+//! What needs the machine, calls, allocation, casts the class alone does
+//! not decide, throws, monitors and entries of the pool not resolved yet,
+//! goes through the `step` helper: the stack written back, the interpreter
+//! runs the one instruction on its own paths, and the results come back
+//! through the slots. Compiled code makes no exception itself.
 //!
 //! A backward branch takes one off the thread's safepoint budget, as the
 //! interpreter's does, and when it runs out the function calls the
 //! safepoint helper with the stack written back.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::AtomicU64;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, Function, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type,
-    UserFuncName, Value, types,
+    AbiParam, Block, BlockArg, Function, InstBuilder, JumpTableData, MemFlagsData, SigRef,
+    Signature, Type, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
-use super::enter::{self, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC, ENV_SLOTS, EXITED, RETURNED};
+use super::enter::{
+    self, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC, ENV_SLOTS, ENV_STATICS, ENV_STATICS_LEN,
+    ENV_VIEWS, ENV_VIEWS_LEN, EXITED, RETURNED,
+};
+use crate::class::{InitState, MethodArena, MethodId, RtPool};
+use crate::classfile::Constant;
+use crate::descriptor::Kind;
+use crate::heap::{BodyKind, KIND_BITS, NO_CLASS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
+use crate::interp::Insn as I;
 use crate::interp::{Code, Insn, Switch};
+use crate::interp::{FieldRes, Resolved};
 use crate::thread::YIELD_INTERVAL;
 use crate::typecheck::{Kinds, Slot};
+use crate::vm::VmState;
 
 /// The bytes of one slot, a `Value`.
 const SLOT_BYTES: i32 = 16;
@@ -53,6 +71,9 @@ pub(crate) struct Lowered {
     /// The loop headers the function can be entered at, as instruction
     /// indices, increasing.
     pub(crate) headers: Vec<u32>,
+    /// The cells of the function's virtual and interface call sites, whose
+    /// addresses the code holds.
+    pub(crate) sites: Box<[AtomicU64]>,
 }
 
 /// Why a method did not compile.
@@ -76,6 +97,19 @@ enum K {
 }
 
 impl K {
+    /// The kind of a field, a parameter or a result of kind `kind`; none
+    /// for `void`.
+    fn of_kind(kind: Kind) -> Option<K> {
+        Some(match kind {
+            Kind::Int => K::Int,
+            Kind::Long => K::Long,
+            Kind::Float => K::Float,
+            Kind::Double => K::Double,
+            Kind::Ref => K::Ref,
+            Kind::Void => return None,
+        })
+    }
+
     fn of(slot: Slot) -> Option<K> {
         Some(match slot {
             Slot::Int => K::Int,
@@ -114,6 +148,48 @@ impl K {
     fn payload_at(self) -> i32 {
         if self.wide() { WIDE_AT } else { NARROW_AT }
     }
+
+    fn slots(self) -> usize {
+        if self.wide() { 2 } else { 1 }
+    }
+}
+
+/// An array element as compiled code reads and writes it: the kind of
+/// the array's body, the element's size and type in memory, and the kind
+/// it is on the stack.
+#[derive(Clone, Copy)]
+struct Elem {
+    body: BodyKind,
+    bytes: i64,
+    mem: Type,
+    k: K,
+    /// Whether a load sign-extends a narrow element.
+    signed: bool,
+}
+
+impl Elem {
+    fn of(insn: Insn) -> Option<Elem> {
+        use Insn as I;
+        let e = |body, bytes, mem, k, signed| Elem {
+            body,
+            bytes,
+            mem,
+            k,
+            signed,
+        };
+        Some(match insn {
+            I::Iaload | I::Iastore => e(BodyKind::Ints, 4, types::I32, K::Int, true),
+            I::Laload | I::Lastore => e(BodyKind::Longs, 8, types::I64, K::Long, true),
+            I::Faload | I::Fastore => e(BodyKind::Floats, 4, types::F32, K::Float, true),
+            I::Daload | I::Dastore => e(BodyKind::Doubles, 8, types::F64, K::Double, true),
+            I::Aaload | I::Aastore => e(BodyKind::Refs, 4, types::I32, K::Ref, false),
+            // `boolean[]` or `byte[]`; the two kinds differ in the low bit.
+            I::Baload | I::Bastore => e(BodyKind::Bytes, 1, types::I8, K::Int, true),
+            I::Caload | I::Castore => e(BodyKind::Chars, 2, types::I16, K::Int, false),
+            I::Saload | I::Sastore => e(BodyKind::Shorts, 2, types::I16, K::Int, true),
+            _ => return None,
+        })
+    }
 }
 
 /// One slot of the operand stack.
@@ -134,6 +210,15 @@ struct Edge {
     stack: Vec<Entry>,
 }
 
+/// A block that leaves for the interpreter at an instruction, filled
+/// once the body is translated. The checks of one instruction share it.
+struct Exit {
+    block: Block,
+    at: u32,
+    /// The stack it writes back.
+    stack: Vec<Entry>,
+}
+
 /// A slot's contents while the stack is rearranged.
 #[derive(Clone, Copy)]
 enum Moved {
@@ -141,23 +226,25 @@ enum Moved {
     Second,
 }
 
+/// What the translation reads from the machine. The compiling thread
+/// holds the VM lock, and what it reads here never changes back: a
+/// resolved entry stays resolved, an initialized class initialized.
+pub(crate) struct Machine<'a> {
+    /// The constant pool of the method's class.
+    pub(crate) pool: &'a RtPool,
+    pub(crate) state: &'a VmState,
+    pub(crate) methods: &'a MethodArena,
+}
+
 /// Translates `code`, whose kinds `kinds` the type check proved, and
 /// compiles it for `isa`.
-///
-/// With `gainful`, a method whose every path from its start leaves for
-/// the interpreter before it returns or loops is refused: the entry and
-/// the exit cost more than the few instructions between. Constructors and
-/// methods that call before anything else are such methods.
 pub(crate) fn lower(
     isa: &dyn TargetIsa,
     code: &Code,
     kinds: &Kinds,
-    gainful: bool,
+    machine: &Machine<'_>,
 ) -> Result<Lowered, Unfit> {
     let headers = headers(code)?;
-    if gainful && !gains(code) {
-        return Err(Unfit::Refused);
-    }
     let mut sig = Signature::new(isa.default_call_conv());
     sig.params.push(AbiParam::new(isa.pointer_type()));
     sig.params.push(AbiParam::new(types::I32));
@@ -166,9 +253,19 @@ pub(crate) fn lower(
     let mut func = Function::with_name_signature(UserFuncName::default(), sig);
     let mut fctx = FunctionBuilderContext::new();
     let b = FunctionBuilder::new(&mut func, &mut fctx);
-    let mut lower = Lower::new(b, isa, code, kinds);
+    // A cell for each virtual and interface call, made before the code
+    // that holds their addresses.
+    let calls = code
+        .insns
+        .iter()
+        .filter(|i| matches!(i.plain(), Insn::InvokeVirtual(_) | Insn::InvokeInterface(_)))
+        .count();
+    let sites: Box<[AtomicU64]> = (0..calls).map(|_| AtomicU64::new(0)).collect();
+    let mut lower = Lower::new(b, isa, code, kinds, machine);
+    lower.sites = sites.as_ptr().expose_provenance();
     lower.prologue(&headers)?;
     lower.body()?;
+    lower.fill_exits();
     lower.b.seal_all_blocks();
     lower.b.finalize(isa.frontend_config());
 
@@ -182,115 +279,8 @@ pub(crate) fn lower(
     Ok(Lowered {
         code: compiled.code_buffer().to_vec(),
         headers,
+        sites,
     })
-}
-
-/// Whether compiled code leaves for the interpreter before `insn`, which
-/// is plain. The `_` arm of [`Lower::insn`] is these.
-fn leaves(insn: Insn) -> bool {
-    use Insn as I;
-    matches!(
-        insn,
-        I::LdcString(_)
-            | I::LdcClass(_)
-            | I::Iaload
-            | I::Laload
-            | I::Faload
-            | I::Daload
-            | I::Aaload
-            | I::Baload
-            | I::Caload
-            | I::Saload
-            | I::Iastore
-            | I::Lastore
-            | I::Fastore
-            | I::Dastore
-            | I::Aastore
-            | I::Bastore
-            | I::Castore
-            | I::Sastore
-            | I::GetStatic(_)
-            | I::PutStatic(_)
-            | I::GetField(_)
-            | I::PutField(_)
-            | I::InvokeVirtual(_)
-            | I::InvokeSpecial(_)
-            | I::InvokeStatic(_)
-            | I::InvokeInterface(_)
-            | I::New(_)
-            | I::NewArray(_)
-            | I::ANewArray(_)
-            | I::MultiANewArray(..)
-            | I::ArrayLength
-            | I::Athrow
-            | I::CheckCast(_)
-            | I::InstanceOf(_)
-            | I::MonitorEnter
-            | I::MonitorExit
-    )
-}
-
-/// Whether some path from the start of `code` returns or takes a backward
-/// branch before an instruction compiled code leaves at.
-fn gains(code: &Code) -> bool {
-    let n = code.insns.len();
-    let mut seen = vec![false; n];
-    let mut work = vec![0u32];
-    while let Some(i) = work.pop() {
-        let Some(slot) = seen.get_mut(i as usize) else {
-            continue;
-        };
-        if std::mem::replace(slot, true) {
-            continue;
-        }
-        let insn = code.insns[i as usize].plain();
-        if leaves(insn) {
-            continue;
-        }
-        let mut go = |t: u32| -> bool {
-            if t <= i {
-                return true;
-            }
-            work.push(t);
-            false
-        };
-        let found = match insn {
-            Insn::Return | Insn::Return1 | Insn::Return2 => true,
-            Insn::Goto(t) => go(t),
-            Insn::Ifeq(t)
-            | Insn::Ifne(t)
-            | Insn::Iflt(t)
-            | Insn::Ifge(t)
-            | Insn::Ifgt(t)
-            | Insn::Ifle(t)
-            | Insn::IfIcmpeq(t)
-            | Insn::IfIcmpne(t)
-            | Insn::IfIcmplt(t)
-            | Insn::IfIcmpge(t)
-            | Insn::IfIcmpgt(t)
-            | Insn::IfIcmple(t)
-            | Insn::IfAcmpeq(t)
-            | Insn::IfAcmpne(t)
-            | Insn::IfNull(t)
-            | Insn::IfNonNull(t) => go(t) || go(i + 1),
-            Insn::TableSwitch(s) | Insn::LookupSwitch(s) => match code.switches.get(s as usize) {
-                Some(
-                    Switch::Table {
-                        targets, default, ..
-                    }
-                    | Switch::Lookup {
-                        targets, default, ..
-                    },
-                ) => go(*default) || targets.iter().any(|&t| go(t)),
-                None => false,
-            },
-            _ => go(i + 1),
-        };
-        if found {
-            return true;
-        }
-    }
-    false
 }
 
 /// The targets of backward branches and switches, where the interpreter
@@ -354,6 +344,7 @@ struct Lower<'a, 'b> {
     b: FunctionBuilder<'b>,
     code: &'a Code,
     kinds: &'a Kinds,
+    machine: &'a Machine<'a>,
     ptr: Type,
     flags: MemFlagsData,
     /// The function's entry block and parameters.
@@ -374,7 +365,28 @@ struct Lower<'a, 'b> {
     /// Backward branches of the block just ended, whose blocks are still
     /// empty.
     edges: Vec<Edge>,
+    /// The last view checked for each kind of body, which counts
+    /// `byte[]` and `boolean[]` as one, in variables: the handle, the
+    /// body's address, its length and its kind. A body never moves while
+    /// its object lives, and only a helper can free an object, so the
+    /// entries hold until the next helper call, which empties them. An
+    /// empty entry has handle 0 and length 0, which fails every index.
+    cache: Vec<[Variable; 4]>,
+    /// The blocks that leave for the interpreter, filled after the body.
+    exits: Vec<Exit>,
+    /// Where every exit ends, with the instruction and the stack's depth
+    /// as parameters: it stores them and the budget, and returns. Made on
+    /// first use, and filled after the body, as is `leave`.
+    tail: Option<Block>,
+    /// Where a helper's status other than 0 ends: it returns the status,
+    /// its parameter.
+    leave: Option<Block>,
+    /// The address of the first cell of the call sites, and the next
+    /// site's index.
+    sites: usize,
+    next_site: usize,
     safepoint: Option<SigRef>,
+    known: Option<SigRef>,
     frem: Option<SigRef>,
     drem: Option<SigRef>,
 }
@@ -385,6 +397,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         isa: &dyn TargetIsa,
         code: &'a Code,
         kinds: &'a Kinds,
+        machine: &'a Machine<'a>,
     ) -> Self {
         let ptr = isa.pointer_type();
         let entry = b.create_block();
@@ -398,6 +411,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             b,
             code,
             kinds,
+            machine,
             ptr,
             flags: MemFlagsData::trusted(),
             entry,
@@ -410,7 +424,14 @@ impl<'a, 'b> Lower<'a, 'b> {
             blocks: HashMap::new(),
             stack: Vec::new(),
             edges: Vec::new(),
+            cache: Vec::new(),
+            exits: Vec::new(),
+            tail: None,
+            leave: None,
+            sites: 0,
+            next_site: 0,
             safepoint: None,
+            known: None,
             frem: None,
             drem: None,
         }
@@ -606,26 +627,98 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// is before it.
     fn exit(&mut self, at: u32) {
         self.spill();
-        let pc = self.int(at as i32);
-        self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
-        let depth = self.int(self.stack.len() as i32);
-        self.b
-            .ins()
-            .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
-        self.store_budget();
-        let status = self.int(EXITED as i32);
-        self.b.ins().return_(&[status]);
+        let depth = self.stack.len();
+        self.exit_written(at, depth);
     }
 
     /// Leaves for the interpreter at instruction `at` when `cond` holds.
     fn exit_if(&mut self, cond: Value, at: u32) {
-        let out = self.b.create_block();
+        let out = self.exit_block(at);
         let on = self.b.create_block();
-        self.b.set_cold_block(out);
         self.b.ins().brif(cond, out, &[], on, &[]);
-        self.b.switch_to_block(out);
-        self.exit(at);
         self.b.switch_to_block(on);
+    }
+
+    /// The block that leaves for the interpreter at `at` with the stack as
+    /// it is now. The checks of one instruction share it, so it is made
+    /// once for each, and [`Lower::fill_exits`] fills it after the body.
+    fn exit_block(&mut self, at: u32) -> Block {
+        if let Some(e) = self.exits.last()
+            && e.at == at
+            && e.stack == self.stack
+        {
+            return e.block;
+        }
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.exits.push(Exit {
+            block,
+            at,
+            stack: self.stack.clone(),
+        });
+        block
+    }
+
+    /// The `tail` block, made on first use.
+    fn tail(&mut self) -> Block {
+        if let Some(b) = self.tail {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.b.append_block_param(b, types::I32);
+        self.b.append_block_param(b, types::I32);
+        self.b.set_cold_block(b);
+        self.tail = Some(b);
+        b
+    }
+
+    /// The `leave` block, made on first use.
+    fn leave(&mut self) -> Block {
+        if let Some(b) = self.leave {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.b.append_block_param(b, types::I32);
+        self.b.set_cold_block(b);
+        self.leave = Some(b);
+        b
+    }
+
+    /// Returns `status` from the function when it is not 0, else goes on
+    /// in `on`.
+    fn leave_if(&mut self, status: Value, on: Block) {
+        let leave = self.leave();
+        self.b
+            .ins()
+            .brif(status, leave, &[BlockArg::Value(status)], on, &[]);
+    }
+
+    /// Fills the exits' blocks, then the blocks they and the helpers end
+    /// in. Each exit writes its stack back. The values come from the
+    /// branches to it, which all leave the stack's slots as they were.
+    fn fill_exits(&mut self) {
+        for exit in std::mem::take(&mut self.exits) {
+            self.b.switch_to_block(exit.block);
+            self.stack = exit.stack;
+            self.exit(exit.at);
+        }
+        self.stack.clear();
+        if let Some(tail) = self.tail {
+            self.b.switch_to_block(tail);
+            let (pc, depth) = (self.b.block_params(tail)[0], self.b.block_params(tail)[1]);
+            self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
+            self.b
+                .ins()
+                .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
+            self.store_budget();
+            let status = self.int(EXITED as i32);
+            self.b.ins().return_(&[status]);
+        }
+        if let Some(leave) = self.leave {
+            self.b.switch_to_block(leave);
+            let status = self.b.block_params(leave)[0];
+            self.b.ins().return_(&[status]);
+        }
     }
 
     fn ret(&mut self, k: Option<K>) {
@@ -706,13 +799,667 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .call_indirect(sig, helper, &[self.env, pc, top]);
             let status = self.b.inst_results(call)[0];
             self.reload_base();
-            let stop = self.b.create_block();
-            self.b.set_cold_block(stop);
-            self.b.ins().brif(status, stop, &[], target, &[]);
-            self.b.switch_to_block(stop);
-            self.b.ins().return_(&[status]);
+            // A collection there may have freed an object.
+            self.forget_views();
+            self.leave_if(status, target);
         }
         self.stack = after;
+    }
+
+    fn reload_budget(&mut self) {
+        let budget = self
+            .b
+            .ins()
+            .load(types::I32, self.flags, self.env, ENV_BUDGET);
+        self.b.def_var(self.budget, budget);
+    }
+
+    /// Leaves for the interpreter at instruction `at`, with `depth` slots
+    /// of stack that are in the frame already, as a helper left them.
+    fn exit_written(&mut self, at: u32, depth: usize) {
+        let pc = self.int(at as i32);
+        let depth = self.int(depth as i32);
+        let tail = self.tail();
+        self.b
+            .ins()
+            .jump(tail, &[BlockArg::Value(pc), BlockArg::Value(depth)]);
+    }
+
+    /// Calls the helper at address `f` for instruction `at`, with the
+    /// stack written back and the budget stored, and returns the helper's
+    /// status from the function unless it is 0. After it, the slots' new
+    /// address and the budget are read again.
+    fn call_helper(&mut self, f: usize, at: u32) {
+        self.spill();
+        self.store_budget();
+        let sig = self.safepoint_sig();
+        let helper = self.b.ins().iconst(self.ptr, f as i64);
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.env, pc, top]);
+        let status = self.b.inst_results(call)[0];
+        self.after_helper(status);
+    }
+
+    /// Returns a helper's `status` from the function unless it is 0, and
+    /// reads again what the helper may have changed.
+    fn after_helper(&mut self, status: Value) {
+        let on = self.b.create_block();
+        self.leave_if(status, on);
+        self.b.switch_to_block(on);
+        self.reload_base();
+        self.reload_budget();
+        self.forget_views();
+    }
+
+    /// Runs instruction `at` in the interpreter's own paths, through the
+    /// `step` helper.
+    fn step(&mut self, at: u32) {
+        self.call_helper((enter::step as *const ()).expose_provenance(), at);
+    }
+
+    /// Takes the result a helper left in the slot of the next stack slot,
+    /// of kind `k`, onto the stack. A value of another kind, which only a
+    /// method that did not pass the type check can have put in a field or
+    /// a static, leaves for the interpreter after instruction `at`, which
+    /// goes on with the value as it is.
+    fn take(&mut self, k: K, at: u32) {
+        let j = self.stack.len();
+        let slot = self.stack_slot(j);
+        let base = self.b.use_var(self.base);
+        let addr = slot as i32 * SLOT_BYTES;
+        let tag = self.b.ins().uload8(types::I32, self.flags, base, addr);
+        let odd = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, tag, i64::from(k.tag()));
+        let out = self.b.create_block();
+        let on = self.b.create_block();
+        self.b.set_cold_block(out);
+        self.b.ins().brif(odd, out, &[], on, &[]);
+        self.b.switch_to_block(out);
+        self.exit_written(at + 1, j + k.slots());
+        self.b.switch_to_block(on);
+        let v = self
+            .b
+            .ins()
+            .load(k.ty(), self.flags, base, addr + k.payload_at());
+        self.push(k, v);
+    }
+
+    /// Drops `slots` slots off the stack: the operands an instruction run
+    /// by a helper took.
+    fn drop_slots(&mut self, slots: usize) {
+        let len = self.stack.len() - slots;
+        self.stack.truncate(len);
+    }
+
+    /// The value in stack slot `j`, of kind `k`, left on the stack.
+    fn peek(&mut self, j: usize, k: K) -> Value {
+        debug_assert_eq!(self.stack[j], Entry::Value(k));
+        let var = self.var(self.stack_slot(j), k);
+        self.b.use_var(var)
+    }
+
+    // The heap's views.
+
+    /// The address of the view of handle `h`, after checking that the
+    /// table has it. A handle outside the table, `null` among them, leaves
+    /// for the interpreter at `at`.
+    fn view(&mut self, h: Value, at: u32) -> Value {
+        let index = self.b.ins().iadd_imm_s(h, -1);
+        let len = self
+            .b
+            .ins()
+            .load(types::I32, self.flags, self.env, ENV_VIEWS_LEN);
+        let outside = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+        self.exit_if(outside, at);
+        let table = self.b.ins().load(self.ptr, self.flags, self.env, ENV_VIEWS);
+        let index = self.b.ins().uextend(self.ptr, index);
+        let offset = self.b.ins().imul_imm_u(index, i64::from(VIEW_BYTES));
+        self.b.ins().iadd(table, offset)
+    }
+
+    /// The kind of body of view `view`.
+    fn view_kind(&mut self, view: Value) -> Value {
+        let meta = self.b.ins().load(types::I32, self.flags, view, VIEW_META);
+        self.b.ins().band_imm_u(meta, (1 << KIND_BITS) - 1)
+    }
+
+    /// The entry of [`Lower::cache`] for bodies of `kind`.
+    fn cached(&self, kind: BodyKind) -> [Variable; 4] {
+        // `boolean[]` shares the entry of `byte[]`.
+        let group = if kind == BodyKind::Booleans {
+            BodyKind::Bytes
+        } else {
+            kind
+        };
+        self.cache[group as usize]
+    }
+
+    /// Empties [`Lower::cache`]: in the entry block, and after anything
+    /// that may have freed an object.
+    fn forget_views(&mut self) {
+        if self.cache.is_empty() {
+            for _ in 0..=BodyKind::Refs as usize {
+                let vars = [
+                    self.b.declare_var(types::I32),
+                    self.b.declare_var(self.ptr),
+                    self.b.declare_var(types::I32),
+                    self.b.declare_var(types::I32),
+                ];
+                self.cache.push(vars);
+            }
+        }
+        let zero = self.int(0);
+        let null = self.b.ins().iconst(self.ptr, 0);
+        for [h, data, len, kind] in self.cache.clone() {
+            self.b.def_var(h, zero);
+            self.b.def_var(data, null);
+            self.b.def_var(len, zero);
+            self.b.def_var(kind, zero);
+        }
+    }
+
+    /// Checks that handle `h` names a live object whose body is of kind
+    /// `kind`, or for `byte[]` either `byte[]` or `boolean[]`, and that
+    /// `index` is below its length; else leaves for the interpreter at
+    /// `at`. Returns the body's address and the view's kind. The handle
+    /// checked last for the kind needs only the index checked again.
+    fn checked_body(&mut self, h: Value, kind: BodyKind, index: Value, at: u32) -> (Value, Value) {
+        let [vh, vdata, vlen, vkind] = self.cached(kind);
+        let last = self.b.use_var(vh);
+        let hit = self.b.ins().icmp(IntCC::Equal, h, last);
+        let miss = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(hit, join, &[], miss, &[]);
+        self.b.switch_to_block(miss);
+        let view = self.view(h, at);
+        let k = self.view_kind(view);
+        let wrong = if kind == BodyKind::Bytes {
+            let both = self.b.ins().band_imm_s(k, -2);
+            self.b
+                .ins()
+                .icmp_imm_u(IntCC::NotEqual, both, BodyKind::Booleans as i64)
+        } else {
+            self.b.ins().icmp_imm_u(IntCC::NotEqual, k, kind as i64)
+        };
+        self.exit_if(wrong, at);
+        let len = self.b.ins().load(types::I32, self.flags, view, VIEW_LEN);
+        let data = self.b.ins().load(self.ptr, self.flags, view, VIEW_DATA);
+        self.b.def_var(vh, h);
+        self.b.def_var(vdata, data);
+        self.b.def_var(vlen, len);
+        self.b.def_var(vkind, k);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        let (data, len, k) = (
+            self.b.use_var(vdata),
+            self.b.use_var(vlen),
+            self.b.use_var(vkind),
+        );
+        let past = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len);
+        self.exit_if(past, at);
+        (data, k)
+    }
+
+    /// The address of element `index` of `elem`s from `data`.
+    fn element(&mut self, data: Value, index: Value, elem: Elem) -> Value {
+        let index = self.b.ins().uextend(self.ptr, index);
+        let offset = self.b.ins().imul_imm_u(index, elem.bytes);
+        self.b.ins().iadd(data, offset)
+    }
+
+    /// An array load at `at`: the array and the index on the stack.
+    fn array_load(&mut self, elem: Elem, at: u32) {
+        let len = self.stack.len();
+        let arr = self.peek(len - 2, K::Ref);
+        let index = self.peek(len - 1, K::Int);
+        let (data, _) = self.checked_body(arr, elem.body, index, at);
+        let addr = self.element(data, index, elem);
+        let v = match (elem.mem, elem.signed) {
+            (types::I8, _) => self.b.ins().sload8(types::I32, self.flags, addr, 0),
+            (types::I16, true) => self.b.ins().sload16(types::I32, self.flags, addr, 0),
+            (types::I16, false) => self.b.ins().uload16(types::I32, self.flags, addr, 0),
+            (ty, _) => self.b.ins().load(ty, self.flags, addr, 0),
+        };
+        self.drop_slots(2);
+        self.push(elem.k, v);
+    }
+
+    /// An array store at `at`: the array, the index and the value on the
+    /// stack. `aastore` of a reference that is not `null` checks the
+    /// element's class in the interpreter's path.
+    fn array_store(&mut self, elem: Elem, at: u32) {
+        let len = self.stack.len();
+        let w = elem.k.slots();
+        let v = self.peek(len - w, elem.k);
+        let index = self.peek(len - w - 1, K::Int);
+        let arr = self.peek(len - w - 2, K::Ref);
+        if elem.body == BodyKind::Refs {
+            let inline = self.b.create_block();
+            let checked = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.ins().brif(v, checked, &[], inline, &[]);
+            self.b.switch_to_block(checked);
+            self.step(at);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(inline);
+            let (data, _) = self.checked_body(arr, elem.body, index, at);
+            let addr = self.element(data, index, elem);
+            self.b.ins().store(self.flags, v, addr, 0);
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+        } else {
+            let (data, kind) = self.checked_body(arr, elem.body, index, at);
+            let addr = self.element(data, index, elem);
+            match elem.mem {
+                types::I8 => {
+                    // A `boolean[]` keeps the low bit (JVMS 6.5.bastore).
+                    let bit = self.b.ins().band_imm_u(v, 1);
+                    let boolean =
+                        self.b
+                            .ins()
+                            .icmp_imm_u(IntCC::Equal, kind, BodyKind::Booleans as i64);
+                    let v = self.b.ins().select(boolean, bit, v);
+                    self.b.ins().istore8(self.flags, v, addr, 0);
+                }
+                types::I16 => {
+                    self.b.ins().istore16(self.flags, v, addr, 0);
+                }
+                _ => {
+                    self.b.ins().store(self.flags, v, addr, 0);
+                }
+            }
+        }
+        self.drop_slots(w + 2);
+    }
+
+    /// `arraylength` at `at`.
+    fn array_length(&mut self, at: u32) {
+        let len = self.stack.len();
+        let arr = self.peek(len - 1, K::Ref);
+        let view = self.view(arr, at);
+        let kind = self.view_kind(view);
+        // Every kind from `boolean[]` up is an array.
+        let not_array =
+            self.b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, kind, BodyKind::Booleans as i64);
+        self.exit_if(not_array, at);
+        let n = self.b.ins().load(types::I32, self.flags, view, VIEW_LEN);
+        self.drop_slots(1);
+        self.push(K::Int, n);
+    }
+
+    /// The kind of the field that pool entry `index` names.
+    fn field_kind(&self, index: u16) -> Result<K, Unfit> {
+        let cp = &self.machine.pool.cp;
+        let Some(Constant::FieldRef { .. }) = cp.get(index) else {
+            return Err(Unfit::Refused);
+        };
+        let desc = cp.member_ref(index).map_err(|_| Unfit::Refused)?.descriptor;
+        desc.bytes()
+            .next()
+            .and_then(Kind::from_tag)
+            .and_then(K::of_kind)
+            .ok_or(Unfit::Refused)
+    }
+
+    /// The method call `insn` of method entry `index` calls, when nothing
+    /// is left to choose: a static method of a class that is initialized,
+    /// the method an `invokespecial` selected once, or a final or private
+    /// one. A call of another kind of the entry throws
+    /// `IncompatibleClassChangeError` on the interpreter's path.
+    fn known_target(&self, insn: Insn, index: u16) -> Option<MethodId> {
+        let Some(Resolved::Method(res)) = self.resolved(index) else {
+            return None;
+        };
+        match insn {
+            I::InvokeStatic(_) if res.is_static => {
+                let m = res.target(self.machine.methods);
+                let init = self.machine.state.classes.init.get(m.class.index());
+                (init == Some(&InitState::Done)).then_some(m.id)
+            }
+            I::InvokeSpecial(_) if !res.is_static => res.special.get().copied(),
+            I::InvokeVirtual(_) if !res.is_static && res.direct => Some(res.method),
+            _ => None,
+        }
+    }
+
+    /// Calls `method` for instruction `at`, through the `call` helper, as
+    /// [`Lower::call_helper`] calls `step`.
+    fn call_known(&mut self, method: MethodId, at: u32) {
+        self.spill();
+        self.store_budget();
+        let sig = self.known_sig();
+        let helper = self.b.ins().iconst(
+            self.ptr,
+            (enter::call as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+        let id = self.int(method.to_raw() as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.env, pc, top, id]);
+        let status = self.b.inst_results(call)[0];
+        self.after_helper(status);
+    }
+
+    /// A virtual or interface call at `at` of `args` slots, through the
+    /// site's cell: a receiver whose view is the one the site last called
+    /// on goes to that method through the `call` helper, any other to the
+    /// `call_site` helper, which picks the method and keeps it.
+    fn call_cached(&mut self, at: u32, args: usize) {
+        let site = self.next_site;
+        self.next_site += 1;
+        self.spill();
+        self.store_budget();
+        let len = self.stack.len();
+        let receiver = self.peek(len - args, K::Ref);
+        // Both helpers take the same instruction and stack.
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let sig = self.known_sig();
+        let look = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        let index = self.b.ins().iadd_imm_s(receiver, -1);
+        let count = self
+            .b
+            .ins()
+            .load(types::I32, self.flags, self.env, ENV_VIEWS_LEN);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, count);
+        self.b.ins().brif(inside, look, &[], slow, &[]);
+
+        self.b.switch_to_block(look);
+        let table = self.b.ins().load(self.ptr, self.flags, self.env, ENV_VIEWS);
+        let i = self.b.ins().uextend(self.ptr, index);
+        let offset = self.b.ins().imul_imm_u(i, i64::from(VIEW_BYTES));
+        let view = self.b.ins().iadd(table, offset);
+        let meta = self.b.ins().load(types::I32, self.flags, view, VIEW_META);
+        let key = self.b.ins().iadd_imm_s(meta, 1);
+        let cell = self
+            .b
+            .ins()
+            .iconst(self.ptr, (self.sites + 8 * site) as i64);
+        let cached = self.b.ins().load(types::I64, self.flags, cell, 0);
+        let high = self.b.ins().ushr_imm_u(cached, 32);
+        let want = self.b.ins().ireduce(types::I32, high);
+        let hit = self.b.ins().icmp(IntCC::Equal, want, key);
+        self.b.ins().brif(hit, fast, &[], slow, &[]);
+
+        for (block, helper) in [
+            (fast, (enter::call as *const ()).expose_provenance()),
+            (slow, (enter::call_site as *const ()).expose_provenance()),
+        ] {
+            self.b.switch_to_block(block);
+            let last = if block == fast {
+                self.b.ins().ireduce(types::I32, cached)
+            } else {
+                self.int(site as i32)
+            };
+            let f = self.b.ins().iconst(self.ptr, helper as i64);
+            let call = self
+                .b
+                .ins()
+                .call_indirect(sig, f, &[self.env, pc, top, last]);
+            let status = self.b.inst_results(call)[0];
+            self.leave_if(status, join);
+        }
+        self.b.switch_to_block(join);
+        self.reload_base();
+        self.reload_budget();
+        self.forget_views();
+    }
+
+    fn known_sig(&mut self) -> SigRef {
+        if let Some(s) = self.known {
+            return s;
+        }
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(self.ptr));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let s = self.b.import_signature(sig);
+        self.known = Some(s);
+        s
+    }
+
+    /// A call of method entry `index` at `at`, `static` or not: through
+    /// the interpreter's call path, with the arguments in the slots where
+    /// the callee's frame starts, and the result where its return leaves
+    /// it. A known target is called without being selected again.
+    fn invoke(&mut self, at: u32, insn: Insn, index: u16, receiver: bool) -> Result<(), Unfit> {
+        let cp = &self.machine.pool.cp;
+        let Some(Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. }) = cp.get(index)
+        else {
+            return Err(Unfit::Refused);
+        };
+        let desc = cp.member_ref(index).map_err(|_| Unfit::Refused)?.descriptor;
+        let (params, ret) = crate::descriptor::method_shape(desc).ok_or(Unfit::Refused)?;
+        let args = params + usize::from(receiver);
+        if args > self.stack.len() {
+            return Err(Unfit::Refused);
+        }
+        match self.known_target(insn, index) {
+            Some(method) => self.call_known(method, at),
+            None if matches!(insn, I::InvokeVirtual(_) | I::InvokeInterface(_)) => {
+                self.call_cached(at, args);
+            }
+            None => self.step(at),
+        }
+        self.drop_slots(args);
+        if let Some(k) = K::of_kind(ret) {
+            self.take(k, at);
+        }
+        Ok(())
+    }
+
+    /// `checkcast` and `instanceof` of class entry `index` at `at`. `null`
+    /// passes `checkcast` and is no instance. An object whose class is the
+    /// one named, resolved already, is decided here; any other goes
+    /// through the interpreter's path, which knows every class.
+    fn cast(&mut self, at: u32, index: u16, check: bool) {
+        let len = self.stack.len();
+        let obj = self.peek(len - 1, K::Ref);
+        let class = match self.resolved(index) {
+            Some(&Resolved::Class(c)) if c.0 < NO_CLASS => Some(c),
+            _ => None,
+        };
+        let done = self.b.create_block();
+        let slow = self.b.create_block();
+        let yes = self.b.create_block();
+        let no = self.b.create_block();
+        self.b.ins().brif(obj, slow, &[], no, &[]);
+        if let Some(c) = class {
+            // `slow` first checks the class from the view.
+            let decided = self.b.create_block();
+            self.b.switch_to_block(slow);
+            let index = self.b.ins().iadd_imm_s(obj, -1);
+            let table_len = self
+                .b
+                .ins()
+                .load(types::I32, self.flags, self.env, ENV_VIEWS_LEN);
+            let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, table_len);
+            let full = self.b.create_block();
+            self.b.ins().brif(inside, decided, &[], full, &[]);
+            self.b.switch_to_block(decided);
+            let table = self.b.ins().load(self.ptr, self.flags, self.env, ENV_VIEWS);
+            let i = self.b.ins().uextend(self.ptr, index);
+            let offset = self.b.ins().imul_imm_u(i, i64::from(VIEW_BYTES));
+            let addr = self.b.ins().iadd(table, offset);
+            let meta = self.b.ins().load(types::I32, self.flags, addr, VIEW_META);
+            let own = self.b.ins().ushr_imm_u(meta, i64::from(KIND_BITS));
+            let same = self.b.ins().icmp_imm_u(IntCC::Equal, own, i64::from(c.0));
+            self.b.ins().brif(same, yes, &[], full, &[]);
+            self.b.switch_to_block(full);
+        } else {
+            self.b.switch_to_block(slow);
+        }
+        // The interpreter's path decides, and throws for a failed cast.
+        let before = self.stack.clone();
+        self.step(at);
+        if !check {
+            // The answer goes to the variable of the slot the object was
+            // in, as on the other two paths.
+            self.drop_slots(1);
+            self.take(K::Int, at);
+            self.stack = before;
+        }
+        self.b.ins().jump(done, &[]);
+        let result = if check {
+            None
+        } else {
+            Some(self.var(self.stack_slot(len - 1), K::Int))
+        };
+        self.b.switch_to_block(yes);
+        if let Some(r) = result {
+            let one = self.int(1);
+            self.b.def_var(r, one);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(no);
+        if let Some(r) = result {
+            let zero = self.int(0);
+            self.b.def_var(r, zero);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        if !check {
+            self.drop_slots(1);
+            self.stack.push(Entry::Value(K::Int));
+        }
+    }
+
+    /// What pool entry `index` resolved to, if it has.
+    fn resolved(&self, index: u16) -> Option<&'a Resolved> {
+        self.machine.pool.cache.get(index as usize)?.get()
+    }
+
+    /// Reads value of kind `k` at `addr` with its tag checked; one of
+    /// another kind leaves for the interpreter at `at`.
+    fn read_value(&mut self, addr: Value, k: K, at: u32) -> Value {
+        let tag = self.b.ins().uload8(types::I32, self.flags, addr, 0);
+        let odd = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, tag, i64::from(k.tag()));
+        self.exit_if(odd, at);
+        self.b.ins().load(k.ty(), self.flags, addr, k.payload_at())
+    }
+
+    /// Writes value `v` of kind `k` at `addr`, with its tag.
+    fn write_value(&mut self, addr: Value, k: K, v: Value) {
+        let tag = self.b.ins().iconst(types::I8, i64::from(k.tag()));
+        self.b.ins().store(self.flags, tag, addr, 0);
+        self.b.ins().store(self.flags, v, addr, k.payload_at());
+    }
+
+    /// `getfield` and `putfield` of pool entry `index` at `at`. A field
+    /// already resolved compiles to the access through the object's view;
+    /// one not resolved yet goes through the interpreter's path.
+    fn field(&mut self, at: u32, index: u16, get: bool) -> Result<(), Unfit> {
+        let k = self.field_kind(index)?;
+        let Some(&Resolved::Field(FieldRes::Instance { slot, .. })) = self.resolved(index) else {
+            self.step(at);
+            if get {
+                self.drop_slots(1);
+                self.take(k, at);
+            } else {
+                self.drop_slots(k.slots() + 1);
+            }
+            return Ok(());
+        };
+        let len = self.stack.len();
+        let (obj, v) = if get {
+            (self.peek(len - 1, K::Ref), None)
+        } else {
+            let w = k.slots();
+            (self.peek(len - w - 1, K::Ref), Some(self.peek(len - w, k)))
+        };
+        let slot_index = self.int(slot as i32);
+        let (data, _) = self.checked_body(obj, BodyKind::Fields, slot_index, at);
+        let addr = self
+            .b
+            .ins()
+            .iadd_imm_s(data, i64::from(slot) * i64::from(SLOT_BYTES));
+        match v {
+            None => {
+                let v = self.read_value(addr, k, at);
+                self.drop_slots(1);
+                self.push(k, v);
+            }
+            Some(v) => {
+                self.write_value(addr, k, v);
+                self.drop_slots(k.slots() + 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// `getstatic` and `putstatic` of pool entry `index` at `at`. A static
+    /// of a class that is initialized compiles to the access in place;
+    /// any other goes through the interpreter's path, which initializes
+    /// the class.
+    fn static_field(&mut self, at: u32, index: u16, get: bool) -> Result<(), Unfit> {
+        let k = self.field_kind(index)?;
+        let ready = match self.resolved(index) {
+            Some(&Resolved::Field(FieldRes::Static { class, index, .. })) => {
+                (self.machine.state.classes.init.get(class.index()) == Some(&InitState::Done))
+                    .then_some(index)
+            }
+            _ => None,
+        };
+        let Some(static_index) = ready else {
+            self.step(at);
+            if get {
+                self.take(k, at);
+            } else {
+                self.drop_slots(k.slots());
+            }
+            return Ok(());
+        };
+        let len = self
+            .b
+            .ins()
+            .load(types::I32, self.flags, self.env, ENV_STATICS_LEN);
+        let past =
+            self.b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, len, i64::from(static_index));
+        self.exit_if(past, at);
+        let statics = self
+            .b
+            .ins()
+            .load(self.ptr, self.flags, self.env, ENV_STATICS);
+        let addr = self
+            .b
+            .ins()
+            .iadd_imm_s(statics, i64::from(static_index) * i64::from(SLOT_BYTES));
+        if get {
+            let v = self.read_value(addr, k, at);
+            self.push(k, v);
+        } else {
+            let v = self.pop(k);
+            self.write_value(addr, k, v);
+        }
+        Ok(())
     }
 
     fn reload_base(&mut self) {
@@ -777,6 +1524,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// start of the method or one of its loops, as `entry` says.
     fn prologue(&mut self, headers: &[u32]) -> Result<(), Unfit> {
         self.reload_base();
+        self.forget_views();
         let budget = self
             .b
             .ins()
@@ -1128,8 +1876,95 @@ impl<'a, 'b> Lower<'a, 'b> {
                 return Ok(false);
             }
 
-            // Fields, arrays, calls, allocation, casts, throws, monitors
-            // and constants of the pool: the interpreter runs them.
+            I::Iaload
+            | I::Laload
+            | I::Faload
+            | I::Daload
+            | I::Aaload
+            | I::Baload
+            | I::Caload
+            | I::Saload => {
+                let elem = Elem::of(insn).ok_or(Unfit::Refused)?;
+                self.array_load(elem, at);
+            }
+            I::Iastore
+            | I::Lastore
+            | I::Fastore
+            | I::Dastore
+            | I::Aastore
+            | I::Bastore
+            | I::Castore
+            | I::Sastore => {
+                let elem = Elem::of(insn).ok_or(Unfit::Refused)?;
+                self.array_store(elem, at);
+            }
+            I::ArrayLength => self.array_length(at),
+            I::GetField(i) => self.field(at, i, true)?,
+            I::PutField(i) => self.field(at, i, false)?,
+            I::GetStatic(i) => self.static_field(at, i, true)?,
+            I::PutStatic(i) => self.static_field(at, i, false)?,
+            I::InvokeStatic(i) => self.invoke(at, insn, i, false)?,
+            I::InvokeVirtual(i) | I::InvokeSpecial(i) | I::InvokeInterface(i) => {
+                self.invoke(at, insn, i, true)?;
+            }
+            I::LdcString(i) => match self.resolved(i) {
+                // An interned string lives as long as the machine.
+                Some(&Resolved::String(s)) => {
+                    let v = self.int(s.to_raw() as i32);
+                    self.push(K::Ref, v);
+                }
+                _ => {
+                    self.step(at);
+                    self.take(K::Ref, at);
+                }
+            },
+            I::LdcClass(_) | I::New(_) => {
+                self.step(at);
+                self.take(K::Ref, at);
+            }
+            I::NewArray(_) | I::ANewArray(_) => {
+                self.step(at);
+                self.drop_slots(1);
+                self.take(K::Ref, at);
+            }
+            I::MultiANewArray(_, dims) => {
+                if usize::from(dims) > self.stack.len() {
+                    return Err(Unfit::Refused);
+                }
+                self.step(at);
+                self.drop_slots(usize::from(dims));
+                self.take(K::Ref, at);
+            }
+            I::CheckCast(i) => self.cast(at, i, true),
+            I::InstanceOf(i) => self.cast(at, i, false),
+            I::MonitorEnter | I::MonitorExit => {
+                self.step(at);
+                self.drop_slots(1);
+            }
+            I::Athrow => {
+                // The helper always throws, and its status, THROWN or
+                // PANICKED, is the function's.
+                self.spill();
+                self.store_budget();
+                let sig = self.safepoint_sig();
+                let helper = self.b.ins().iconst(
+                    self.ptr,
+                    (enter::step as *const ()).expose_provenance() as i64,
+                );
+                let pc = self.int(at as i32);
+                let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+                let call = self
+                    .b
+                    .ins()
+                    .call_indirect(sig, helper, &[self.env, pc, top]);
+                let status = self.b.inst_results(call)[0];
+                let leave = self.leave();
+                self.b.ins().jump(leave, &[BlockArg::Value(status)]);
+                return Ok(false);
+            }
+
+            // What the type check refuses, `jsr`, `ret` and what FastEmu
+            // does not run: the interpreter takes it.
             _ => {
                 self.exit(at);
                 return Ok(false);

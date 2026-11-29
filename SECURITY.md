@@ -40,10 +40,11 @@ it as untrusted.
   not a crash, a hang or unbounded memory use.
 - **Compiled code.** FastEmu compiles the methods a game runs often to
   machine code. That code is made by FastEmu from the game's bytecode,
-  after a type check, and never comes from the game. It works on the
-  game's own frame alone and leaves every field, array, call and
-  allocation to the interpreter, so the promises above hold for it as
-  for the interpreter.
+  after a type check, and never comes from the game. It reads and writes
+  the game's own frame, and the game's objects only through a view of
+  each that it checks on every access. Calls, allocation, casts, throws
+  and monitors run the interpreter's own code. So the promises above
+  hold for it as for the interpreter.
 
 [Known limits](#known-limits) says where these promises stop.
 
@@ -271,11 +272,15 @@ section says is in scope.
 **Memory**
 
 - The heap counts memory the way a phone does. A game made of very many
-  tiny objects uses several times its heap limit in real memory, about
-  ten times in a test with many small timer tasks.
+  tiny objects uses several times its heap limit in real memory. An
+  object with no fields counts 8 bytes and takes 64 bytes of the host, 16
+  of them for the view compiled code reads the object through. So plain
+  objects take about eight times their heap, and a test with many small
+  timer tasks about 15 times. With `FASTEMU_JIT=0` the machine keeps no
+  views, and an object takes 48 bytes.
 - Each object a thread holds locked also takes an entry outside the heap,
   so a game that locks very many small objects at once uses more real
-  memory than the ten times above.
+  memory than the 15 times above.
 - `String.intern` keeps a second copy of each interned string, and a
   table entry for it, outside the heap: about the heap's size again for
   long strings, and more for very short ones.
@@ -402,14 +407,26 @@ section says is in scope.
 - Compiled code is as sound as Cranelift. A bug in Cranelift's code
   generator could make machine code that does what the game's bytecode
   does not, outside the checks the interpreter makes. FastEmu pins one
-  Cranelift release, runs Cranelift's verifier on every function, and
-  compiles only arithmetic, locals and branches, which reach no memory
-  but the game's own frame.
+  Cranelift release and runs Cranelift's verifier on every function.
+- Compiled code reaches a game's objects through the heap's views, and
+  checks before each field or element it reads or writes that the
+  handle names a live object, that its body is of the kind the
+  instruction needs, and that the index is inside it. A method that
+  passes the type check but holds a value of another kind than the
+  check proved, which would be a bug in the check, can give its game a
+  wrong value or another of its own objects, never a read or a write
+  outside them. A failed check runs the instruction in the interpreter,
+  which throws as it always does.
 - A method compiles on the game's thread with the VM lock held, so the
   game's threads wait for it: about half a millisecond for the bench's
   methods, more for one of many kilobytes of bytecode.
 - The process reserves 256 MiB of address space for compiled code, of
   which only the pages that hold code are memory.
+- Compiled code that calls compiled code recurses on the thread's own
+  stack. It is entered only with 128 KiB of that stack left, and a
+  thread that attaches is taken to have 256 KiB below where it entered;
+  with less, the interpreter runs the method, which takes no more stack
+  for its calls.
 
 **Class files and suites**
 
