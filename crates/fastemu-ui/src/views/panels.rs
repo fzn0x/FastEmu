@@ -15,7 +15,8 @@ use crate::assets::Icon;
 use crate::bindings::{KeyBindings, host_label};
 use crate::library::EntryId;
 use crate::settings::{
-    ENCODINGS, GameSettings, LayoutMode, PhoneReason, ThemeMode, profile_by_id, resolve_profile,
+    ENCODINGS, GameSettings, LayoutMode, PhoneReason, ScalingMode, ThemeMode, profile_by_id,
+    resolve_profile,
 };
 use crate::theme::Theme;
 
@@ -186,6 +187,31 @@ impl FastEmuView {
                     this.update_settings(cx, |s| s.layout = LayoutMode::Focus);
                 })),
             );
+        let scaling_choice = div()
+            .flex()
+            .gap(px(6.0))
+            .child(
+                chip(
+                    "scaling-fit-choice",
+                    "Fit",
+                    s.scaling == ScalingMode::Fit,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_settings(cx, |s| s.scaling = ScalingMode::Fit);
+                })),
+            )
+            .child(
+                chip(
+                    "scaling-sharp-choice",
+                    "Sharp",
+                    s.scaling == ScalingMode::Sharp,
+                    &theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_settings(cx, |s| s.scaling = ScalingMode::Sharp);
+                })),
+            );
         let default_profile = s.default_profile.clone();
         div()
             .flex()
@@ -197,6 +223,12 @@ impl FastEmuView {
                 "Layout",
                 Some("Grid sizes all games alike; focus enlarges one".into()),
                 layout_choice,
+                &theme,
+            ))
+            .child(setting_row(
+                "Screen size",
+                Some("Fit fills each tile; Sharp scales by whole steps only".into()),
+                scaling_choice,
                 &theme,
             ))
             .child(setting_row(
