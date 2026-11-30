@@ -112,7 +112,9 @@ fn run() {
         let job = {
             let mut jobs = JOBS.jobs.lock();
             loop {
-                if let Some(job) = jobs.pop_front() {
+                if !held()
+                    && let Some(job) = jobs.pop_front()
+                {
                     break job;
                 }
                 JOBS.ready.wait(&mut jobs);
@@ -146,4 +148,60 @@ fn compile(job: Box<Job>) {
         super::finish(&shared, &method, lowered);
     }));
     jit.waiting.fetch_sub(1, Ordering::Release);
+}
+
+#[cfg(not(test))]
+fn held() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) use hold::{Hold, held, queued};
+
+#[cfg(test)]
+mod hold {
+    //! A test holds the compile thread so that jobs wait in the queue.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::JOBS;
+
+    /// Tests holding the thread now.
+    static HOLDS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn held() -> bool {
+        HOLDS.load(Ordering::Relaxed) > 0
+    }
+
+    /// While it lives, the compile thread takes no job.
+    pub(crate) struct Hold(());
+
+    impl Hold {
+        pub(crate) fn new() -> Hold {
+            let _jobs = JOBS.jobs.lock();
+            HOLDS.fetch_add(1, Ordering::Relaxed);
+            Hold(())
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let jobs = JOBS.jobs.lock();
+            HOLDS.fetch_sub(1, Ordering::Relaxed);
+            drop(jobs);
+            JOBS.ready.notify_all();
+        }
+    }
+
+    /// The jobs in the queue whose machine is `machine`, or that of a
+    /// freed machine for none.
+    pub(crate) fn queued(machine: Option<&crate::Vm>) -> usize {
+        let jobs = JOBS.jobs.lock();
+        jobs.iter()
+            .filter(|job| match machine {
+                Some(vm) => std::ptr::eq(job.machine.as_ptr(), &raw const *vm.shared),
+                None => job.machine.strong_count() == 0,
+            })
+            .count()
+    }
 }
