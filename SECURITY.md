@@ -490,3 +490,28 @@ section says is in scope.
   `fastemu.open` extra, for testing with adb. Release builds ignore it.
 - A log record printed to the terminal stays on one line. Its line
   breaks show as `\n`.
+
+## Fuzzing
+
+The readers of the files a game brings are fuzzed. Each target in
+[`fuzz/`](fuzz/) feeds one reader bytes that libFuzzer makes up, and
+checks the limits above where that is cheap. The targets are built with
+overflow checks, and any panic fails one, even a panic FastEmu would
+catch.
+
+| Target | What it reads | What it checks besides a crash |
+| --- | --- | --- |
+| `class_file` | A class file: the parser, then the decoder and the type check of each method with code | every such method is checked; modified UTF-8 reads back the same |
+| `jar` | A JAR: the ZIP index, the manifest, the MIDlets, the search for MIDlet classes, the icon, and its entries read as class files and resources | names, description and icon within their limits; every MIDlet class a name the loader takes |
+| `jad` | A JAD or a manifest, and the places its `MIDlet-Jar-URL` may name | at most 4096 attributes, no key twice, no place outside the JAD's folder |
+| `image` | A PNG, JPEG, GIF or BMP file: the size its header declares, then the decode, unless the largest heap could not hold that size and the app would refuse it first | at most 16384 pixels a side and 2^25 in all; the image decoded is the size declared, which the heap is asked for |
+| `sound` | A WAV, MIDI, AMR or MP3 file, a tone sequence or a Nokia ringing tone, with its format given or found from the data; the player starts, plays, seeks and plays again | the group's sound within its 32 MiB; every sample a number |
+| `record_store` | A record store file, and the name of a store file | what a damaged file reads as saves and reads back the same |
+
+CI runs each target for a minute on every change, from the small files
+in `fuzz/seeds/`, on Linux with nightly Rust. A crash, an input that
+takes more than 10 seconds or one that takes more than 2 GiB of memory
+fails the run, and the run keeps the input. A crash a target finds
+becomes a test of the crate that has the reader, next to its fix.
+[Building from source](docs/building.md#fuzzing) has the commands to run
+the targets yourself.

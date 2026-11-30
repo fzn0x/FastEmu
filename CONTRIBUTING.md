@@ -64,6 +64,7 @@ cargo run -p fastemu
 | `crates/fastemu-android` | The Android app's Rust side |
 | `crates/gpui_android` | GPUI's Android backend, a trimmed copy of the Zed Android port's |
 | `tools/xtask` | Repository tasks, run as `cargo xtask` |
+| `fuzz/` | The fuzz targets and their seeds, a workspace of their own |
 | `android/` | The Android app's Gradle project |
 | `site/` | The website: the landing page, and the guides in `docs/` |
 | `docs/` | The guides, the architecture notes and the API inventory |
@@ -154,6 +155,12 @@ games expect:
   touches the screen from a script, and saves a screenshot or every frame.
   [docs/getting-started.md](docs/getting-started.md#run-without-a-window)
   has its options.
+- **The fuzz targets** in `fuzz/` feed the readers of class files, JARs,
+  JADs, images, sounds and record stores with bytes that libFuzzer makes
+  up, and CI runs each for a minute. They need nightly Rust and
+  cargo-fuzz; [docs/building.md](docs/building.md#fuzzing) has the
+  commands, and [SECURITY.md](SECURITY.md#fuzzing) what each checks. A
+  crash one finds goes in as a test of the crate that has the reader.
 
 Two more tasks serve the releases: `cargo xtask icons` renders
 `assets/icon.svg` into `packaging/icons` and the Android launcher icons,
