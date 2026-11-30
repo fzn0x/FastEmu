@@ -9,6 +9,10 @@
 //! pixel is the same square, as with the nearest filter; between whole
 //! factors no column comes out wider than its neighbours. So a resize, a
 //! layout change or the Fit and Sharp choice uploads nothing new.
+//!
+//! An upload makes no buffer of its own in any renderer. Where GPUI draws
+//! with wgpu, the frame's pixels go into staging memory the renderer
+//! reuses, and the frame's own commands copy them into the atlas.
 
 use std::cell::RefCell;
 use std::rc::Rc;
