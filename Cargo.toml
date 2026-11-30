@@ -26,7 +26,9 @@ homepage = "https://fastemu.functionx.dev"
 fastemu-audio = { path = "crates/fastemu-audio" }
 fastemu-core = { path = "crates/fastemu-core" }
 fastemu-gfx = { path = "crates/fastemu-gfx" }
-fastemu-jvm = { path = "crates/fastemu-jvm" }
+# Its `jit` feature comes on through fastemu-midp, for every crate that
+# runs games, and stays off for the fuzz targets, which compile nothing.
+fastemu-jvm = { path = "crates/fastemu-jvm", default-features = false }
 fastemu-midp = { path = "crates/fastemu-midp" }
 fastemu-ui = { path = "crates/fastemu-ui" }
 

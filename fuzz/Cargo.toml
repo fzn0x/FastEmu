@@ -15,8 +15,10 @@ cargo-fuzz = true
 [dependencies]
 fastemu-audio = { path = "../crates/fastemu-audio" }
 fastemu-gfx = { path = "../crates/fastemu-gfx" }
-fastemu-jvm = { path = "../crates/fastemu-jvm" }
-fastemu-midp = { path = "../crates/fastemu-midp" }
+# Without the compiler of hot methods, which no reader uses: Cranelift
+# would take most of the build.
+fastemu-jvm = { path = "../crates/fastemu-jvm", default-features = false }
+fastemu-midp = { path = "../crates/fastemu-midp", default-features = false }
 libfuzzer-sys = "0.4.13"
 
 [workspace]

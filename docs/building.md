@@ -32,9 +32,11 @@ CI and the release builds use the same release.
 `fastemu-jvm` has one feature, `jit`, on by default: the compiler of hot
 methods, built on Cranelift. `cargo test -p fastemu-jvm
 --no-default-features` builds and tests the virtual machine with the
-interpreter alone. What the compiler costs a release build on Windows, on
-the development machine, built clean with `cargo build --release -p
-fastemu -p xtask`:
+interpreter alone. `fastemu-midp` passes it on as its own `jit` feature,
+on by default too, so the apps and the tools have it, and the fuzz
+targets leave it off. What the compiler costs a release build on
+Windows, on the development machine, built clean with `cargo build
+--release -p fastemu -p xtask`:
 
 | | With `jit` | Without |
 | --- | ---: | ---: |
