@@ -234,12 +234,18 @@ VM lock) and one wait queue, which works as a condition variable
   `Ctx::wait_until`, `Ctx::sleep`, `Ctx::wait_posted`.
 - Deadlines are precise to about a millisecond on every platform, so a
   game loop that sleeps 10 ms a frame gets its frame rate. Each waiting
-  thread waits on a signal of its own: on Windows an event and a
-  high-resolution waitable timer, since condition variables there time
-  out on the 15.6 ms system tick (a 10 ms sleep took 16 ms); elsewhere a
-  mutex and condition variable, whose timeouts are already precise.
-  Nothing spins, and a notify, an interrupt or a stop still wakes a
-  waiter at once.
+  thread waits on a signal of its own. On Linux and Android it is a
+  futex, whose timed wait takes the deadline as a time of the monotonic
+  clock (`FUTEX_WAIT_BITSET`, as Rust's `std` waits), and the kernel says
+  when it passed, so the wait reads no clock: a `Thread.sleep` that runs
+  its time reads the clock once, to set its deadline. A condition
+  variable's timed wait read it twice more, and on the Android emulator
+  each read is a call into the kernel. On Windows the signal is an event
+  and a high-resolution waitable timer, since condition variables there
+  time out on the 15.6 ms system tick (a 10 ms sleep took 16 ms);
+  elsewhere a mutex and condition variable, whose timeouts are already
+  precise. Nothing spins, and a notify, an interrupt or a stop still
+  wakes a waiter at once.
 - `Ctx::without_lock(f)` runs `f` with the lock released, for slow work
   that does not touch the VM: file and network I/O, image decoding.
 - `Ctx::wait_without_lock(f)` does the same for a wait on something
