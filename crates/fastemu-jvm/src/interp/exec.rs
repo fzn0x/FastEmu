@@ -206,6 +206,17 @@ fn instance_field(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<(usize
     }
 }
 
+/// What `new` of `class` checks the heap for before it makes the object:
+/// its bytes, or `None` when `class` has no instances (abstract, an
+/// interface or an array), and `new` throws `InstantiationError`.
+/// Compiled code decides with it which `new` it makes in place.
+pub(crate) fn instance_bytes(class: &crate::class::Class) -> Option<usize> {
+    if class.is_abstract() || class.is_interface() || class.is_array() {
+        return None;
+    }
+    Some(16 + class.template.len() * 8)
+}
+
 /// `new`: resolves and initializes the class, and allocates the object.
 #[inline(never)]
 pub(crate) fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result<ObjRef, Fault> {
@@ -214,11 +225,10 @@ pub(crate) fn new_object(ctx: &mut Ctx<'_>, pool: &RtPool, index: u16) -> Result
         initialize(ctx, cid)?;
     }
     let class = ctx.state.classes.get(cid);
-    if class.is_abstract() || class.is_interface() || class.is_array() {
+    let Some(bytes) = instance_bytes(class) else {
         let name = class.name.replace('/', ".");
         return Err(Fault::Error("java/lang/InstantiationError", name));
-    }
-    let bytes = 16 + class.template.len() * 8;
+    };
     if ctx.state.heap.gc_requested() || ctx.state.heap.would_exceed(bytes) {
         gc_for(ctx, bytes)?;
     }

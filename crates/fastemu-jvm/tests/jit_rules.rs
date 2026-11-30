@@ -4,8 +4,10 @@
 //! ends a compiled recursion in `StackOverflowError` at the same depth,
 //! exceptions have the same stack traces, a native's panic ends only its
 //! machine, a deep compiled recursion takes no more of a thread's own
-//! stack than it has, `OutOfMemoryError` comes at the same allocation, and
-//! past the machine's limit of code methods stay interpreted.
+//! stack than it has, `OutOfMemoryError` comes at the same allocation of
+//! every kind of object with the same counts, the collections a compiled
+//! allocation loop runs free and keep what the interpreter's do, and past
+//! the machine's limit of code methods stay interpreted.
 //!
 //! The methods are in `tests/jit_rules_java/Rules.java`, compiled with
 //! `javac --release 8`. The JDK comes from `JAVA_HOME` or the `PATH`.
@@ -19,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use fastemu_core::{LogLevel, LogLine};
 use fastemu_jvm::{
-    Ctx, DirSource, JitConfig, JitMode, NativeClass, Throw, Value, Vm, VmConfig, VmLimits,
+    Ctx, DirSource, HeapStats, JitConfig, JitMode, NativeClass, Throw, Value, Vm, VmConfig,
+    VmLimits,
 };
 
 /// The JDK tool `name`, from `JAVA_HOME` first, then the `PATH`.
@@ -395,6 +398,83 @@ fn out_of_memory_comes_at_the_same_allocation_in_a_compiled_loop() {
     assert!(matches!(first, Ok(Value::Int(n)) if *n > 8192), "{first:?}");
     for (mode, count) in &counts {
         assert_eq!(count, first, "{mode:?}");
+    }
+}
+
+/// What a heap has counted: the bytes it holds, its objects, its
+/// collections and the objects they freed. The views of compiled code
+/// are left out, since an interpreted machine keeps none.
+fn counted(heap: HeapStats) -> [u64; 4] {
+    [
+        heap.used_bytes as u64,
+        heap.live_objects as u64,
+        heap.collections,
+        heap.freed_objects,
+    ]
+}
+
+#[test]
+fn out_of_memory_comes_at_the_same_allocation_of_every_kind_of_object() {
+    let Some(classes) = compiled("fill kinds") else {
+        return;
+    };
+    // Plain objects, buffers, the eight primitive arrays, `String[]` and
+    // `Rules[][]`, as `fillWith` numbers them. A machine for each, so the
+    // hot mode compiles the loop once its allocations have run and their
+    // classes are resolved, and makes them in compiled code.
+    for kind in 0..12 {
+        let mut runs = Vec::new();
+        for jit in MODES {
+            let (vm, _) = machine(classes, jit, 1 << 20, VmLimits::default());
+            let mut run = Vec::new();
+            // Enough passes that the hot loop is entered compiled.
+            for _ in 0..3 {
+                let got = call(&vm, "fillWith", "(I)I", vec![Value::Int(kind)]);
+                run.push((got, counted(vm.heap_stats())));
+            }
+            let stats = vm.jit_stats();
+            if stats.mode != JitMode::Off {
+                assert!(stats.compiled >= 1, "{kind}: {stats:?}");
+                assert_eq!((stats.refused, stats.failed), (0, 0), "{stats:?}");
+            }
+            runs.push((jit.mode, run));
+        }
+        let (_, want) = &runs[0];
+        let first = &want[0].0;
+        assert!(
+            matches!(first, Ok(Value::Int(n)) if *n > 4096),
+            "{kind}: {first:?}"
+        );
+        for (mode, run) in &runs {
+            assert_eq!(run, want, "{kind}, {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn the_collections_a_compiled_allocation_loop_runs_free_and_keep_what_the_interpreters_do() {
+    let Some(classes) = compiled("churn") else {
+        return;
+    };
+    let mut runs = Vec::new();
+    for jit in MODES {
+        let (vm, _) = machine(classes, jit, 1 << 20, VmLimits::default());
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            let got = call(&vm, "churn", "(I)I", vec![Value::Int(200_000)]);
+            run.push((got, counted(vm.heap_stats())));
+        }
+        runs.push((jit.mode, run));
+    }
+    let (_, want) = &runs[0];
+    // Half of the 200000 objects' fields, the one array in a hundred
+    // kept, and the weakly held array freed.
+    let kept: i32 = (0..2000).map(|k| k * 100).sum();
+    assert_eq!(want[0].0, Ok(Value::Int((100_000 + kept) * 10 + 1)));
+    // 8 MB made on a heap of 1 MiB: a collection every megabyte or so.
+    assert!(want[0].1[2] >= 6, "{:?}", want[0]);
+    for (mode, run) in &runs {
+        assert_eq!(run, want, "{mode:?}");
     }
 }
 
