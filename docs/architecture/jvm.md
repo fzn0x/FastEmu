@@ -1557,54 +1557,68 @@ settings once.
 
 **Speed.** The kernels of `tests/kernels.rs`, warm milliseconds a
 repetition on the development machine, the median of three runs of one
-release build alternating, with `FASTEMU_JIT=0` and with the default:
+release build alternating, with `FASTEMU_JIT=0` and with the default,
+each pinned to one logical processor at high priority. The last column
+is v0.2.0's compiled code, built and run the same way, its runs between
+these:
 
-| Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted |
-| --- | ---: | ---: | ---: |
-| `cpu.int` | 252.00 | 14.55 | 0.058 |
-| `cpu.call` | 90.09 | 59.49 | 0.66 |
-| `cpu.sieve` | 110.29 | 11.33 | 0.10 |
-| `cpu.sort` | 122.14 | 18.94 | 0.16 |
-| `cpu.actors` | 145.84 | 65.25 | 0.45 |
-| `cpu.long` | 150.03 | 6.95 | 0.046 |
-| `cpu.float` | 173.92 | 9.23 | 0.053 |
-| `cpu.string` | 110.50 | 100.76 | 0.91 |
-| `cpu.collections` | 121.77 | 110.69 | 0.91 |
-| `mem.small` | 164.62 | 144.86 | 0.88 |
-| `mem.arrays` | 30.27 | 28.01 | 0.93 |
-| `mem.gc` | 2.47 | 2.31 | 0.94 |
+| Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted | v0.2.0 compiled, ms |
+| --- | ---: | ---: | ---: | ---: |
+| `cpu.int` | 280.21 | 14.64 | 0.052 | 14.40 |
+| `cpu.call` | 96.57 | 17.90 | 0.19 | 62.10 |
+| `cpu.sieve` | 121.98 | 12.14 | 0.10 | 11.95 |
+| `cpu.sort` | 136.05 | 14.07 | 0.10 | 19.79 |
+| `cpu.actors` | 160.71 | 15.59 | 0.097 | 65.12 |
+| `cpu.long` | 155.88 | 6.93 | 0.044 | 6.88 |
+| `cpu.float` | 191.45 | 9.32 | 0.049 | 9.31 |
+| `cpu.string` | 120.13 | 107.25 | 0.89 | 102.67 |
+| `cpu.collections` | 133.94 | 115.24 | 0.86 | 112.78 |
+| `mem.small` | 183.82 | 121.16 | 0.66 | 147.56 |
+| `mem.arrays` | 43.71 | 38.34 | 0.88 | 29.64 |
+| `mem.gc` | 2.96 | 2.73 | 0.92 | 2.57 |
 
 `cpu.int`, `cpu.long` and `cpu.float` are loops of arithmetic on locals.
 Their loop compiles in its first repetition and is entered from the
-interpreter, and they run 17, 22 and 19 times faster. `cpu.sieve` and
+interpreter, and they run 19, 22 and 21 times faster. `cpu.sieve` and
 `cpu.sort` are loops over an array, which compiled code reads and
-writes in place with only the index checked, and run 9.7 and 6.4 times
-faster. `cpu.actors` reads fields and calls small methods, 2.2 times
-faster, and `cpu.call`'s recursion, 1.5 times.
+writes in place with only the index checked, and run 10 times faster;
+the heap sort's calls of `down`, which sifts an element down, go
+direct.
+
+`cpu.call` and `cpu.actors` are calls. Direct calls made them 3.5 and
+4.2 times faster than v0.2.0's compiled code, which called every method
+through the helper: `cpu.call`'s 2.67 million calls of `fib` take 6.7
+ns each, against 23, and `cpu.actors`' million calls of `update`, whose
+two classes of receivers alternate at one site, and half a million of
+`super.update` take 10 ns each with their field work, against 43. Both
+are still well behind HotSpot, which inlines small methods into their
+callers; inlining comes next.
 
 The kernels that gain least spend their time in code that is the same
 Rust code compiled or not. `cpu.string` and `cpu.collections` call
 library natives, `StringBuffer`, `Hashtable` and `Vector`, on every
-pass, and run a tenth faster: compiled code saves the interpreter's
-instructions between the calls and the selection of each method, but
-the natives themselves do the same work. `mem.small`, `mem.arrays` and
-`mem.gc` allocate and collect, and gained 6 to 12 percent with their
-allocation still run by `step`. With the allocation helpers (#130),
-against a build of v0.2.0, three runs each alternating, pinned to one
-logical processor, `mem.small` takes 129 to 135 ms a repetition, the
-median of two sets, against 148 to 154, 13 percent less, and
-`mem.arrays` 26.4 to 28.6 against 27.3 to 31.1, 3 to 8 percent less.
-What is left is the host's allocation and the sweep's freeing of each
-body, and in `mem.small` the call of the constructor. Every call still
-pushes a frame, which is most of what is left of `cpu.call`. Calling
-natives without a frame and fast paths for the library's own classes
-are for after this.
+pass, and gain less from compiling than the other kernels: compiled
+code saves the interpreter's instructions between the calls and the
+selection of each method, but the natives themselves do the same work.
+`mem.small`, `mem.arrays` and `mem.gc` allocate and collect. With the
+allocation helpers (#130), against a build of v0.2.0, three runs each
+alternating, pinned to one logical processor, `mem.small` takes 129 to
+135 ms a repetition, the median of two sets, against 148 to 154, 13
+percent less, and `mem.arrays` 26.4 to 28.6 against 27.3 to 31.1, 3 to 8
+percent less. `mem.small`'s constructors are direct calls now (#128),
+and their `Object.<init>` only a count, which on its own took a sixth
+off its time. What is left is the host's allocation and the sweep's
+freeing of each body. Calling natives without a frame is for after this.
 
-The two columns come from one build, so the layout noise of [Where the
-time goes](#where-the-time-goes) is the same on both sides; the
-interpreted column moves by up to 15 percent from build to build. Every
-method of the kernels that runs compiles, 21 of them, and none leaves
-compiled code at any instruction.
+The memory kernels move with the machine's load more than the others:
+in six runs of `mem.arrays` alone the same two builds read 36.81 ms
+against v0.2.0's 48.92. The two columns of this build come from one
+build, so the layout noise of [Where the time goes](#where-the-time-goes)
+is the same on both sides; the interpreted column moves by up to 15
+percent from build to build. Against v0.2.0's it read from 7 percent
+less to 13 percent more in builds aligned to 64 bytes on both sides.
+Every method of the kernels that runs compiles, and none leaves compiled
+code at any instruction.
 
 ## Where the time goes
 
