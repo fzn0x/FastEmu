@@ -528,7 +528,8 @@ pub(crate) fn select<'vm>(
 /// Runs invoke instruction `insn` of frame `fi`, whose operand stack ends
 /// at `sp`: picks the method with [`select`] and calls it with [`call`].
 /// A method that pushes no frame, a native or an empty one, has run when
-/// this returns, and [`after_native`] has made the check after it.
+/// this returns, and [`after_native`] has made the check after it; so has
+/// a compiled method, with no check after it, as after a bytecode return.
 /// Returns whether a callee frame was pushed.
 ///
 /// The frame is written back and the call counted in the thread's budget
@@ -543,11 +544,45 @@ pub(crate) fn invoke(
     sp: &mut usize,
 ) -> Result<bool, Fault> {
     let target = select(ctx, pool, insn, *sp)?;
-    let pushed = call(ctx, fi, target, sp)?;
-    if !pushed {
-        after_native(ctx, fi, *sp)?;
+    let called = call(ctx, fi, target, sp)?;
+    checked(ctx, fi, called, *sp)
+}
+
+/// How [`call`] ran its method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Called {
+    /// It pushed the callee's frame, which the caller runs.
+    Pushed,
+    /// A native or an empty method ran, with its result on the stack; the
+    /// check after a native comes next.
+    Ran,
+    /// The method's compiled code ran it and it returned, with its result
+    /// on the stack, as a bytecode return leaves it: no check comes next,
+    /// as none comes after a return in the interpreter. A build without
+    /// the compiler has no compiled methods.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    Returned,
+}
+
+/// What follows [`call`] of a method that `called` says how it ran, in
+/// frame `fi` whose operand stack now ends at `sp`: the check after a
+/// native or an empty method, and none after a compiled method that
+/// returned. Returns whether a callee frame was pushed.
+#[inline]
+pub(crate) fn checked(
+    ctx: &mut Ctx<'_>,
+    fi: usize,
+    called: Called,
+    sp: usize,
+) -> Result<bool, Fault> {
+    match called {
+        Called::Pushed => Ok(true),
+        Called::Ran => {
+            after_native(ctx, fi, sp)?;
+            Ok(false)
+        }
+        Called::Returned => Ok(false),
     }
-    Ok(pushed)
 }
 
 /// The check after a native or an empty method returned into frame `fi`,
@@ -565,14 +600,14 @@ pub(crate) fn after_native(ctx: &mut Ctx<'_>, fi: usize, sp: usize) -> JResult<(
 }
 
 /// Calls `m` with its arguments on top of frame `fi`'s operand stack.
-/// Returns whether a callee frame was pushed; for natives, runs them and
-/// leaves the result on the stack.
+/// Says whether a callee frame was pushed, or the method ran: natives and
+/// compiled methods leave their result on the stack.
 pub(crate) fn call(
     ctx: &mut Ctx<'_>,
     fi: usize,
     m: &Method,
     sp: &mut usize,
-) -> Result<bool, Fault> {
+) -> Result<Called, Fault> {
     // The stack walk counted these arguments, so this holds for code that
     // passed it. A release build would wrap on a bug and run far off the
     // frame.
@@ -598,15 +633,15 @@ pub(crate) fn call(
             if let Some(code) = m.jit.compiled() {
                 return jit::call(ctx, m, code, new_bp, sp);
             }
-            Ok(true)
+            Ok(Called::Pushed)
         }
         // It cannot throw, allocate, wait or look at the frames, so no
         // frame is pushed for it. The call itself counted in the budget.
         MethodBody::Empty => {
             *sp = new_bp;
-            Ok(false)
+            Ok(Called::Ran)
         }
-        _ => call_native(ctx, m, new_bp, sp).map(|()| false),
+        _ => call_native(ctx, m, new_bp, sp).map(|()| Called::Ran),
     }
 }
 

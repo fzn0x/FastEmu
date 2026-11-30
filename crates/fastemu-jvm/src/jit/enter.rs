@@ -682,12 +682,7 @@ fn site_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, site: usize) -> Result<(), Faul
             kept = Some((cell, key));
         }
     }
-    let called = exec::call(ctx, fi, target, &mut sp).and_then(|pushed| {
-        if !pushed {
-            exec::after_native(ctx, fi, sp)?;
-        }
-        Ok(pushed)
-    });
+    let called = exec::call(ctx, fi, target, &mut sp).and_then(|c| exec::checked(ctx, fi, c, sp));
     if let Some((cell, key)) = kept {
         keep(ctx, cell, key, target);
     }
@@ -725,12 +720,7 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) ->
     if let Some((c, key)) = kept {
         keep(ctx, c, key, m);
     }
-    let called = exec::call(ctx, fi, m, &mut sp).and_then(|pushed| {
-        if !pushed {
-            exec::after_native(ctx, fi, sp)?;
-        }
-        Ok(pushed)
-    });
+    let called = exec::call(ctx, fi, m, &mut sp).and_then(|c| exec::checked(ctx, fi, c, sp));
     if let Some((c, key)) = kept {
         keep(ctx, c, key, m);
     }
