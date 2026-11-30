@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::class::Method;
 use crate::ctx::{Ctx, JResult};
 use crate::interp::Fault;
+use crate::interp::exec::Called;
 use crate::value::Value;
 #[cfg(feature = "jit")]
 use crate::vm::VmShared;
@@ -589,11 +590,12 @@ fn has_slots(ctx: &mut Ctx<'_>, code: &Compiled, bp: usize) -> bool {
 
 /// The last step of the interpreter's call of `m`, which has compiled
 /// code `code`, once its frame is pushed with its arguments from
-/// `new_bp`: runs the code. Answers as the call does: `Ok(false)` when
-/// the method returned, with its result on the caller's stack and `sp`
-/// past it, as for a native; `Ok(true)` when the interpreter goes on in
-/// its frame, because the code left it or the thread has not the stack
-/// or the slots to run it; an error with the frame still on top.
+/// `new_bp`: runs the code. Answers as the call does:
+/// [`Called::Returned`] when the method returned, with its result on the
+/// caller's stack and `sp` past it, as a bytecode return leaves it;
+/// [`Called::Pushed`] when the interpreter goes on in its frame, because
+/// the code left it or the thread has not the stack or the slots to run
+/// it; an error with the frame still on top.
 #[cfg(feature = "jit")]
 pub(crate) fn call(
     ctx: &mut Ctx<'_>,
@@ -601,9 +603,9 @@ pub(crate) fn call(
     code: &Compiled,
     new_bp: usize,
     sp: &mut usize,
-) -> Result<bool, Fault> {
+) -> Result<Called, Fault> {
     if !has_room(ctx) || !has_slots(ctx, code, new_bp) {
-        return Ok(true);
+        return Ok(Called::Pushed);
     }
     match enter::run(ctx, code, 0) {
         Ok(Outcome::Returned) => {
@@ -614,16 +616,14 @@ pub(crate) fn call(
                 let _ = ctx.monitor_exit(obj);
             }
             *sp = new_bp + m.ret.slots();
-            // The call answers as a native's does, and the check after it
-            // runs a safepoint. The heap is not judged there, as it is not
-            // after an interpreted method returns: what the method made,
-            // its allocations judged it already.
-            ctx.baseline = ctx.state.heap.used();
-            Ok(false)
+            // As after a bytecode return, nothing more runs: a collection
+            // the method's last allocation asked for runs at the next
+            // allocation or safepoint, where the interpreter runs it.
+            Ok(Called::Returned)
         }
         Ok(Outcome::Exited) => {
             ctx.shared.jit.count_exit();
-            Ok(true)
+            Ok(Called::Pushed)
         }
         // The callee's frame is still on top, and took its arguments off
         // the caller's stack as a pushed frame does: a handler of the
@@ -643,7 +643,7 @@ pub(crate) fn call(
     code: &Compiled,
     _new_bp: usize,
     _sp: &mut usize,
-) -> Result<bool, Fault> {
+) -> Result<Called, Fault> {
     match *code {}
 }
 

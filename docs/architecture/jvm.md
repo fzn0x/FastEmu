@@ -1572,7 +1572,11 @@ code shares with the machine.
 Calls reach compiled code in three places: the interpreter's call, once
 it has pushed the callee's frame and taken its monitor; `Ctx::invoke`,
 for natives that call Java; and a direct call from compiled code. A
-method that returns answers the call as a native does, and one that
+method that returns leaves its result where a bytecode return leaves
+it, and nothing more runs after it, as after a return in the
+interpreter: the check that follows a native, which runs a collection
+the heap asked for, does not, so the collection runs at the next
+allocation or safepoint, where the interpreter runs it. A method that
 exits leaves its frame for the interpreter to run.
 
 **Loops and safepoints.** A backward branch in compiled code takes one
