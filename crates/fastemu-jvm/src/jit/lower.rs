@@ -78,15 +78,18 @@ const SLOT_BYTES: i32 = 16;
 const NARROW_AT: i32 = 4;
 const WIDE_AT: i32 = 8;
 
-/// What the translation gives.
-pub(crate) struct Lowered {
-    /// The machine code of the function.
-    pub(crate) code: Vec<u8>,
+/// What the translation gives: the function in Cranelift's IR, which
+/// [`Built::codegen`] turns into machine code, and what running that code
+/// needs. It holds nothing of the machine: the IR's constants are what it
+/// read there, and the addresses of the call sites' cells, which it owns.
+pub(crate) struct Built {
+    func: Function,
     /// The loop headers the function can be entered at, as instruction
     /// indices, increasing.
     pub(crate) headers: Vec<u32>,
     /// The cells of the function's call sites, whose addresses the code
-    /// holds.
+    /// holds. The memory is a box of its own, so the addresses hold while
+    /// it moves.
     pub(crate) sites: Box<[Cell]>,
     /// The call sites whose target had compiled code when the method
     /// compiled, which the code calls directly.
@@ -96,6 +99,21 @@ pub(crate) struct Lowered {
     pub(crate) slots: u32,
     /// The methods the code inlines, a copy at each call site.
     pub(crate) inlined: u64,
+    /// The method's `max_locals` and `max_stack`.
+    pub(crate) frame: (u16, u16),
+}
+
+/// A method's machine code and what running it needs, as [`Built`] has
+/// them.
+pub(crate) struct Lowered {
+    /// The machine code of the function.
+    pub(crate) code: Vec<u8>,
+    pub(crate) headers: Vec<u32>,
+    pub(crate) sites: Box<[Cell]>,
+    pub(crate) direct: u64,
+    pub(crate) slots: u32,
+    pub(crate) inlined: u64,
+    pub(crate) frame: (u16, u16),
 }
 
 /// Why a method did not compile.
@@ -324,14 +342,15 @@ pub(crate) struct Machine<'a> {
     pub(crate) methods: &'a MethodArena,
 }
 
-/// Translates `code`, whose kinds `kinds` the type check proved, and
-/// compiles it for `isa`.
-pub(crate) fn lower(
+/// Translates `code`, whose kinds `kinds` the type check proved, to
+/// Cranelift's IR for `isa`. This is the part of a compile that reads the
+/// machine, so it runs with the VM lock held.
+pub(crate) fn build(
     isa: &dyn TargetIsa,
     code: &Code,
     kinds: &Kinds,
     machine: &Machine<'_>,
-) -> Result<Lowered, Unfit> {
+) -> Result<Built, Unfit> {
     let headers = headers(code)?;
     let mut sig = Signature::new(isa.default_call_conv());
     sig.params.push(AbiParam::new(isa.pointer_type()));
@@ -365,22 +384,39 @@ pub(crate) fn lower(
     lower.b.seal_all_blocks();
     lower.b.finalize(isa.frontend_config());
     let (direct, slots, inlined) = (lower.direct, lower.slots, lower.inlined);
-
-    let mut ctx = Context::for_function(func);
-    let compiled = ctx
-        .compile(isa, &mut ControlPlane::default())
-        .map_err(|e| Unfit::Failed(format!("{:?}", e.inner)))?;
-    if !compiled.buffer.relocs().is_empty() {
-        return Err(Unfit::Failed("the code needs linking".to_owned()));
-    }
-    Ok(Lowered {
-        code: compiled.code_buffer().to_vec(),
+    Ok(Built {
+        func,
         headers,
         sites,
         direct,
         slots,
         inlined,
+        frame: (code.max_locals, code.max_stack),
     })
+}
+
+impl Built {
+    /// Compiles the function for `isa`: Cranelift's own work, nine tenths
+    /// of a compile, which reads nothing of the machine, so any thread may
+    /// run it without the VM lock.
+    pub(crate) fn codegen(self, isa: &dyn TargetIsa) -> Result<Lowered, Unfit> {
+        let mut ctx = Context::for_function(self.func);
+        let compiled = ctx
+            .compile(isa, &mut ControlPlane::default())
+            .map_err(|e| Unfit::Failed(format!("{:?}", e.inner)))?;
+        if !compiled.buffer.relocs().is_empty() {
+            return Err(Unfit::Failed("the code needs linking".to_owned()));
+        }
+        Ok(Lowered {
+            code: compiled.code_buffer().to_vec(),
+            headers: self.headers,
+            sites: self.sites,
+            direct: self.direct,
+            slots: self.slots,
+            inlined: self.inlined,
+            frame: self.frame,
+        })
+    }
 }
 
 /// The method call `insn` of a method whose class has pool `pool` calls,

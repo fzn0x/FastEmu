@@ -21,6 +21,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(feature = "jit")]
+use cranelift_codegen::isa::OwnedTargetIsa;
+
 use crate::class::Method;
 use crate::ctx::{Ctx, JResult};
 use crate::interp::Fault;
@@ -404,6 +407,13 @@ impl Machine {
     fn count_direct(&self, sites: u64) {
         self.direct_calls.fetch_add(sites, Ordering::Relaxed);
     }
+
+    /// Counts the time since `start` as compiling.
+    #[cfg(feature = "jit")]
+    fn spent(&self, start: std::time::Instant) {
+        let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.compile_nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
 }
 
 /// Cranelift and the memory for a machine asked for `mode`, or why there
@@ -442,7 +452,7 @@ pub(crate) fn hot(ctx: &Ctx<'_>, m: &Method, heat: Heat) {
 /// is read.
 #[cfg(feature = "jit")]
 fn compile(ctx: &Ctx<'_>, m: &Method) {
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     let shared = ctx.shared;
     let jit = &shared.jit;
@@ -450,77 +460,26 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
         return;
     };
     let start = std::time::Instant::now();
-    let lowered = catch_unwind(AssertUnwindSafe(|| lower_method(compiler, m, ctx)));
-    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    jit.compile_nanos.fetch_add(nanos, Ordering::Relaxed);
-    let (lowered, code) = match lowered {
-        Ok(Ok(lowered)) => lowered,
-        Ok(Err(lower::Unfit::Refused)) => {
-            jit.refused.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        Ok(Err(lower::Unfit::Failed(why))) => {
-            jit.failed.fetch_add(1, Ordering::Relaxed);
-            let what = format!("{} did not compile: {why}", m.describe().replace('/', "."));
-            assert!(!strict(), "FASTEMU_JIT_STRICT: {what}");
-            if !compiler.said_failed.swap(true, Ordering::Relaxed) {
-                shared.log(
-                    fastemu_core::LogLevel::Warn,
-                    format!("{what}; it stays interpreted"),
-                );
-            }
-            return;
-        }
-        Err(panic) => {
-            jit.failed.fetch_add(1, Ordering::Relaxed);
-            if strict() {
-                resume_unwind(panic);
-            }
-            return;
-        }
+    let built = catch_unwind(AssertUnwindSafe(|| build(compiler, m, ctx)));
+    jit.spent(start);
+    let (built, isa) = match built {
+        Ok(Ok(built)) => built,
+        Ok(Err(unfit)) => return finish(shared, m, Ok(Err(unfit))),
+        Err(panic) => return finish(shared, m, Err(panic)),
     };
-    let pages = compiler.arena.pages(lowered.code.len());
-    if jit.code_bytes.load(Ordering::Relaxed) + pages > compiler.max_code_bytes {
-        jit.refused.fetch_add(1, Ordering::Relaxed);
-        if !compiler.said_full.swap(true, Ordering::Relaxed) {
-            shared.log(
-                fastemu_core::LogLevel::Warn,
-                format!(
-                    "the game holds {} KiB of compiled code, its limit; methods that become hot from now on stay interpreted",
-                    compiler.max_code_bytes / 1024
-                ),
-            );
-        }
-        return;
-    }
-    let Ok(chunk) = compiler.arena.load(&lowered.code) else {
-        jit.refused.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
-    let (direct, inlined) = (lowered.direct, lowered.inlined);
-    let compiled = Compiled::new(
-        chunk,
-        lowered.headers,
-        m.id,
-        (code.max_locals, code.max_stack),
-        lowered.sites,
-        lowered.slots,
-    );
-    if m.jit.code.set(Box::new(compiled)).is_ok() {
-        jit.compiled.fetch_add(1, Ordering::Relaxed);
-        jit.count_direct(direct);
-        jit.inlined.fetch_add(inlined, Ordering::Relaxed);
-    }
+    let start = std::time::Instant::now();
+    let lowered = catch_unwind(AssertUnwindSafe(|| built.codegen(&**isa)));
+    jit.spent(start);
+    finish(shared, m, lowered);
 }
 
-/// Checks `m` and translates it.
+/// Checks `m` and builds its IR, with the settings it compiles with.
 #[cfg(feature = "jit")]
-fn lower_method<'m>(
+fn build(
     compiler: &Compiler,
-    m: &'m Method,
+    m: &Method,
     ctx: &Ctx<'_>,
-) -> Result<(lower::Lowered, &'m crate::interp::Code), lower::Unfit> {
+) -> Result<(lower::Built, &'static OwnedTargetIsa), lower::Unfit> {
     use crate::class::MethodBody;
     use crate::typecheck::{Signature, check_kinds};
 
@@ -551,8 +510,82 @@ fn lower_method<'m>(
     } else {
         compiler.isa
     };
-    let lowered = lower::lower(&**isa, code, &kinds, &machine)?;
-    Ok((lowered, code))
+    let built = lower::build(&**isa, code, &kinds, &machine)?;
+    Ok((built, isa))
+}
+
+/// Installs the code of `m`, which Cranelift made as `lowered`, or counts
+/// why it has none.
+#[cfg(feature = "jit")]
+fn finish(
+    shared: &VmShared,
+    m: &Method,
+    lowered: std::thread::Result<Result<lower::Lowered, lower::Unfit>>,
+) {
+    let jit = &shared.jit;
+    let Some(compiler) = &jit.compiler else {
+        return;
+    };
+    let lowered = match lowered {
+        Ok(Ok(lowered)) => lowered,
+        Ok(Err(lower::Unfit::Refused)) => {
+            jit.refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Ok(Err(lower::Unfit::Failed(why))) => {
+            jit.failed.fetch_add(1, Ordering::Relaxed);
+            let what = format!("{} did not compile: {why}", m.describe().replace('/', "."));
+            assert!(!strict(), "FASTEMU_JIT_STRICT: {what}");
+            if !compiler.said_failed.swap(true, Ordering::Relaxed) {
+                shared.log(
+                    fastemu_core::LogLevel::Warn,
+                    format!("{what}; it stays interpreted"),
+                );
+            }
+            return;
+        }
+        Err(panic) => {
+            jit.failed.fetch_add(1, Ordering::Relaxed);
+            if strict() {
+                std::panic::resume_unwind(panic);
+            }
+            return;
+        }
+    };
+    let pages = compiler.arena.pages(lowered.code.len());
+    let max = compiler.max_code_bytes;
+    if jit.code_bytes.load(Ordering::Relaxed) + pages > max {
+        jit.refused.fetch_add(1, Ordering::Relaxed);
+        if !compiler.said_full.swap(true, Ordering::Relaxed) {
+            shared.log(
+                fastemu_core::LogLevel::Warn,
+                format!(
+                    "the game holds {} KiB of compiled code, its limit; methods that become hot from now on stay interpreted",
+                    max / 1024
+                ),
+            );
+        }
+        return;
+    }
+    let Ok(chunk) = compiler.arena.load(&lowered.code) else {
+        jit.refused.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
+    let (direct, inlined) = (lowered.direct, lowered.inlined);
+    let compiled = Compiled::new(
+        chunk,
+        lowered.headers,
+        m.id,
+        lowered.frame,
+        lowered.sites,
+        lowered.slots,
+    );
+    if m.jit.code.set(Box::new(compiled)).is_ok() {
+        jit.compiled.fetch_add(1, Ordering::Relaxed);
+        jit.count_direct(direct);
+        jit.inlined.fetch_add(inlined, Ordering::Relaxed);
+    }
 }
 
 /// What `m` returned, which compiled code left in its first slots.
