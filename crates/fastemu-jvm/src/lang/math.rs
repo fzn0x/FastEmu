@@ -1,7 +1,7 @@
 //! `java.lang.Math`: the CLDC 1.1 methods, plus the few Java SE ones
 //! programs built with a desktop `javac` reach for.
 
-use crate::native::NativeClass;
+use crate::native::{Leaf, LeafFn, NativeClass};
 use crate::value::Value;
 
 /// `Math.max` for floating point: NaN wins, and 0.0 beats -0.0.
@@ -53,6 +53,45 @@ fn round_f(x: f32) -> i32 {
 const DEGREES_TO_RADIANS: f64 = 0.017_453_292_519_943_295;
 const RADIANS_TO_DEGREES: f64 = 57.295_779_513_082_32;
 
+/// A leaf that always answers: `$name(a)` is `Some($body)`.
+macro_rules! total {
+    ($($name:ident, |$a:ident| $body:expr;)*) => {
+        $(
+            fn $name(_: &mut Leaf<'_>, $a: &[Value]) -> Option<Value> {
+                Some($body)
+            }
+        )*
+    };
+}
+
+// The methods games call most of all: `max` and `min` take most of the
+// native calls of the bench's games. Each answers in its leaf, without a
+// native frame, and its body runs the same leaf.
+total! {
+    abs_int, |a| Value::Int(a[0].int().wrapping_abs());
+    abs_long, |a| Value::Long(a[0].long().wrapping_abs());
+    abs_float, |a| Value::Float(a[0].float().abs());
+    abs_double, |a| Value::Double(a[0].double().abs());
+    max_int, |a| Value::Int(a[0].int().max(a[1].int()));
+    max_long, |a| Value::Long(a[0].long().max(a[1].long()));
+    max_float, |a| Value::Float(max(f64::from(a[0].float()), f64::from(a[1].float())) as f32);
+    max_double, |a| Value::Double(max(a[0].double(), a[1].double()));
+    min_int, |a| Value::Int(a[0].int().min(a[1].int()));
+    min_long, |a| Value::Long(a[0].long().min(a[1].long()));
+    min_float, |a| Value::Float(min(f64::from(a[0].float()), f64::from(a[1].float())) as f32);
+    min_double, |a| Value::Double(min(a[0].double(), a[1].double()));
+}
+
+/// Adds the static method `name` with `desc` whose leaf, which always
+/// answers, is its whole work: the body runs it too.
+fn total(class: NativeClass, name: &str, desc: &str, leaf: LeafFn) -> NativeClass {
+    class
+        .static_method(name, desc, move |ctx, a| {
+            Ok(Leaf::run(ctx, leaf, a).unwrap_or_default())
+        })
+        .leaf(leaf)
+}
+
 pub(crate) fn classes() -> Vec<NativeClass> {
     let d1 = |f: fn(f64) -> f64| {
         move |_: &mut crate::Ctx<'_>, a: &[Value]| Ok(Value::Double(f(a[0].double())))
@@ -62,43 +101,29 @@ pub(crate) fn classes() -> Vec<NativeClass> {
             Ok(Value::Double(f(a[0].double(), a[1].double())))
         }
     };
-    let f2 = |f: fn(f64, f64) -> f64| {
-        move |_: &mut crate::Ctx<'_>, a: &[Value]| {
-            Ok(Value::Float(
-                f(f64::from(a[0].float()), f64::from(a[1].float())) as f32,
-            ))
-        }
-    };
+    let mut math = NativeClass::new("java/lang/Math")
+        .final_class()
+        .constant("E", "D", Value::Double(std::f64::consts::E))
+        .constant("PI", "D", Value::Double(std::f64::consts::PI));
+    let leaves: [(&str, &str, LeafFn); 12] = [
+        ("abs", "(I)I", abs_int),
+        ("abs", "(J)J", abs_long),
+        ("abs", "(F)F", abs_float),
+        ("abs", "(D)D", abs_double),
+        ("max", "(II)I", max_int),
+        ("max", "(JJ)J", max_long),
+        ("max", "(FF)F", max_float),
+        ("max", "(DD)D", max_double),
+        ("min", "(II)I", min_int),
+        ("min", "(JJ)J", min_long),
+        ("min", "(FF)F", min_float),
+        ("min", "(DD)D", min_double),
+    ];
+    for (name, desc, leaf) in leaves {
+        math = total(math, name, desc, leaf);
+    }
     vec![
-        NativeClass::new("java/lang/Math")
-            .final_class()
-            .constant("E", "D", Value::Double(std::f64::consts::E))
-            .constant("PI", "D", Value::Double(std::f64::consts::PI))
-            .static_method("abs", "(I)I", |_, a| {
-                Ok(Value::Int(a[0].int().wrapping_abs()))
-            })
-            .static_method("abs", "(J)J", |_, a| {
-                Ok(Value::Long(a[0].long().wrapping_abs()))
-            })
-            .static_method("abs", "(F)F", |_, a| Ok(Value::Float(a[0].float().abs())))
-            .static_method("abs", "(D)D", d1(f64::abs))
-            .static_method("max", "(II)I", |_, a| {
-                Ok(Value::Int(a[0].int().max(a[1].int())))
-            })
-            .static_method("max", "(JJ)J", |_, a| {
-                Ok(Value::Long(a[0].long().max(a[1].long())))
-            })
-            .static_method("max", "(FF)F", f2(max))
-            .static_method("max", "(DD)D", d2(max))
-            .static_method("min", "(II)I", |_, a| {
-                Ok(Value::Int(a[0].int().min(a[1].int())))
-            })
-            .static_method("min", "(JJ)J", |_, a| {
-                Ok(Value::Long(a[0].long().min(a[1].long())))
-            })
-            .static_method("min", "(FF)F", f2(min))
-            .static_method("min", "(DD)D", d2(min))
-            .static_method("ceil", "(D)D", d1(f64::ceil))
+        math.static_method("ceil", "(D)D", d1(f64::ceil))
             .static_method("floor", "(D)D", d1(f64::floor))
             .static_method("sqrt", "(D)D", d1(f64::sqrt))
             .static_method("sin", "(D)D", d1(f64::sin))

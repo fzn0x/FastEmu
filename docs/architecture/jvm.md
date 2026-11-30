@@ -1462,8 +1462,19 @@ counts in the budget, and does nothing else, unless the heap has asked
 for a collection: then it goes through the helper, whose check after
 the call collects there, as the interpreter's does. A native that
 compiled code calls runs from the helper at once, with the same
-arguments, frame and result as from the interpreter's call. So a call of a library
-method costs less from compiled code than from the interpreter.
+arguments, frame and result as from the interpreter's call, and its
+leaf, if it has one (see [The class library](#the-class-library)),
+first and without a frame: a known target's through the `call_leaf`
+helper, which reads the arguments from the slots and writes the result
+where the native's goes, and one a virtual site's cell keeps through
+the `call` helper. The methods of `Math` that are one instruction, `abs`
+of every kind and `max` and `min` of `int` and `long`, compiled code
+computes in place: the call counts in the budget and checks the heap's
+request for a collection, as an empty method's does, and on a request
+goes through `call_leaf`, whose check after the call collects there.
+`max` and `min` of `float` and `double` keep the call, for the NaN
+their leaf answers. So a call of a library method costs less from
+compiled code than from the interpreter.
 `JitStats::direct_calls` counts the call sites that went direct.
 
 **Inlining.** A small method runs inside the compiled code of its
@@ -1685,8 +1696,27 @@ against 96.2 (90.7 to 97.5), 8 percent less, and 91.9 against 105.4 in
 builds aligned to 64 bytes on both sides, which the machine's load
 moved more. The other kernels took the same time as with direct calls
 alone, within the machine's noise. What is left is the host's
-allocation and the sweep's freeing of each body. Calling natives
-without a frame is for after this.
+allocation and the sweep's freeing of each body.
+
+The library's leaves (#129) take the native frame off most of those
+calls, in both modes. Against a build of the code before them, three
+runs each alternating, pinned to one logical processor, `cpu.string`
+takes 65.7 ms a repetition compiled against 78.3, 16 percent less, and
+74.8 interpreted against 79.8, 6 percent less; `cpu.collections` 50.8
+compiled against 61.8, 18 percent less, and 62.1 interpreted against
+71.3, 13 percent less. Two earlier sets, before `removeElementAt` had
+its leaf and with the machine under other load, gave 5 to 12 percent
+less for `cpu.string` and 20 to 21 for `cpu.collections` compiled, and
+16 to 21 and 11 to 22 percent less interpreted; the other kernels read
+within their noise. What a leaf still costs from compiled code is the
+helper around it: in a loop, `String.length` and `charAt` take 22 to 25
+ns a call against 24 to 31 with the frame, where their own work is a
+few. The methods of `Math` that compiled code computes in place cost
+next to nothing: a loop of `Math.max` and `min` of `int` takes 0.8 ns a
+call against 20.5 through the helper, and 25 interpreted, with the
+leaf, against 28 to 31. Stick Fight, whose drawing calls them 63
+thousand times a second from compiled code, now sends 13 thousand
+native calls a second into the library instead of 78 thousand.
 
 The memory kernels move with the machine's load more than the others:
 in six runs of `mem.arrays` alone the same two builds read 36.81 ms
@@ -1897,6 +1927,34 @@ What natives and games can rely on:
   for `put`, a rehash that may be due is the table's own. A monitor
   another thread holds, or one threads wait for, is entered as before,
   and the caller blocks. The methods' flags still say `synchronized`.
+- **Leaves.** The natives games call most have a leaf beside their body
+  (`NativeClass::leaf`): a plain function of the machine's state and the
+  arguments that answers the result, or `None`, having changed nothing,
+  where the call needs what only the body may do: throw, call Java,
+  wait, grow an array, rehash. The interpreter's call and compiled code
+  run the leaf first, without a native frame, and the body, with its
+  frame, only when the leaf does not answer, so a call gives the same
+  result, exception and trace either way, and both modes run the same
+  code. The leaf's type keeps it to that: through `native::Leaf` it
+  reaches neither the thread's frames nor anything that waits or calls
+  Java, and it has no way to throw. A leaf that makes an object
+  (`StringBuffer.toString`, a new `Hashtable` entry) or grows a buffer
+  first asks the heap whether it would refuse it, as `Ctx::check_alloc`
+  does, and the check after a native follows it as for any native: a
+  collection the heap asked for runs there, and the heap is judged. The
+  leaves: `Math.abs`, `max` and `min` of every kind; `String.length`,
+  `charAt` and `indexOf(String)`; the `append` of a `String`, a `char`
+  and an `int`, `length`, `charAt` and `toString` of `StringBuffer` and
+  `StringBuilder`; `Vector.size`, `isEmpty`, `elementAt`,
+  `removeElementAt` and `addElement` while the array has room;
+  `Hashtable.get` and `put` under
+  the rule above for a brief lookup, `put` of a new key only with no
+  rehash due; and `intValue` and the constructor of `Integer`, `Short`
+  and `Byte`. The synchronized ones answer only where the body would
+  skip the monitor (`Leaf::may_skip_monitor`, for the calling thread), so
+  a monitor another thread holds sends the call to the body, which
+  blocks. A game's subclass that overrides one of these methods runs its
+  own code, and its `super` call reaches the leaf.
 - **`StringBuffer.append`** has one body per argument type, chosen when
   the class is built, and adds the text straight to the buffer: an
   `int`'s or `long`'s digits from a buffer on the stack, the characters
@@ -2035,7 +2093,11 @@ What natives and games can rely on:
   JDK, interpreted, compiled once hot and compiled at the first call:
   fields, statics and arrays of every type, calls of every kind,
   natives, synchronized methods, allocation, casts, throws, monitors,
-  and the exceptions their checks throw. The four outputs must match.
+  and the exceptions their checks throw; and the library's leaves with
+  every way back to their natives' bodies (bad indices, `null`, a full
+  array, a rehash, a key with its own `equals`, subclasses that override,
+  a vector and a table another thread holds), and `Math` on NaN, -0.0
+  and the smallest values. The four outputs must match.
   It also changes methods of the programs and of the kernels at random,
   and runs each one the type check still accepts interpreted and
   compiled; both must print and end the same. `FASTEMU_CRAFTED` runs
@@ -2049,7 +2111,9 @@ What natives and games can rely on:
   same allocation, of plain objects, buffers with their payload and
   arrays of every type, with the heap's counts the same after it, the
   collections a compiled allocation loop runs free and keep the same
-  objects at the same points, and past the code limit nothing compiles.
+  objects at the same points, and those of a loop of library leaves that
+  make strings and table entries, and past the code limit nothing
+  compiles.
   With `FASTEMU_JIT=eager`, the heap limit tests of this crate and the
   memory limit tests of `fastemu-midp` check that the methods they ran
   compiled.

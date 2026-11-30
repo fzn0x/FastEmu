@@ -257,6 +257,14 @@ fn inlined_methods_and_their_exceptions_give_the_interpreters_results() {
 }
 
 #[test]
+fn library_leaves_and_every_way_they_leave_to_the_native_give_the_interpreters_results() {
+    if let Some((hot, eager)) = agrees("LibraryLeaves") {
+        compiled_some(&hot);
+        compiled_some(&eager);
+    }
+}
+
+#[test]
 fn allocation_casts_throws_monitors_and_constants_give_the_interpreters_results() {
     if let Some((hot, eager)) = agrees("Objects") {
         compiled_some(&hot);

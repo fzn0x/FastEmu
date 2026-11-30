@@ -703,9 +703,12 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) ->
     if !m.is_static() && ctx.thread.slots[sp - m.arg_slots as usize].obj().is_none() {
         return Err(Fault::NullPointer);
     }
-    // A native runs straight away, as the interpreter's call runs it.
-    if let (MethodBody::Native(f), Some(new_bp)) = (&m.body, sp.checked_sub(m.arg_slots as usize)) {
-        exec::run_native(ctx, m, f, new_bp, &mut sp)?;
+    // A native runs straight away, as the interpreter's call runs it: its
+    // leaf first, if it has one.
+    if let (MethodBody::Native(f, leaf), Some(new_bp)) =
+        (&m.body, sp.checked_sub(m.arg_slots as usize))
+    {
+        exec::run_native_or_leaf(ctx, m, f, *leaf, new_bp, &mut sp)?;
         exec::after_native(ctx, fi, sp)?;
         return Ok(());
     }
@@ -732,6 +735,44 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) ->
         keep(ctx, c, key, m);
     }
     after_call(ctx, fi, called)
+}
+
+/// Calls `method`, a native with a leaf (see [`crate::NativeClass::leaf`])
+/// that instruction `pc` of the frame on top calls without a choice, as
+/// [`call`] does: its receiver, which compiled code checked, is not
+/// `null`, and the stack is written back with `top` slots. The leaf runs
+/// without a native frame, with its arguments read from the slots and its
+/// result written where the native's goes; the native's body runs, with
+/// its frame, only when the leaf does not answer. The call counts in the
+/// budget, and the check after a native follows, as the interpreter has
+/// them. Returns 0 to go on, or [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn call_leaf(env: *mut JitEnv, pc: u32, top: u32, method: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        leaf_in(ctx, pc, top, MethodId::from_raw(method))
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn leaf_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(method);
+    let (MethodBody::Native(f, Some(leaf)), Some(new_bp)) =
+        (&m.body, sp.checked_sub(m.arg_slots as usize))
+    else {
+        unreachable!("compiled code calls a native with a leaf, its arguments on the stack")
+    };
+    if !exec::run_leaf(ctx, m, *leaf, new_bp, &mut sp) {
+        exec::run_native(ctx, m, f, new_bp, &mut sp)?;
+    }
+    exec::after_native(ctx, fi, sp)?;
+    Ok(())
 }
 
 /// Lets call site cell `cell` call `target` directly from its next call

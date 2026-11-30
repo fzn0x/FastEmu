@@ -18,7 +18,7 @@ use crate::descriptor::Kind;
 use crate::heap::Payload;
 use crate::interp::{Code, Resolved};
 use crate::jit::JitSlot;
-use crate::native::NativeFn;
+use crate::native::{LeafFn, NativeFn};
 use crate::value::Value;
 
 pub(crate) use arena::{MAX_METHODS, MethodArena, MethodId};
@@ -171,7 +171,9 @@ pub(crate) struct Bytecode {
 
 pub(crate) enum MethodBody {
     Bytecode(Box<Bytecode>),
-    Native(NativeFn),
+    /// A method implemented in Rust, and the leaf that runs first, if it
+    /// has one (see [`crate::NativeClass::leaf`]).
+    Native(NativeFn, Option<LeafFn>),
     /// A library method that does nothing and returns nothing, such as
     /// `Object.<init>`: a call to it only takes its arguments off the
     /// stack.

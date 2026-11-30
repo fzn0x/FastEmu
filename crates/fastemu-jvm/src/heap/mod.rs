@@ -120,7 +120,7 @@ impl HeapObject {
 
     /// The bytes this object counts against the heap limit, close to what
     /// a phone's virtual machine would use for it.
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         let payload = self.payload.as_ref().map_or(0, |p| p.heap_bytes());
         (8 + self.body.bytes() + payload).next_multiple_of(8)
     }

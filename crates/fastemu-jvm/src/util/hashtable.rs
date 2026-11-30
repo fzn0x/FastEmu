@@ -17,12 +17,14 @@
 
 use super::vector::element_text;
 use super::{Members, brief, keys, library_class};
+use crate::class::InitState;
 use crate::classfile::access::{PROTECTED, PUBLIC, SYNCHRONIZED};
 use crate::ctx::{Ctx, JResult};
-use crate::heap::{Payload, Tracer};
+use crate::heap::{Body, HeapObject, Payload, Tracer};
 use crate::lang::{string_value, this, throw};
-use crate::native::NativeClass;
+use crate::native::{Leaf, NativeClass};
 use crate::value::{ObjRef, Value};
+use crate::vm::VmState;
 
 const HASHTABLE: &str = "java/util/Hashtable";
 const ENTRY: &str = "java/util/Hashtable$Entry";
@@ -229,7 +231,7 @@ fn put(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value, value: Value) -> JResult<Value
     let class = library_class(ctx, |m: &mut Members| &mut m.entry, ENTRY)?;
     let e = ctx.new_object(class)?;
     let head = ctx.array::<Option<ObjRef>>(arr)?[index];
-    let own_equals = !keys::compares_in_rust(ctx, key);
+    let own_equals = !keys::compares_in_rust(&mut ctx.state, key);
     ctx.set_payload(
         e,
         Entry {
@@ -379,7 +381,7 @@ fn lookup_in_rust(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value, puts: bool) -> JRes
     };
     let t = table(ctx, ht)?;
     let (own_equals, due) = (t.own_equals, t.count >= t.threshold);
-    if own_equals != 0 || !keys::hashes_in_rust(ctx, key) {
+    if own_equals != 0 || !keys::hashes_in_rust(&mut ctx.state, key) {
         return Ok(false);
     }
     Ok(!(puts && due && ctx.is_overridden(ht, HASHTABLE, "rehash", "()V")))
@@ -399,6 +401,116 @@ fn keyed(
         let brief = lookup_in_rust(ctx, ht, a[1], puts)?;
         ctx.synchronized(ht, brief, |ctx| f(ctx, a))
     })
+}
+
+// The leaves of `get` and `put`: each does what the method's body does,
+// without a native frame, when that runs no Java and skips the monitor,
+// as the body's own brief rule has it: a key that hashes in Rust, no key
+// in the table with an `equals` of its own, and a monitor no other thread
+// holds or waits for. `put` also needs no rehash and no class to load.
+// Anything else, `null` among it, goes to the body.
+
+/// The table of `ht` and its buckets, for a leaf that looks `key` up:
+/// `None` unless the lookup runs no Java and the monitor may be skipped.
+fn lookup_in(on: &mut Leaf<'_>, ht: ObjRef, key: ObjRef) -> Option<(ObjRef, i32)> {
+    if !on.may_skip_monitor(ht) {
+        return None;
+    }
+    let t = on.state.heap.get(ht).payload::<Table>()?;
+    if t.own_equals != 0 {
+        return None;
+    }
+    let arr = t.buckets?;
+    let hash = keys::hash_in_rust(on.state, key)?;
+    Some((arr, hash))
+}
+
+/// What a leaf's lookup of a key found.
+enum Lookup {
+    /// The entry whose key equals the key.
+    Found(ObjRef),
+    Absent,
+}
+
+/// [`find`] in a leaf: the entry in buckets `arr` whose key equals `key`,
+/// whose hash is `hash`; `None` when the comparison would run Java.
+fn find_in(state: &mut VmState, arr: ObjRef, key: ObjRef, hash: i32) -> Option<Lookup> {
+    let Body::Refs(buckets) = &state.heap.get(arr).body else {
+        return None;
+    };
+    if buckets.is_empty() {
+        return None;
+    }
+    let mut cur = buckets[bucket_of(hash, buckets.len())];
+    while let Some(e) = cur {
+        let d = state.heap.get(e).payload::<Entry>()?;
+        let (same_hash, stored, next) = (d.hash == hash, d.key, d.next);
+        if same_hash
+            && let Some(stored) = stored
+            && keys::equals_in_rust(state, stored, Some(key))?
+        {
+            return Some(Lookup::Found(e));
+        }
+        cur = next;
+    }
+    Some(Lookup::Absent)
+}
+
+/// `get(key)`.
+fn get_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let (ht, key) = (a[0].obj()?, a[1].obj()?);
+    let (arr, hash) = lookup_in(on, ht, key)?;
+    let value = match find_in(on.state, arr, key, hash)? {
+        Lookup::Found(e) => on.state.heap.get(e).payload::<Entry>()?.value,
+        Lookup::Absent => None,
+    };
+    Some(value.map_or(Value::NULL, Value::from))
+}
+
+/// `put(key, value)`: a key the table has gets the new value; a new one
+/// a new entry at the head of its bucket, when no rehash is due.
+fn put_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let (ht, key, value) = (a[0].obj()?, a[1].obj()?, a[2].obj()?);
+    let (arr, hash) = lookup_in(on, ht, key)?;
+    if let Lookup::Found(e) = find_in(on.state, arr, key, hash)? {
+        let d = on.state.heap.get_mut(e).payload_mut::<Entry>()?;
+        let old = d.value.replace(value);
+        return Some(old.map_or(Value::NULL, Value::from));
+    }
+    let t = on.state.heap.get(ht).payload::<Table>()?;
+    if t.count >= t.threshold {
+        return None;
+    }
+    let class = on.state.library.entry?;
+    if on.state.classes.init.get(class.index()) != Some(&InitState::Done) {
+        return None;
+    }
+    let Body::Refs(buckets) = &on.state.heap.get(arr).body else {
+        return None;
+    };
+    let index = bucket_of(hash, buckets.len());
+    let head = buckets[index];
+    let own_equals = !keys::compares_in_rust(on.state, key);
+    let entry = Entry {
+        hash,
+        key: Some(key),
+        value: Some(value),
+        next: head,
+        own_equals,
+    };
+    let template = on.state.classes.get(class).template.clone();
+    let obj = HeapObject::new(class, Body::Fields(template), Some(Box::new(entry)));
+    if !on.has_room(obj.size()) {
+        return None;
+    }
+    let e = on.state.heap.alloc(obj);
+    if let Body::Refs(buckets) = &mut on.state.heap.get_mut(arr).body {
+        buckets[index] = Some(e);
+    }
+    let t = on.state.heap.get_mut(ht).payload_mut::<Table>()?;
+    t.count += 1;
+    t.own_equals += u32::from(own_equals);
+    Some(Value::NULL)
 }
 
 fn hashtable_class() -> NativeClass {
@@ -452,14 +564,16 @@ fn hashtable_class() -> NativeClass {
         "(Ljava/lang/Object;)Ljava/lang/Object;",
         false,
         |ctx, a| Ok(get(ctx, this(a), a[1])?.map_or(Value::NULL, Value::from)),
-    );
+    )
+    .leaf(get_leaf);
     let class = keyed(
         class,
         "put",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
         true,
         |ctx, a| put(ctx, this(a), a[1], a[2]),
-    );
+    )
+    .leaf(put_leaf);
     let class = keyed(
         class,
         "remove",
@@ -510,8 +624,73 @@ pub(crate) fn classes() -> Vec<NativeClass> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Table, get_leaf, put_leaf};
     use crate::ctx::Throw;
+    use crate::monitor::Monitor;
+    use crate::native::Leaf;
+    use crate::thread::ThreadId;
     use crate::{MemorySource, Value, Vm, VmConfig};
+
+    /// The leaves of `get` and `put` answer what the bodies would when no
+    /// Java runs and the monitor may be skipped, and `None` otherwise: for
+    /// `null`, a rehash, a key with its own `hashCode` or `equals` in the
+    /// table or looked up, an entry class not loaded yet, a table no
+    /// constructor ran on and a monitor another thread holds.
+    #[test]
+    fn the_leaves_answer_only_when_no_java_runs() {
+        let source = std::sync::Arc::new(MemorySource::new());
+        let vm = Vm::new(VmConfig::default(), source, Vec::new());
+        vm.attach("test", |ctx| {
+            let ht = ctx.construct(super::HASHTABLE, "()V", &[]).unwrap();
+            let keys: Vec<Value> = (0..9)
+                .map(|i| ctx.new_string(&format!("k{i}")).unwrap().into())
+                .collect();
+            let v = Value::from(ctx.new_string("v").unwrap());
+            let put = |ctx: &mut crate::Ctx<'_>, k: Value, v: Value| {
+                Leaf::run(ctx, put_leaf, &[ht.into(), k, v])
+            };
+            let get =
+                |ctx: &mut crate::Ctx<'_>, k: Value| Leaf::run(ctx, get_leaf, &[ht.into(), k]);
+            // The entry class loads at the body's first put.
+            assert_eq!(put(ctx, keys[0], v), None);
+            let desc = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+            ctx.call_virtual(ht, "put", desc, &[keys[0], v]).unwrap();
+            for &k in &keys[1..8] {
+                assert_eq!(put(ctx, k, v), Some(Value::NULL));
+            }
+            assert_eq!(put(ctx, keys[1], keys[2]), Some(v));
+            assert_eq!(get(ctx, keys[1]), Some(keys[2]));
+            assert_eq!(get(ctx, keys[7]), Some(v));
+            assert_eq!(get(ctx, keys[8]), Some(Value::NULL));
+            // Eight entries reach the threshold of eleven buckets: a new key
+            // is the body's, one the table has is not.
+            assert_eq!(put(ctx, keys[8], v), None);
+            assert_eq!(put(ctx, keys[3], v), Some(v));
+            for args in [[keys[8], Value::NULL], [Value::NULL, v]] {
+                assert_eq!(put(ctx, args[0], args[1]), None);
+            }
+            assert_eq!(get(ctx, Value::NULL), None);
+            // A key with a hashCode of its own is the body's to look up, and
+            // once one is in the table, every key is.
+            let date = Value::from(ctx.construct("java/util/Date", "()V", &[]).unwrap());
+            assert_eq!(get(ctx, date), None);
+            ctx.call_virtual(ht, "put", desc, &[date, v]).unwrap();
+            assert_eq!(get(ctx, keys[1]), None);
+            ctx.payload_mut::<Table>(ht).unwrap().own_equals = 0;
+            assert_eq!(get(ctx, keys[1]), Some(keys[2]));
+            let held = Monitor {
+                owner: Some(ThreadId(u32::MAX)),
+                count: 1,
+                ..Monitor::default()
+            };
+            ctx.state.monitors.insert(ht, held);
+            assert_eq!(get(ctx, keys[1]), None);
+            ctx.state.monitors.remove(&ht);
+            let class = ctx.find_class(super::HASHTABLE).unwrap();
+            let bare = ctx.new_object(class).unwrap();
+            assert_eq!(Leaf::run(ctx, get_leaf, &[bare.into(), keys[1]]), None);
+        });
+    }
 
     /// Bytecode can make an object without running its constructor (no
     /// verifier stops it); the library then acts on defaults instead of

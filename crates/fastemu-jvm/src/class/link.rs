@@ -12,7 +12,7 @@ use super::{
 use crate::classfile::{ClassFile, CodeAttr, Constant, ConstantPool, access};
 use crate::descriptor::{Kind, is_field_descriptor, kind_of, method_shape};
 use crate::jit::JitSlot;
-use crate::native::{NativeClass, NativeFn};
+use crate::native::{LeafFn, NativeClass, NativeFn};
 use crate::value::Value;
 
 /// A class before linking, from either source.
@@ -38,7 +38,7 @@ pub(super) struct FieldDef {
 
 pub(super) enum MethodSrc {
     Code(CodeAttr),
-    Native(NativeFn),
+    Native(NativeFn, Option<LeafFn>),
     Empty,
     Abstract,
     Unlinked,
@@ -90,7 +90,7 @@ pub(super) fn from_native(native: NativeClass) -> Result<ClassDef, LoadError> {
             },
             src: match m.body {
                 _ if m.empty => MethodSrc::Empty,
-                Some(f) => MethodSrc::Native(f),
+                Some(f) => MethodSrc::Native(f, m.leaf),
                 None => MethodSrc::Abstract,
             },
         })
@@ -399,7 +399,7 @@ impl ClassTable {
                         decoded: OnceLock::new(),
                     }))
                 }
-                MethodSrc::Native(f) => MethodBody::Native(f),
+                MethodSrc::Native(f, leaf) => MethodBody::Native(f, leaf),
                 MethodSrc::Empty => MethodBody::Empty,
                 MethodSrc::Abstract => MethodBody::Abstract,
                 MethodSrc::Unlinked => MethodBody::Unlinked,

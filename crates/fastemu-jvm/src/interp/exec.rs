@@ -25,7 +25,7 @@ use crate::descriptor::Kind;
 use crate::heap::{Body, Heap};
 use crate::jit::{self, Heat};
 use crate::lang;
-use crate::native::NativeFn;
+use crate::native::{Leaf, LeafFn, NativeFn};
 use crate::thread::{ThreadStack, YIELD_INTERVAL};
 use crate::value::{ObjRef, Value};
 use crate::vm::{VmShared, VmState};
@@ -644,8 +644,8 @@ fn enter_synchronized(
 /// body.
 #[inline(never)]
 fn call_native(ctx: &mut Ctx<'_>, m: &Method, new_bp: usize, sp: &mut usize) -> Result<(), Fault> {
-    let f = match &m.body {
-        MethodBody::Native(f) => f,
+    let (f, leaf) = match &m.body {
+        MethodBody::Native(f, leaf) => (f, *leaf),
         MethodBody::Abstract => return Err(abstract_error(m)),
         MethodBody::Unlinked => {
             return Err(Fault::Error(
@@ -657,7 +657,94 @@ fn call_native(ctx: &mut Ctx<'_>, m: &Method, new_bp: usize, sp: &mut usize) -> 
             unreachable!("call runs bytecode and empty methods itself")
         }
     };
+    run_native_or_leaf(ctx, m, f, leaf, new_bp, sp)
+}
+
+/// Runs native method `m`, with its arguments on the stack from `new_bp`
+/// to `sp`: its leaf first, if it has one, and its body `f` when the leaf
+/// does not answer. Leaves the result on the stack, `sp` past it.
+#[inline]
+pub(crate) fn run_native_or_leaf(
+    ctx: &mut Ctx<'_>,
+    m: &Method,
+    f: &NativeFn,
+    leaf: Option<LeafFn>,
+    new_bp: usize,
+    sp: &mut usize,
+) -> Result<(), Fault> {
+    if let Some(leaf) = leaf
+        && run_leaf(ctx, m, leaf, new_bp, sp)
+    {
+        return Ok(());
+    }
     run_native(ctx, m, f, new_bp, sp)
+}
+
+/// Runs `leaf`, the leaf of native method `m`, with the arguments on the
+/// stack from `new_bp` to `sp`, without a native frame. When it answers,
+/// leaves the result there, `sp` past it, and returns `true`; when it does
+/// not, it changed nothing, and `false` says the body must run.
+///
+/// It may have allocated, as a native does, so the heap's count before it
+/// is kept for the check after it ([`after_native`]) to judge.
+#[inline]
+pub(crate) fn run_leaf(
+    ctx: &mut Ctx<'_>,
+    m: &Method,
+    leaf: LeafFn,
+    new_bp: usize,
+    sp: &mut usize,
+) -> bool {
+    let mut few = [Value::Void; 8];
+    let slots = &ctx.thread.slots[new_bp..*sp];
+    if slots.len() > few.len() {
+        return false;
+    }
+    let mut n = 0;
+    for &v in slots {
+        if !matches!(v, Value::Void) {
+            few[n] = v;
+            n += 1;
+        }
+    }
+    ctx.baseline = ctx.state.heap.used();
+    let mut on = Leaf {
+        state: &mut ctx.state,
+        tid: ctx.tid,
+    };
+    let Some(v) = leaf(&mut on, &few[..n]) else {
+        return false;
+    };
+    *sp = give_native_result(&mut ctx.thread.slots, new_bp, m.ret, v);
+    true
+}
+
+/// Puts `v`, what a native of return kind `ret` answered, at slot `at`,
+/// as a return leaves a result, and returns where the stack ends after
+/// it. A native that answered nothing for a method that returns something
+/// gives the kind's default.
+#[inline]
+fn give_native_result(s: &mut [Value], at: usize, ret: Kind, v: Value) -> usize {
+    match ret {
+        Kind::Void => at,
+        Kind::Long | Kind::Double => {
+            s[at] = if v == Value::Void {
+                ret.default_value()
+            } else {
+                v
+            };
+            s[at + 1] = Value::Void;
+            at + 2
+        }
+        kind => {
+            s[at] = if v == Value::Void {
+                kind.default_value()
+            } else {
+                v
+            };
+            at + 1
+        }
+    }
 }
 
 /// Runs `f`, the body of native method `m`, with its arguments on the
@@ -696,29 +783,7 @@ pub(crate) fn run_native(
     };
     ctx.baseline = ctx.state.heap.used();
     let v = ctx.call_native(m, f, new_bp, args)?;
-    let s = &mut ctx.thread.slots;
-    let mut top = new_bp;
-    match m.ret {
-        Kind::Void => {}
-        Kind::Long | Kind::Double => {
-            s[top] = if v == Value::Void {
-                m.ret.default_value()
-            } else {
-                v
-            };
-            s[top + 1] = Value::Void;
-            top += 2;
-        }
-        kind => {
-            s[top] = if v == Value::Void {
-                kind.default_value()
-            } else {
-                v
-            };
-            top += 1;
-        }
-    }
-    *sp = top;
+    *sp = give_native_result(&mut ctx.thread.slots, new_bp, m.ret, v);
     Ok(())
 }
 

@@ -85,7 +85,7 @@ impl Ctx<'_> {
                 self.thread.native_depth -= 1;
                 result
             }
-            MethodBody::Native(f) => {
+            MethodBody::Native(f, _) => {
                 // A native that calls another native recurses on the host
                 // stack just as one that calls bytecode does.
                 self.thread.native_depth += 1;

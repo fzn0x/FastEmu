@@ -7,7 +7,7 @@ use super::{string_value, this, throw};
 use crate::classfile::access;
 use crate::ctx::{Ctx, JResult};
 use crate::heap::Body;
-use crate::native::NativeClass;
+use crate::native::{Leaf, LeafFn, NativeClass};
 use crate::value::Value;
 
 /// The first code point of each run of ten decimal digits (Unicode `Nd`)
@@ -268,9 +268,36 @@ pub(crate) fn double_bits(v: f64) -> i64 {
     }
 }
 
-/// The conversions every numeric wrapper offers, from its `value`.
-fn number_methods(class: NativeClass, convert: fn(Value) -> (i64, f64)) -> NativeClass {
-    class
+/// The `int` value of `Integer`, `Short` and `Byte`, and the leaf of
+/// their `intValue()`.
+fn int_value_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    match &on.state.heap.get(a[0].obj()?).body {
+        Body::Fields(f) => match f.first()? {
+            Value::Int(v) => Some(Value::Int(*v)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The leaf of the constructor `Integer(int)`, `Short(short)` and
+/// `Byte(byte)`: the value goes to the field.
+fn int_init_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let Body::Fields(f) = &mut on.state.heap.get_mut(a[0].obj()?).body else {
+        return None;
+    };
+    *f.first_mut()? = a[1];
+    Some(Value::Void)
+}
+
+/// The conversions every numeric wrapper offers, from its `value`; the
+/// leaf of `intValue()`, for those that hold an `int`.
+fn number_methods(
+    class: NativeClass,
+    convert: fn(Value) -> (i64, f64),
+    int_value: Option<LeafFn>,
+) -> NativeClass {
+    let class = class
         .method("byteValue", "()B", move |ctx, a| {
             Ok(Value::Int(i32::from(convert(value(ctx, a)).0 as i8)))
         })
@@ -279,7 +306,12 @@ fn number_methods(class: NativeClass, convert: fn(Value) -> (i64, f64)) -> Nativ
         })
         .method("intValue", "()I", move |ctx, a| {
             Ok(Value::Int(convert(value(ctx, a)).0 as i32))
-        })
+        });
+    let class = match int_value {
+        Some(leaf) => class.leaf(leaf),
+        None => class,
+    };
+    class
         .method("longValue", "()J", move |ctx, a| {
             Ok(Value::Long(convert(value(ctx, a)).0))
         })
@@ -331,6 +363,7 @@ fn small_integer(
         .method("<init>", &format!("({desc})V"), |ctx, a| {
             set_value(ctx, a, a[1])
         })
+        .leaf(int_init_leaf)
         .method("<init>", "(Ljava/lang/String;)V", move |ctx, a| {
             let n = parse(ctx, a[1], 10, i64::from(min), i64::from(max))?;
             set_value(ctx, a, Value::Int(n as i32))
@@ -382,7 +415,7 @@ fn small_integer(
             &format!("({desc})Ljava/lang/String;"),
             |ctx, a| string_value(ctx, &a[0].int().to_string()),
         );
-    number_methods(c, integral)
+    number_methods(c, integral, Some(int_value_leaf))
 }
 
 fn integer() -> NativeClass {
@@ -479,7 +512,7 @@ fn long() -> NativeClass {
         .static_method("toBinaryString", "(J)Ljava/lang/String;", |ctx, a| {
             string_value(ctx, &unsigned_string(a[0].long() as u64, 1))
         });
-    number_methods(c, integral)
+    number_methods(c, integral, None)
 }
 
 fn float() -> NativeClass {
@@ -551,7 +584,7 @@ fn float() -> NativeClass {
                 f64::from(a[1].float()),
             )))
         });
-    number_methods(c, floating)
+    number_methods(c, floating, None)
 }
 
 fn double() -> NativeClass {
@@ -618,7 +651,7 @@ fn double() -> NativeClass {
         .static_method("compare", "(DD)I", |_, a| {
             Ok(Value::Int(compare_float(a[0].double(), a[1].double())))
         });
-    number_methods(c, floating)
+    number_methods(c, floating, None)
 }
 
 /// `Double.compare`: NaN is greater than everything, -0.0 less than 0.0.

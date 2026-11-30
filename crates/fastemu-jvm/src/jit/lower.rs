@@ -108,6 +108,54 @@ pub(crate) enum Unfit {
     Failed(String),
 }
 
+/// A method of `Math` that compiled code computes in place of the call,
+/// as its leaf computes it: the absolute value of a number of any kind,
+/// the larger and the smaller of two `int`s or two `long`s. Games call
+/// them more than any other native. (`max` and `min` of floating point
+/// keep the call, for the NaN their leaf answers.)
+#[derive(Clone, Copy, Debug)]
+enum Math {
+    Abs(K),
+    Max(K),
+    Min(K),
+}
+
+impl Math {
+    /// What `m` computes, if it is one of these methods: a native of the
+    /// library's `java/lang/Math`, with its leaf, which no class of a
+    /// game can be.
+    fn of(m: &Method) -> Option<Self> {
+        if &*m.class_name != "java/lang/Math" || !matches!(m.body, MethodBody::Native(_, Some(_))) {
+            return None;
+        }
+        Some(match (&*m.name, &*m.desc) {
+            ("abs", "(I)I") => Math::Abs(K::Int),
+            ("abs", "(J)J") => Math::Abs(K::Long),
+            ("abs", "(F)F") => Math::Abs(K::Float),
+            ("abs", "(D)D") => Math::Abs(K::Double),
+            ("max", "(II)I") => Math::Max(K::Int),
+            ("max", "(JJ)J") => Math::Max(K::Long),
+            ("min", "(II)I") => Math::Min(K::Int),
+            ("min", "(JJ)J") => Math::Min(K::Long),
+            _ => return None,
+        })
+    }
+
+    /// The kind of its operands and of its result.
+    fn kind(self) -> K {
+        match self {
+            Math::Abs(k) | Math::Max(k) | Math::Min(k) => k,
+        }
+    }
+
+    fn args(self) -> usize {
+        match self {
+            Math::Abs(_) => 1,
+            Math::Max(_) | Math::Min(_) => 2,
+        }
+    }
+}
+
 /// The kind of a value in compiled code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum K {
@@ -1319,6 +1367,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.call_empty(method, at, args, receiver);
             return;
         }
+        if matches!(m.body, MethodBody::Native(_, Some(_))) {
+            self.call_leaf(method, at, args, receiver);
+            return;
+        }
         self.spill();
         self.store_budget();
         let len = self.stack.len();
@@ -1570,6 +1622,112 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.reload_after_call();
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
+    }
+
+    /// A call of `method`, a native with a leaf, at `at`, with `args`
+    /// slots of arguments, `this` among them when `receiver`: through the
+    /// `call_leaf` helper, which runs the leaf without a native frame and
+    /// the native's body only when the leaf does not answer. A `null`
+    /// receiver goes to the `call` helper, which throws as the interpreter
+    /// does.
+    fn call_leaf(&mut self, method: MethodId, at: u32, args: usize, receiver: bool) {
+        self.spill();
+        self.store_budget();
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let id = self.int(method.to_raw() as i32);
+        if receiver {
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            let null = self.b.create_block();
+            self.b.set_cold_block(null);
+            self.b.ins().brif(this, on, &[], null, &[]);
+            self.b.switch_to_block(null);
+            let cell = self.int(NO_CELL as i32);
+            self.call_through(at, len, id, cell, join);
+            self.b.switch_to_block(on);
+        }
+        let sig = self.known_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call_leaf as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let call = self.b.ins().call_indirect(sig, f, &[self.env, pc, top, id]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
+        self.b.switch_to_block(join);
+        self.reload_after_call();
+    }
+
+    /// A call of `method`, the method of `Math` that `op` computes, at
+    /// `at`, with its arguments on top of the stack: the operation in
+    /// place, its result in their place. The call counts in the budget,
+    /// with the safepoint at 0, as the interpreter counts it, and the
+    /// leaf allocates nothing, so the check after it finds what it found
+    /// before. A heap that asked for a collection, which that check runs
+    /// at once, sends the call to the `call_leaf` helper, which runs it
+    /// as the interpreter does.
+    fn call_math(&mut self, method: MethodId, at: u32, op: Math) {
+        let k = op.kind();
+        let w = k.slots();
+        let len = self.stack.len();
+        let first = len - op.args() * w;
+        let a = self.peek(first, k);
+        let b = (op.args() == 2).then(|| self.peek(first + w, k));
+        let result = self.var(self.stack_slot(first), k);
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        let flag = self.env_word(ENV_GC_FLAG);
+        let asked = self.b.ins().uload8(types::I32, self.flags, flag, 0);
+        let count = self.b.create_block();
+        self.b.ins().brif(asked, slow, &[], count, &[]);
+        self.b.switch_to_block(count);
+        let back = self.count_call(at, len);
+        let v = self.math(op, a, b);
+        self.b.def_var(result, v);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(back);
+        self.reload_after_call();
+        let v = self.math(op, a, b);
+        self.b.def_var(result, v);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow);
+        self.spill();
+        self.store_budget();
+        let sig = self.known_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call_leaf as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let id = self.int(method.to_raw() as i32);
+        let call = self.b.ins().call_indirect(sig, f, &[self.env, pc, top, id]);
+        let status = self.b.inst_results(call)[0];
+        let back = self.b.create_block();
+        self.leave_if(status, back);
+        self.b.switch_to_block(back);
+        self.reload_after_call();
+        self.drop_slots(op.args() * w);
+        self.take(k, at);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+    }
+
+    /// `op` of `a` and, for two operands, `b`.
+    fn math(&mut self, op: Math, a: Value, b: Option<Value>) -> Value {
+        let ins = self.b.ins();
+        match (op, b) {
+            (Math::Abs(K::Float | K::Double), _) => ins.fabs(a),
+            (Math::Abs(_), _) => ins.iabs(a),
+            (Math::Max(_), Some(b)) => ins.smax(a, b),
+            (Math::Min(_), Some(b)) => ins.smin(a, b),
+            (Math::Max(_) | Math::Min(_), None) => unreachable!("max and min take two operands"),
+        }
     }
 
     /// Counts the call at `at` in the budget, with `len` slots of stack:
@@ -1873,6 +2031,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let machine = self.machine;
         let known = known_target(self.pool, machine.state, machine.methods, insn);
+        if let Some(method) = known
+            && let Some(op) = Math::of(machine.methods.method(method))
+        {
+            self.call_math(method, at, op);
+            return Ok(());
+        }
         if let Some(choice) = self.choose(insn, known, args) {
             let call = Call {
                 at,

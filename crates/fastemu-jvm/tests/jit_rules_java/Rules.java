@@ -358,6 +358,27 @@ public class Rules {
         }
         return sum + (last == null ? 0 : last.value);
     }
+
+    // Strings, entries and elements that library leaves make, without a
+    // native frame: a buffer's appends and toString, a table's new keys
+    // and a vector's elements, one string in a hundred kept. The leaf that
+    // passes the heap's threshold asks for a collection, which the check
+    // right after it runs, with what the leaf made on the stack.
+    static int leafChurn(int n) {
+        java.util.Vector keep = new java.util.Vector();
+        java.util.Hashtable table = new java.util.Hashtable();
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            StringBuffer b = new StringBuffer();
+            String s = b.append("k").append(i % 5000).append('.').toString();
+            if (i % 100 == 0) {
+                keep.addElement(s);
+            }
+            table.put(s, s);
+            sum += s.length() + Math.max(i & 7, 3) + table.size();
+        }
+        return sum + keep.size() * 7;
+    }
 }
 
 class Boom {

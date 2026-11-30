@@ -746,6 +746,30 @@ fn the_collections_a_compiled_allocation_loop_runs_free_and_keep_what_the_interp
 }
 
 #[test]
+fn the_collections_a_loop_of_library_leaves_runs_free_and_keep_what_the_interpreters_do() {
+    let Some(classes) = compiled("leaf churn") else {
+        return;
+    };
+    let mut runs = Vec::new();
+    for jit in MODES {
+        let (vm, _) = machine(classes, jit, 1 << 20, VmLimits::default());
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            let got = call(&vm, "leafChurn", "(I)I", vec![Value::Int(30_000)]);
+            run.push((got, counted(vm.heap_stats())));
+        }
+        runs.push((jit.mode, run));
+    }
+    let (_, want) = &runs[0];
+    assert!(matches!(want[0].0, Ok(Value::Int(_))), "{:?}", want[0]);
+    // Some 6 MB of strings and buffers on a heap of 1 MiB.
+    assert!(want[0].1[2] >= 3, "{:?}", want[0]);
+    for (mode, run) in &runs {
+        assert_eq!(run, want, "{mode:?}");
+    }
+}
+
+#[test]
 fn past_the_limit_of_code_methods_stay_interpreted_and_say_so_once() {
     let Some(classes) = compiled("limit") else {
         return;
