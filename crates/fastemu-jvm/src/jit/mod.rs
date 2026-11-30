@@ -178,6 +178,9 @@ pub struct JitStats {
     /// directly: each whose target had code when the caller compiled, and
     /// each time a site's cell took a target that has code since.
     pub direct_calls: u64,
+    /// Calls of compiled code that run their target in place: each copy
+    /// of a method that compiled code holds inlined at a call site.
+    pub inlined: u64,
     /// Bytes of compiled code the machine holds, in whole pages.
     pub code_bytes: u64,
     /// Time spent compiling, in microseconds.
@@ -293,6 +296,7 @@ pub(crate) struct Machine {
     exits: AtomicU64,
     loops_entered: AtomicU64,
     direct_calls: AtomicU64,
+    inlined: AtomicU64,
     compile_nanos: AtomicU64,
 }
 
@@ -337,6 +341,7 @@ impl Machine {
             exits: AtomicU64::new(0),
             loops_entered: AtomicU64::new(0),
             direct_calls: AtomicU64::new(0),
+            inlined: AtomicU64::new(0),
             compile_nanos: AtomicU64::new(0),
         };
         (machine, refused)
@@ -383,6 +388,7 @@ impl Machine {
             exits: get(&self.exits),
             loops_entered: get(&self.loops_entered),
             direct_calls: get(&self.direct_calls),
+            inlined: get(&self.inlined),
             code_bytes: self.code_bytes.load(Ordering::Relaxed) as u64,
             compile_micros: get(&self.compile_nanos) / 1000,
         }
@@ -491,18 +497,19 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
         return;
     };
     jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
-    let direct = lowered.direct;
+    let (direct, inlined) = (lowered.direct, lowered.inlined);
     let compiled = Compiled::new(
         chunk,
         lowered.headers,
         m.id,
-        code.max_locals,
-        code.max_stack,
+        (code.max_locals, code.max_stack),
         lowered.sites,
+        lowered.slots,
     );
     if m.jit.code.set(Box::new(compiled)).is_ok() {
         jit.compiled.fetch_add(1, Ordering::Relaxed);
         jit.count_direct(direct);
+        jit.inlined.fetch_add(inlined, Ordering::Relaxed);
     }
 }
 
@@ -533,6 +540,7 @@ fn lower_method<'m>(
     let kinds = check_kinds(&sig, &bytecode.attr, code, &bytecode.pool.cp)
         .map_err(|_| lower::Unfit::Refused)?;
     let machine = lower::Machine {
+        method: m.id,
         pool: &bytecode.pool,
         state: &ctx.state,
         methods: &ctx.shared.methods,
@@ -570,13 +578,22 @@ pub(crate) fn has_room(ctx: &Ctx<'_>) -> bool {
     crate::thread::stack_here().saturating_sub(ctx.stack_floor) >= STACK_ROOM
 }
 
+/// Whether the thread has the slots `code` reaches from its frame's first
+/// slot `bp`: those of the frames of the methods it inlines too, which
+/// `push_frame` did not reserve. Takes them if it may, as `push_frame`
+/// does.
+#[cfg(feature = "jit")]
+fn has_slots(ctx: &mut Ctx<'_>, code: &Compiled, bp: usize) -> bool {
+    ctx.thread.reserve(bp + code.slots()).is_ok()
+}
+
 /// The last step of the interpreter's call of `m`, which has compiled
 /// code `code`, once its frame is pushed with its arguments from
 /// `new_bp`: runs the code. Answers as the call does: `Ok(false)` when
 /// the method returned, with its result on the caller's stack and `sp`
 /// past it, as for a native; `Ok(true)` when the interpreter goes on in
 /// its frame, because the code left it or the thread has not the stack
-/// to run it; an error with the frame still on top.
+/// or the slots to run it; an error with the frame still on top.
 #[cfg(feature = "jit")]
 pub(crate) fn call(
     ctx: &mut Ctx<'_>,
@@ -585,7 +602,7 @@ pub(crate) fn call(
     new_bp: usize,
     sp: &mut usize,
 ) -> Result<bool, Fault> {
-    if !has_room(ctx) {
+    if !has_room(ctx) || !has_slots(ctx, code, new_bp) {
         return Ok(true);
     }
     match enter::run(ctx, code, 0) {
@@ -641,7 +658,8 @@ pub(crate) fn invoke(
     code: &Compiled,
     base: usize,
 ) -> JResult<Value> {
-    if !has_room(ctx) {
+    let bp = ctx.thread.frames[base].bp as usize;
+    if !has_room(ctx) || !has_slots(ctx, code, bp) {
         return crate::interp::resume(ctx, base);
     }
     match enter::run(ctx, code, 0) {
@@ -686,7 +704,9 @@ pub(crate) enum Resumed {
 
 /// Goes on in the compiled code of the frame on top of the thread's
 /// stack, at the loop its `pc` is the header of, which
-/// [`Compiled::loop_entry`] has. The frame is written back.
+/// [`Compiled::loop_entry`] has. The frame is written back. A thread that
+/// cannot have the slots of the frames the code inlines goes on in the
+/// interpreter.
 #[cfg(feature = "jit")]
 pub(crate) fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Resumed, Fault> {
     let shared: &VmShared = ctx.shared;
@@ -697,6 +717,9 @@ pub(crate) fn resume_loop(ctx: &mut Ctx<'_>) -> Result<Resumed, Fault> {
     let entry = code
         .loop_entry(pc)
         .expect("the frame is at a loop's header");
+    if !has_slots(ctx, code, bp) {
+        return Ok(Resumed::Exited);
+    }
     shared.jit.loops_entered.fetch_add(1, Ordering::Relaxed);
     match enter::run(ctx, code, entry)? {
         Outcome::Returned => Ok(Resumed::Returned(result(ctx, m, bp))),

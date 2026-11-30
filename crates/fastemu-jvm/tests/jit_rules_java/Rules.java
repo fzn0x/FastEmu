@@ -258,6 +258,106 @@ public class Rules {
         }
         return kept + (last == null ? 0 : 1);
     }
+
+    // Small methods that compiled code inlines into its callers once they
+    // have run, two levels deep at most.
+    static int inlineDepth;
+    Rules inlineNext;
+
+    static int inlinePlusOne(int n) {
+        return n + 1;
+    }
+
+    static int inlineQuotient(int a, int b) {
+        return a / b;
+    }
+
+    static int inlineQuotientPlus(int a, int b) {
+        return inlineQuotient(a, b) + 1;
+    }
+
+    static int inlineAt(int[] a, int i) {
+        return a[i];
+    }
+
+    // A virtual call, with one class of receivers.
+    int inlineNextX() {
+        return inlineNext.x;
+    }
+
+    // Each of these throws inside a method compiled code inlined: a null
+    // field in a getter, an index past an array's end, and a division by
+    // zero two levels down.
+    static int inlineField(int k) {
+        Rules ok = new Rules();
+        ok.inlineNext = ok;
+        Rules bad = new Rules();
+        return ok.inlineNextX() + bad.inlineNextX() + k;
+    }
+
+    static int inlineIndex(int n, int i) {
+        int[] a = new int[n];
+        return inlineAt(a, 0) + inlineAt(a, i);
+    }
+
+    static int inlineDivide(int a, int b) {
+        return inlineQuotientPlus(a, 1) + inlineQuotientPlus(a, b);
+    }
+
+    // A loop that never ends, of calls compiled code inlines, one of them
+    // two levels down: only the calls and the loop's branch count against
+    // the budget.
+    static void inlineSpin() {
+        int n = 0;
+        while (true) {
+            n = inlineQuotientPlus(n, 3) + inlinePlusOne(n);
+        }
+    }
+
+    // A recursion whose every level first calls a method compiled code
+    // inlines: at the frame limit, that call is the one that overflows.
+    static int inlineRecurse(int n) {
+        inlineDepth++;
+        return inlinePlusOne(n) + inlineRecurse(n + 1);
+    }
+
+    static int inlineOverflow() {
+        inlineDepth = 0;
+        try {
+            inlineRecurse(0);
+        } catch (StackOverflowError e) {
+            return inlineDepth;
+        }
+        return -1;
+    }
+
+    // Objects made through a constructor compiled code inlines, which
+    // calls `Object.<init>` in turn: the collections the heap asks for run
+    // at that call, as interpreted, with the frames the interpreter has.
+    static final class InlineCell {
+        final int value;
+        final InlineCell link;
+
+        InlineCell(int value, InlineCell link) {
+            this.value = value;
+            this.link = link;
+        }
+    }
+
+    static int inlineCells(int n) {
+        Object[] keep = new Object[n / 1000 + 1];
+        InlineCell last = null;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            InlineCell c = new InlineCell(i & 7, last);
+            if (i % 1000 == 0) {
+                keep[i / 1000] = c;
+            }
+            sum += c.value;
+            last = (i & 15) == 0 ? null : c;
+        }
+        return sum + (last == null ? 0 : last.value);
+    }
 }
 
 class Boom {

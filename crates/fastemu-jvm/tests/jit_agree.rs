@@ -1,9 +1,12 @@
 //! Compiled and interpreted arithmetic agree: methods generated from a
 //! seed, of `int`, `long`, `float` and `double` arithmetic, conversions,
-//! compares, loops, switches and divisions that may throw, run on the JDK
-//! and on FastEmu with every method interpreted and with every method
-//! compiled at its first call, by each of the register allocators
-//! Cranelift has. The four outputs must match.
+//! compares, loops, switches, divisions that may throw and calls of small
+//! static methods, some of which call another, run on the JDK and on
+//! FastEmu with every method interpreted, with every method compiled at
+//! its first call, by each of the register allocators Cranelift has, and
+//! with every method compiled at its second call, when the small methods
+//! it calls have run and compiled code inlines them, so their divisions
+//! throw from inside its code. The five outputs must match.
 //!
 //! The program is written as Java and compiled with `javac --release 8`,
 //! so its methods carry the stack maps compiled code needs. The JDK comes
@@ -24,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fastemu_core::{LogLevel, LogLine};
-use fastemu_jvm::{DirSource, JitConfig, JitMode, JitStats, Vm, VmConfig};
+use fastemu_jvm::{DirSource, JitConfig, JitMode, JitStats, Vm, VmConfig, VmLimits};
 
 /// The reference JVM's flags that keep its own messages out of the
 /// output compared: no perf-data file, whose lock HotSpot warns about
@@ -89,6 +92,34 @@ enum Ty {
 const TYPES: [Ty; 4] = [Ty::Int, Ty::Long, Ty::Float, Ty::Double];
 
 impl Ty {
+    /// The small static methods of this type that a generated method
+    /// calls with two values of it, each at most 35 bytes of bytecode with
+    /// no loop, so that compiled code inlines them; the second of `int` and
+    /// of `double` calls the first.
+    fn leaves(self) -> [(&'static str, &'static str); 2] {
+        match self {
+            Ty::Int => [
+                ("leafI0", "return x / y;"),
+                (
+                    "leafI1",
+                    "return x > y ? x - y : leafI0(y, x | 1) + (x << 3);",
+                ),
+            ],
+            Ty::Long => [
+                ("leafL0", "return x * 31L + (y ^ (y >>> 7));"),
+                ("leafL1", "return x < y ? x % y : y - x;"),
+            ],
+            Ty::Float => [
+                ("leafF0", "return x * y - x / 2.0f;"),
+                ("leafF1", "return x > y ? x % y : -y;"),
+            ],
+            Ty::Double => [
+                ("leafD0", "return x < y ? x : y * 0.5;"),
+                ("leafD1", "return (x + y) * leafD0(x, -y);"),
+            ],
+        }
+    }
+
     fn prefix(self) -> &'static str {
         match self {
             Ty::Int => "i",
@@ -193,7 +224,7 @@ impl Gen {
             };
         }
         let d = depth - 1;
-        match self.rng.below(6) {
+        match self.rng.below(7) {
             // A conversion from another type.
             0 => {
                 let from = *self.rng.pick(&TYPES);
@@ -215,6 +246,13 @@ impl Gen {
             2 => {
                 let a = self.expr(ty, d);
                 format!("(- {a})")
+            }
+            // A call of a small method, which compiled code inlines.
+            6 => {
+                let (name, _) = *self.rng.pick(&ty.leaves());
+                let a = self.expr(ty, d);
+                let b = self.expr(ty, d);
+                format!("{name}({a}, {b})")
             }
             _ => {
                 let ops: &[&str] = match ty {
@@ -341,6 +379,14 @@ impl Gen {
     fn program(&mut self, methods: usize) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "public final class Agree {{");
+        for ty in TYPES {
+            for (name, body) in ty.leaves() {
+                let t = ty.name();
+                let _ = writeln!(out, "    static {t} {name}({t} x, {t} y) {{");
+                let _ = writeln!(out, "        {body}");
+                let _ = writeln!(out, "    }}");
+            }
+        }
         for n in 0..methods {
             self.method(&mut out, n);
         }
@@ -396,19 +442,19 @@ fn env_or(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Runs `Agree` on FastEmu in `mode`, with methods over `fast_above`
-/// instructions compiled by the single-pass allocator: what it printed,
-/// and the compiler's counts.
-fn run_fastemu(classes: &Path, mode: JitMode, fast_above: usize) -> (String, JitStats) {
+/// Runs `Agree` on FastEmu with compiling `jit`: what it printed, and the
+/// compiler's counts.
+fn run_fastemu(classes: &Path, jit: JitConfig) -> (String, JitStats) {
+    let mode = jit.mode;
     let lines: Arc<Mutex<Vec<LogLine>>> = Arc::default();
     let sink = Arc::clone(&lines);
     let config = VmConfig {
         log: Arc::new(move |line| sink.lock().unwrap().push(line)),
-        jit: JitConfig {
-            mode,
-            max_insns: usize::MAX,
-            fast_above,
-            ..JitConfig::default()
+        jit,
+        // Room for the code of a long run's every method.
+        limits: VmLimits {
+            max_code_bytes: 256 << 20,
+            ..VmLimits::default()
         },
         ..VmConfig::default()
     };
@@ -494,7 +540,11 @@ fn generated_methods_give_the_same_results_interpreted_and_compiled() {
         .to_owned();
     assert_eq!(want.lines().count(), methods * 6, "the JDK ran every call");
 
-    let (interpreted, _) = run_fastemu(&dir, JitMode::Off, 500);
+    let off = JitConfig {
+        mode: JitMode::Off,
+        ..JitConfig::default()
+    };
+    let (interpreted, _) = run_fastemu(&dir, off);
     assert!(
         interpreted == want,
         "seed {seed}, interpreted: {}",
@@ -503,7 +553,13 @@ fn generated_methods_give_the_same_results_interpreted_and_compiled() {
     // With the default allocator, and with the single-pass one that long
     // methods take.
     for fast_above in [usize::MAX, 0] {
-        let (compiled, stats) = run_fastemu(&dir, JitMode::Eager, fast_above);
+        let eager = JitConfig {
+            mode: JitMode::Eager,
+            max_insns: usize::MAX,
+            fast_above,
+            ..JitConfig::default()
+        };
+        let (compiled, stats) = run_fastemu(&dir, eager);
         assert!(
             compiled == want,
             "seed {seed}, compiled, single-pass above {fast_above}: {}",
@@ -515,5 +571,24 @@ fn generated_methods_give_the_same_results_interpreted_and_compiled() {
             assert!(stats.compiled >= methods as u64 + 2, "{stats:?}");
             assert_eq!(stats.failed, 0, "{stats:?}");
         }
+    }
+    // Every method compiled at its second call, with the small methods it
+    // calls inlined.
+    let hot = JitConfig {
+        mode: JitMode::On,
+        call_threshold: 2,
+        loop_threshold: 1,
+        max_insns: usize::MAX,
+        ..JitConfig::default()
+    };
+    let (compiled, stats) = run_fastemu(&dir, hot);
+    assert!(
+        compiled == want,
+        "seed {seed}, compiled at the second call: {}",
+        first_difference(&want, &compiled)
+    );
+    if cfg!(feature = "jit") {
+        assert!(stats.inlined > 0, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
     }
 }

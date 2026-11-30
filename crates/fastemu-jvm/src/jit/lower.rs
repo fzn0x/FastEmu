@@ -32,8 +32,16 @@
 //! A backward branch takes one off the thread's safepoint budget, as the
 //! interpreter's does, and when it runs out the function calls the
 //! safepoint helper with the stack written back.
+//!
+//! A small method that compiles in place, called where the target is
+//! known or guarded by the receiver's class, is translated into its
+//! caller: its locals and stack are the slots its frame would have, above
+//! its caller's stack, and its return goes on in the caller. An exit
+//! inside it writes the frames back that the interpreter would have, one
+//! for each method inlined there.
 
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
@@ -47,13 +55,13 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use super::enter::{
-    self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC,
-    ENV_FRAMES, ENV_FRAMES_CAP, ENV_FRAMES_LEN, ENV_GC_FLAG, ENV_MAX_FRAMES, ENV_SLOTS,
-    ENV_SLOTS_LEN, ENV_STACK_LIMIT, ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED,
-    FRAME_BP, FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL,
-    RECORD_ENTRY, RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
+    self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_FRAMES, ENV_FRAMES_CAP,
+    ENV_FRAMES_LEN, ENV_GC_FLAG, ENV_MAX_FRAMES, ENV_SLOTS, ENV_SLOTS_LEN, ENV_STACK_LIMIT,
+    ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED, FRAME_BP, FRAME_BYTES,
+    FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL, RECORD_ENTRY,
+    RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
 };
-use crate::class::{InitState, Method, MethodArena, MethodBody, MethodId, RtPool};
+use crate::class::{ClassId, InitState, Method, MethodArena, MethodBody, MethodId, RtPool};
 use crate::classfile::Constant;
 use crate::descriptor::Kind;
 use crate::heap::{BodyKind, KIND_BITS, NO_CLASS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
@@ -83,6 +91,11 @@ pub(crate) struct Lowered {
     /// The call sites whose target had compiled code when the method
     /// compiled, which the code calls directly.
     pub(crate) direct: u64,
+    /// The slots from the frame's first that the code reaches: to the end
+    /// of its own frame, or of the deepest frame of a method it inlines.
+    pub(crate) slots: u32,
+    /// The methods the code inlines, a copy at each call site.
+    pub(crate) inlined: u64,
 }
 
 /// Why a method did not compile.
@@ -239,6 +252,9 @@ struct Exit {
     at: u32,
     /// The stack it writes back.
     stack: Vec<Entry>,
+    /// The method inlined where it leaves, as an index of
+    /// [`Lower::scopes`]: 0 for the compiled method's own code.
+    scope: usize,
 }
 
 /// A slot's contents while the stack is rearranged.
@@ -252,6 +268,8 @@ enum Moved {
 /// holds the VM lock, and what it reads here never changes back: a
 /// resolved entry stays resolved, an initialized class initialized.
 pub(crate) struct Machine<'a> {
+    /// The method that compiles, which never inlines itself.
+    pub(crate) method: MethodId,
     /// The constant pool of the method's class.
     pub(crate) pool: &'a RtPool,
     pub(crate) state: &'a VmState,
@@ -294,11 +312,11 @@ pub(crate) fn lower(
     let mut lower = Lower::new(b, isa, code, kinds, machine);
     lower.sites = sites.as_ptr().expose_provenance();
     lower.prologue(&headers)?;
-    lower.body()?;
+    lower.body_of(kinds, false)?;
     lower.fill_exits();
     lower.b.seal_all_blocks();
     lower.b.finalize(isa.frontend_config());
-    let direct = lower.direct;
+    let (direct, slots, inlined) = (lower.direct, lower.slots, lower.inlined);
 
     let mut ctx = Context::for_function(func);
     let compiled = ctx
@@ -312,6 +330,8 @@ pub(crate) fn lower(
         headers,
         sites,
         direct,
+        slots,
+        inlined,
     })
 }
 
@@ -404,7 +424,10 @@ fn headers(code: &Code) -> Result<Vec<u32>, Unfit> {
 
 struct Lower<'a, 'b> {
     b: FunctionBuilder<'b>,
+    /// The code being translated: the compiled method's, or that of the
+    /// method inlined where the translation is, with its pool.
     code: &'a Code,
+    pool: &'a RtPool,
     kinds: &'a Kinds,
     machine: &'a Machine<'a>,
     ptr: Type,
@@ -416,9 +439,14 @@ struct Lower<'a, 'b> {
     /// The address of the frame's first slot.
     base: Variable,
     budget: Variable,
+    /// The locals of the method being translated, and where they start,
+    /// from the compiled frame's first slot: 0 for the compiled method,
+    /// and the slot an inlined method's frame would start at for it.
     max_locals: u32,
+    at_base: u32,
     /// The variable of each slot of the frame, numbered from its first,
-    /// and kind.
+    /// and kind. An inlined method's slots follow its caller's, as their
+    /// frames would.
     vars: HashMap<(u32, K), Variable>,
     /// The block of each instruction that has one.
     blocks: HashMap<u32, Block>,
@@ -436,10 +464,15 @@ struct Lower<'a, 'b> {
     cache: Vec<[Variable; 4]>,
     /// The blocks that leave for the interpreter, filled after the body.
     exits: Vec<Exit>,
-    /// Where every exit ends, with the instruction and the stack's depth
-    /// as parameters: it stores them and the budget, and returns. Made on
-    /// first use, and filled after the body, as is `leave`.
+    /// Where every exit of the compiled method's own code ends, with the
+    /// instruction and the stack's depth as parameters: it writes them to
+    /// the method's frame, stores the budget, and returns. Made on first
+    /// use, and filled after the body, as is `leave`.
     tail: Option<Block>,
+    /// Where the exits inside each inlined method end, by scope, with the
+    /// instruction and the stack's depth as parameters: they write its
+    /// frames back and return. Filled after the body.
+    scope_tails: HashMap<usize, Block>,
     /// Where a helper's status other than 0 ends: it returns the status,
     /// its parameter.
     leave: Option<Block>,
@@ -449,6 +482,25 @@ struct Lower<'a, 'b> {
     next_site: usize,
     /// The call sites that call a target known to have code directly.
     direct: u64,
+    /// The methods inlined so far, the first the compiled method's own
+    /// code, and the one being translated. Exits after the body read
+    /// them.
+    scopes: Vec<Scope>,
+    scope: usize,
+    /// What the inlined method being translated runs at its calls, and
+    /// where its return goes on, with its result's kind; none in the
+    /// compiled method's own code.
+    plan: Option<Rc<Plan<'a>>>,
+    cont: Option<(Block, Option<K>)>,
+    /// The kinds the type check proved for each method tried for
+    /// inlining, or none for one it refused.
+    checked: HashMap<MethodId, Option<Rc<Kinds>>>,
+    /// The instructions inlined so far, which [`INLINE_INSNS`] bounds,
+    /// and the copies of methods.
+    inlined_insns: usize,
+    inlined: u64,
+    /// The slots from the frame's first that the code reaches.
+    slots: u32,
     safepoint: Option<SigRef>,
     known: Option<SigRef>,
     call: Option<SigRef>,
@@ -474,9 +526,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (env, bp) = (params[0], params[1]);
         let base = b.declare_var(ptr);
         let budget = b.declare_var(types::I32);
+        let max_locals = u32::from(code.max_locals);
         Self {
             b,
             code,
+            pool: machine.pool,
             kinds,
             machine,
             ptr,
@@ -486,7 +540,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             bp,
             base,
             budget,
-            max_locals: u32::from(code.max_locals),
+            max_locals,
+            at_base: 0,
             vars: HashMap::new(),
             blocks: HashMap::new(),
             stack: Vec::new(),
@@ -494,10 +549,28 @@ impl<'a, 'b> Lower<'a, 'b> {
             cache: Vec::new(),
             exits: Vec::new(),
             tail: None,
+            scope_tails: HashMap::new(),
             leave: None,
             sites: 0,
             next_site: 0,
             direct: 0,
+            scopes: vec![Scope {
+                parent: 0,
+                method: machine.method.to_raw(),
+                base: 0,
+                max_locals,
+                call: 0,
+                below: Vec::new(),
+                lazy: Vec::new(),
+                voids: Vec::new(),
+            }],
+            scope: 0,
+            plan: None,
+            cont: None,
+            checked: HashMap::new(),
+            inlined_insns: 0,
+            inlined: 0,
+            slots: max_locals + u32::from(code.max_stack) + 2,
             safepoint: None,
             known: None,
             call: None,
@@ -570,15 +643,20 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // Locals.
 
+    /// The frame slot of local `n` of the method being translated.
+    fn local(&self, n: u16) -> u32 {
+        self.at_base + u32::from(n)
+    }
+
     fn load_local(&mut self, n: u16, k: K) {
-        let var = self.var(u32::from(n), k);
+        let var = self.var(self.local(n), k);
         let v = self.b.use_var(var);
         self.push(k, v);
     }
 
     /// Stores into local `n`, and through to its slot.
     fn set_local(&mut self, n: u16, k: K, v: Value) {
-        let n = u32::from(n);
+        let n = self.local(n);
         let var = self.var(n, k);
         self.b.def_var(var, v);
         self.write_slot(n, k, v);
@@ -596,7 +674,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// The frame slot of stack slot `j`.
     fn stack_slot(&self, j: usize) -> u32 {
-        self.max_locals + j as u32
+        self.at_base + self.max_locals + j as u32
     }
 
     fn push(&mut self, k: K, v: Value) {
@@ -695,10 +773,21 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     /// Leaves for the interpreter at instruction `at`, with the stack as it
-    /// is before it.
+    /// is before it. Inside an inlined method the frames of the methods
+    /// inlined there are written first, and the interpreter goes on in the
+    /// innermost.
     fn exit(&mut self, at: u32) {
-        self.spill();
         let depth = self.stack.len();
+        self.spill();
+        if self.scope != 0 {
+            let pc = self.int(at as i32);
+            let depth = self.int(depth as i32);
+            let tail = self.scope_tail(self.scope);
+            self.b
+                .ins()
+                .jump(tail, &[BlockArg::Value(pc), BlockArg::Value(depth)]);
+            return;
+        }
         self.exit_written(at, depth);
     }
 
@@ -716,6 +805,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn exit_block(&mut self, at: u32) -> Block {
         if let Some(e) = self.exits.last()
             && e.at == at
+            && e.scope == self.scope
             && e.stack == self.stack
         {
             return e.block;
@@ -726,6 +816,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             block,
             at,
             stack: self.stack.clone(),
+            scope: self.scope,
         });
         block
     }
@@ -765,22 +856,45 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     /// Fills the exits' blocks, then the blocks they and the helpers end
-    /// in. Each exit writes its stack back. The values come from the
-    /// branches to it, which all leave the stack's slots as they were.
+    /// in. Each exit writes its stack back, in the method inlined where it
+    /// leaves. The values come from the branches to it, which all leave
+    /// the stack's slots as they were.
     fn fill_exits(&mut self) {
         for exit in std::mem::take(&mut self.exits) {
             self.b.switch_to_block(exit.block);
             self.stack = exit.stack;
+            self.scope = exit.scope;
+            self.at_base = self.scopes[exit.scope].base;
+            self.max_locals = self.scopes[exit.scope].max_locals;
             self.exit(exit.at);
         }
+        // Each inlined method's frames, written back, and then the
+        // interpreter goes on in the innermost.
+        let mut tails: Vec<(usize, Block)> = self.scope_tails.drain().collect();
+        tails.sort_unstable_by_key(|&(scope, _)| scope);
+        for (scope, tail) in tails {
+            self.b.switch_to_block(tail);
+            self.scope = scope;
+            let (pc, depth) = (self.b.block_params(tail)[0], self.b.block_params(tail)[1]);
+            self.write_frames(pc, depth);
+            self.store_budget();
+            let status = self.int(EXITED as i32);
+            self.b.ins().return_(&[status]);
+        }
+        self.scope = 0;
+        self.at_base = 0;
+        self.max_locals = self.scopes[0].max_locals;
         self.stack.clear();
         if let Some(tail) = self.tail {
+            // The frame on top is the compiled method's own: it goes on at
+            // `pc`, with `depth` slots of stack.
             self.b.switch_to_block(tail);
             let (pc, depth) = (self.b.block_params(tail)[0], self.b.block_params(tail)[1]);
-            self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
-            self.b
-                .ins()
-                .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
+            let frame = self.own_frame();
+            self.b.ins().store(self.flags, pc, frame, FRAME_PC);
+            let sp = self.b.ins().iadd(self.bp, depth);
+            let sp = self.b.ins().iadd_imm_s(sp, i64::from(self.max_locals));
+            self.b.ins().store(self.flags, sp, frame, FRAME_SP);
             self.store_budget();
             let status = self.int(EXITED as i32);
             self.b.ins().return_(&[status]);
@@ -793,6 +907,19 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     fn ret(&mut self, k: Option<K>) {
+        // An inlined method's return goes on in its caller, with the result
+        // where the caller's stack takes it, the slot the frame would have
+        // started at.
+        if let Some((cont, want)) = self.cont {
+            debug_assert_eq!(k, want, "an inlined method returns its kind");
+            if let Some(k) = want {
+                let v = self.pop(k);
+                let var = self.var(self.at_base, k);
+                self.b.def_var(var, v);
+            }
+            self.b.ins().jump(cont, &[]);
+            return;
+        }
         if let Some(k) = k {
             let v = self.pop(k);
             self.write_slot(0, k, v);
@@ -901,6 +1028,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// status from the function unless it is 0. After it, the slots' new
     /// address and the budget are read again.
     fn call_helper(&mut self, f: usize, at: u32) {
+        debug_assert_eq!(self.scope, 0, "an inlined method calls no helper");
         self.spill();
         self.store_budget();
         let sig = self.safepoint_sig();
@@ -1174,16 +1302,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// The kind of the field that pool entry `index` names.
     fn field_kind(&self, index: u16) -> Result<K, Unfit> {
-        let cp = &self.machine.pool.cp;
-        let Some(Constant::FieldRef { .. }) = cp.get(index) else {
-            return Err(Unfit::Refused);
-        };
-        let desc = cp.member_ref(index).map_err(|_| Unfit::Refused)?.descriptor;
-        desc.bytes()
-            .next()
-            .and_then(Kind::from_tag)
-            .and_then(K::of_kind)
-            .ok_or(Unfit::Refused)
+        field_kind_in(self.pool, index)
     }
 
     /// A call of `method`, a known target, at `at`, with `args` slots of
@@ -1553,10 +1672,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, frames_len, room);
         // The callee's frame starts at its arguments.
-        let new_bp = self
-            .b
-            .ins()
-            .iadd_imm_s(self.bp, i64::from(self.max_locals) + (len - args) as i64);
+        let first_arg = self.stack_slot(len - args);
+        let new_bp = self.b.ins().iadd_imm_s(self.bp, i64::from(first_arg));
         let first = self.b.ins().uextend(ptr, new_bp);
         let end = self.b.ins().iadd(first, frame_slots);
         let slots = self.env_word(ENV_SLOTS_LEN);
@@ -1624,7 +1741,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             ptr,
             (enter::finish_call as *const ()).expose_provenance() as i64,
         );
-        let call = self.b.ins().call_indirect(sig, f, &[env, status]);
+        let frames = self.b.ins().ireduce(types::I32, frames_len);
+        let call = self.b.ins().call_indirect(sig, f, &[env, status, frames]);
         let status = self.b.inst_results(call)[0];
         self.leave_if(status, join);
     }
@@ -1632,6 +1750,16 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// The word of the record at `at`, an address or a count.
     fn env_word(&mut self, at: i32) -> Value {
         self.b.ins().load(self.ptr, self.flags, self.env, at)
+    }
+
+    /// The address of the compiled method's own frame, the last the record
+    /// counts.
+    fn own_frame(&mut self) -> Value {
+        let frames = self.env_word(ENV_FRAMES);
+        let count = self.env_word(ENV_FRAMES_LEN);
+        let offset = self.b.ins().imul_imm_u(count, FRAME_BYTES);
+        let offset = self.b.ins().iadd_imm_s(offset, -FRAME_BYTES);
+        self.b.ins().iadd(frames, offset)
     }
 
     /// Calls the `call` helper for the call at `at`, with `len` slots of
@@ -1696,7 +1824,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         s
     }
 
-    /// `finish_call`'s signature: the record and the callee's status.
+    /// `finish_call`'s signature: the record, the callee's status and the
+    /// frames up to the caller's.
     fn finish_sig(&mut self) -> SigRef {
         if let Some(s) = self.finish {
             return s;
@@ -1704,6 +1833,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let call_conv = self.b.func.signature.call_conv;
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(self.ptr));
+        sig.params.push(AbiParam::new(types::I32));
         sig.params.push(AbiParam::new(types::I32));
         sig.returns.push(AbiParam::new(types::I32));
         let s = self.b.import_signature(sig);
@@ -1727,7 +1857,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// the callee's frame starts, and the result where its return leaves
     /// it. A known target is called without being selected again.
     fn invoke(&mut self, at: u32, insn: Insn, index: u16, receiver: bool) -> Result<(), Unfit> {
-        let cp = &self.machine.pool.cp;
+        let cp = &self.pool.cp;
         let Some(Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. }) = cp.get(index)
         else {
             return Err(Unfit::Refused);
@@ -1738,8 +1868,23 @@ impl<'a, 'b> Lower<'a, 'b> {
         if args > self.stack.len() {
             return Err(Unfit::Refused);
         }
+        if self.scope != 0 {
+            return self.invoke_nested(at, args, receiver, K::of_kind(ret));
+        }
         let machine = self.machine;
-        match known_target(machine.pool, machine.state, machine.methods, insn) {
+        let known = known_target(self.pool, machine.state, machine.methods, insn);
+        if let Some(choice) = self.choose(insn, known, args) {
+            let call = Call {
+                at,
+                insn,
+                known,
+                args,
+                receiver,
+                ret: K::of_kind(ret),
+            };
+            return self.call_inlined(&call, choice);
+        }
+        match known {
             Some(method) => self.call_known(method, at, args, receiver),
             None if matches!(insn, I::InvokeVirtual(_) | I::InvokeInterface(_)) => {
                 self.call_cached(at, args);
@@ -1831,7 +1976,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// What pool entry `index` resolved to, if it has.
     fn resolved(&self, index: u16) -> Option<&'a Resolved> {
-        self.machine.pool.cache.get(index as usize)?.get()
+        self.pool.cache.get(index as usize)?.get()
     }
 
     /// Reads value of kind `k` at `addr` with its tag checked; one of
@@ -2069,10 +2214,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// Every instruction in order, from block to block.
-    fn body(&mut self) -> Result<(), Unfit> {
-        let kinds = self.kinds;
-        let mut live = false;
+    /// Every instruction of the method being translated, whose kinds are
+    /// `kinds`, in order, from block to block. With `entered`, the block
+    /// being translated goes on to its first.
+    fn body_of(&mut self, kinds: &Kinds, entered: bool) -> Result<(), Unfit> {
+        let mut live = entered;
         for i in 0..self.code.insns.len() {
             let at = i as u32;
             let frame = kinds.at(at);
@@ -2140,7 +2286,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             I::FStore(n) => self.store_local(n, K::Float),
             I::DStore(n) => self.store_local(n, K::Double),
             I::Iinc(n, d) => {
-                let var = self.var(u32::from(n), K::Int);
+                let var = self.var(self.local(n), K::Int);
                 let v = self.b.use_var(var);
                 let d = self.int(i32::from(d));
                 let v = self.b.ins().iadd(v, d);
@@ -2701,5 +2847,1027 @@ impl Lower<'_, '_> {
         self.take(K::Ref, at);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
+    }
+}
+
+// Inlining: a small method that compiles in place runs in its caller's
+// code, in the slots its frame would have, and an exit inside it writes
+// back the frames the interpreter would have had there.
+
+/// The most bytes of bytecode a method may have and inline, as HotSpot's
+/// `MaxInlineSize`.
+const INLINE_BYTES: usize = 35;
+/// The frames inlining goes down: a method inlined into the compiled one,
+/// and one inlined into that.
+const INLINE_DEPTH: u32 = 2;
+/// The most instructions inlined into one compiled method, which bounds
+/// its compile time.
+const INLINE_INSNS: usize = 400;
+/// The most classes of receivers a virtual call inlines for, and the
+/// most methods they select.
+const INLINE_CLASSES: usize = 4;
+const INLINE_TARGETS: usize = 2;
+
+/// A method that compiles in place at a call: its code and kinds, and what
+/// its own calls run.
+struct Plan<'a> {
+    method: &'a Method,
+    code: &'a Code,
+    pool: &'a RtPool,
+    kinds: Rc<Kinds>,
+    /// What each of its calls runs, by instruction.
+    calls: HashMap<u32, Nested<'a>>,
+    /// Its instructions and those of the methods it inlines in turn.
+    insns: usize,
+    /// The frames it stands for: its own, and one more when it inlines a
+    /// method in turn.
+    depth: u32,
+    /// The locals its code stores to.
+    stored: Vec<bool>,
+}
+
+/// What a call of an inlined method runs.
+#[derive(Clone)]
+enum Nested<'a> {
+    /// An empty method, which the call only counts.
+    Empty(MethodId),
+    /// A method inlined in turn.
+    Inline(Rc<Plan<'a>>),
+}
+
+/// What a call site of the compiled method's own code inlines.
+enum Choice<'a> {
+    /// Its target, which the call does not select.
+    Known(Rc<Plan<'a>>),
+    /// The methods a virtual call selects for the classes of receivers
+    /// initialized when the method compiled: each class's id with the
+    /// index of its method.
+    Guarded(Vec<(u32, usize)>, Vec<Rc<Plan<'a>>>),
+}
+
+/// A call site of the compiled method's own code: the instruction, its
+/// target if nothing is left to select, its slots of arguments, whether
+/// `this` is one of them, and the kind of its result.
+struct Call {
+    at: u32,
+    insn: Insn,
+    known: Option<MethodId>,
+    args: usize,
+    receiver: bool,
+    ret: Option<K>,
+}
+
+/// A method inlined at a call, as an exit inside it writes its frame
+/// back. The first is the compiled method's own code.
+struct Scope {
+    /// The scope of the method that calls it.
+    parent: usize,
+    method: u32,
+    /// The slot its frame starts at, from the compiled frame's first.
+    base: u32,
+    max_locals: u32,
+    /// The call in its caller.
+    call: u32,
+    /// Its caller's stack below the call's arguments.
+    below: Vec<Entry>,
+    /// The arguments its code never stores to, which reach their slots
+    /// only when its frame is written: the local and its kind.
+    lazy: Vec<(u32, K)>,
+    /// Its other locals that its code never stores to, `Void` in its
+    /// frame.
+    voids: Vec<u32>,
+}
+
+/// What the translation keeps of the method it leaves for one it inlines.
+struct Saved<'a> {
+    code: &'a Code,
+    pool: &'a RtPool,
+    max_locals: u32,
+    at_base: u32,
+    scope: usize,
+    plan: Option<Rc<Plan<'a>>>,
+    cont: Option<(Block, Option<K>)>,
+    blocks: HashMap<u32, Block>,
+}
+
+/// The kind of the field that entry `index` of `pool` names.
+fn field_kind_in(pool: &RtPool, index: u16) -> Result<K, Unfit> {
+    let cp = &pool.cp;
+    let Some(Constant::FieldRef { .. }) = cp.get(index) else {
+        return Err(Unfit::Refused);
+    };
+    let desc = cp.member_ref(index).map_err(|_| Unfit::Refused)?.descriptor;
+    desc.bytes()
+        .next()
+        .and_then(Kind::from_tag)
+        .and_then(K::of_kind)
+        .ok_or(Unfit::Refused)
+}
+
+/// The slots of arguments and the result's kind of method entry `index`
+/// of `pool`, as [`Lower::invoke`] reads them.
+fn call_shape(pool: &RtPool, index: u16) -> Option<(usize, Kind)> {
+    let cp = &pool.cp;
+    let Some(Constant::MethodRef { .. } | Constant::InterfaceMethodRef { .. }) = cp.get(index)
+    else {
+        return None;
+    };
+    crate::descriptor::method_shape(cp.member_ref(index).ok()?.descriptor)
+}
+
+/// Whether `insn` compiles in place with nothing about it to resolve: the
+/// constants, loads, stack instructions, arithmetic, conversions,
+/// compares, array elements but `aastore`'s, `arraylength` and returns.
+fn in_place(insn: Insn) -> bool {
+    use Insn as I;
+    matches!(
+        insn,
+        I::Nop
+            | I::AconstNull
+            | I::Iconst(_)
+            | I::Lconst(_)
+            | I::Fconst(_)
+            | I::Dconst(_)
+            | I::Load(_)
+            | I::ILoad(_)
+            | I::FLoad(_)
+            | I::LLoad(_)
+            | I::DLoad(_)
+            | I::Iaload
+            | I::Laload
+            | I::Faload
+            | I::Daload
+            | I::Aaload
+            | I::Baload
+            | I::Caload
+            | I::Saload
+            | I::Iastore
+            | I::Lastore
+            | I::Fastore
+            | I::Dastore
+            | I::Bastore
+            | I::Castore
+            | I::Sastore
+            | I::Pop
+            | I::Pop2
+            | I::Dup
+            | I::DupX1
+            | I::DupX2
+            | I::Dup2
+            | I::Dup2X1
+            | I::Dup2X2
+            | I::Swap
+            | I::Iadd
+            | I::Ladd
+            | I::Fadd
+            | I::Dadd
+            | I::Isub
+            | I::Lsub
+            | I::Fsub
+            | I::Dsub
+            | I::Imul
+            | I::Lmul
+            | I::Fmul
+            | I::Dmul
+            | I::Idiv
+            | I::Ldiv
+            | I::Fdiv
+            | I::Ddiv
+            | I::Irem
+            | I::Lrem
+            | I::Frem
+            | I::Drem
+            | I::Ineg
+            | I::Lneg
+            | I::Fneg
+            | I::Dneg
+            | I::Ishl
+            | I::Lshl
+            | I::Ishr
+            | I::Lshr
+            | I::Iushr
+            | I::Lushr
+            | I::Iand
+            | I::Land
+            | I::Ior
+            | I::Lor
+            | I::Ixor
+            | I::Lxor
+            | I::I2l
+            | I::I2f
+            | I::I2d
+            | I::L2i
+            | I::L2f
+            | I::L2d
+            | I::F2i
+            | I::F2l
+            | I::F2d
+            | I::D2i
+            | I::D2l
+            | I::D2f
+            | I::I2b
+            | I::I2c
+            | I::I2s
+            | I::Lcmp
+            | I::Fcmpl
+            | I::Fcmpg
+            | I::Dcmpl
+            | I::Dcmpg
+            | I::ArrayLength
+            | I::Return
+            | I::Return1
+            | I::Return2
+    )
+}
+
+/// Notes that code stores to local `n` and the `width - 1` after it.
+fn stores_to(stored: &mut [bool], n: u16, width: usize) {
+    for i in usize::from(n)..usize::from(n) + width {
+        if let Some(s) = stored.get_mut(i) {
+            *s = true;
+        }
+    }
+}
+
+/// Whether every target of switch `n` of `code`, at instruction `at`, is
+/// after it, and a lookup switch's keys increase, as [`headers`] wants.
+fn forward_switch(code: &Code, n: u32, at: u32) -> bool {
+    match code.switches.get(n as usize) {
+        Some(Switch::Table {
+            targets, default, ..
+        }) => *default > at && targets.iter().all(|&t| t > at),
+        Some(Switch::Lookup {
+            keys,
+            targets,
+            default,
+        }) => {
+            keys.windows(2).all(|w| w[0] < w[1]) && *default > at && targets.iter().all(|&t| t > at)
+        }
+        None => false,
+    }
+}
+
+impl<'a> Lower<'a, '_> {
+    /// The kinds the type check proves for `m`, whose code is `code`, read
+    /// once for each method.
+    fn checked_kinds(&mut self, m: &Method, code: &Code) -> Option<Rc<Kinds>> {
+        if let Some(kinds) = self.checked.get(&m.id) {
+            return kinds.clone();
+        }
+        let MethodBody::Bytecode(bc) = &m.body else {
+            return None;
+        };
+        let sig = crate::typecheck::Signature {
+            name: &m.name,
+            descriptor: &m.desc,
+            is_static: m.is_static(),
+        };
+        let kinds = crate::typecheck::check_kinds(&sig, &bc.attr, code, &bc.pool.cp)
+            .ok()
+            .map(Rc::new);
+        self.checked.insert(m.id, kinds.clone());
+        kinds
+    }
+
+    /// How method `id` inlines at a call `level` frames down from the
+    /// compiled method, whose callers are `chain`, if it does: it is
+    /// bytecode, takes no monitor, has no handlers, passes the type check,
+    /// has at most [`INLINE_BYTES`] of bytecode and no backward branch, and
+    /// runs only what compiles in place, with fields and statics resolved
+    /// and their classes initialized, so that it calls no helper and
+    /// initializes no class; and its calls are of empty methods, or of
+    /// methods that inline in turn, at most [`INLINE_DEPTH`] frames down
+    /// and never of a method that calls them.
+    fn plan(&mut self, id: MethodId, level: u32, chain: &[MethodId]) -> Option<Rc<Plan<'a>>> {
+        use Insn as I;
+        if chain.contains(&id) {
+            return None;
+        }
+        let machine = self.machine;
+        let methods: &'a MethodArena = machine.methods;
+        let m: &'a Method = methods.method(id);
+        let MethodBody::Bytecode(bc) = &m.body else {
+            return None;
+        };
+        if m.is_synchronized() || bc.attr.code.len() > INLINE_BYTES {
+            return None;
+        }
+        let Some(Ok(code)) = m.code() else {
+            return None;
+        };
+        if !code.handlers.is_empty() {
+            return None;
+        }
+        let kinds = self.checked_kinds(m, code)?;
+        let pool: &'a RtPool = &bc.pool;
+        let resolved = |index: u16| pool.cache.get(index as usize).and_then(|r| r.get());
+        let initialized = |class: ClassId| {
+            machine.state.classes.init.get(class.index()) == Some(&InitState::Done)
+        };
+        let mut stored = vec![false; usize::from(code.max_locals)];
+        let mut calls = HashMap::new();
+        let (mut insns, mut depth) = (code.insns.len(), 1);
+        let mut inner = chain.to_vec();
+        inner.push(id);
+        for (i, insn) in code.insns.iter().enumerate() {
+            let at = i as u32;
+            // Every value at a branch target has a kind compiled code keeps.
+            if let Some((_, stack)) = kinds.at(at)
+                && stack.iter().any(|&s| K::of(s).is_none())
+            {
+                return None;
+            }
+            let insn = insn.plain();
+            let fits = match insn {
+                _ if in_place(insn) => true,
+                I::Store(n) | I::IStore(n) | I::FStore(n) | I::Iinc(n, _) => {
+                    stores_to(&mut stored, n, 1);
+                    true
+                }
+                I::LStore(n) | I::DStore(n) => {
+                    stores_to(&mut stored, n, 2);
+                    true
+                }
+                I::Ifeq(t)
+                | I::Ifne(t)
+                | I::Iflt(t)
+                | I::Ifge(t)
+                | I::Ifgt(t)
+                | I::Ifle(t)
+                | I::IfIcmpeq(t)
+                | I::IfIcmpne(t)
+                | I::IfIcmplt(t)
+                | I::IfIcmpge(t)
+                | I::IfIcmpgt(t)
+                | I::IfIcmple(t)
+                | I::IfAcmpeq(t)
+                | I::IfAcmpne(t)
+                | I::IfNull(t)
+                | I::IfNonNull(t)
+                | I::Goto(t) => t > at,
+                I::TableSwitch(n) | I::LookupSwitch(n) => forward_switch(code, n, at),
+                I::GetField(x) | I::PutField(x) => {
+                    field_kind_in(pool, x).is_ok()
+                        && matches!(
+                            resolved(x),
+                            Some(Resolved::Field(FieldRes::Instance { .. }))
+                        )
+                }
+                I::GetStatic(x) | I::PutStatic(x) => {
+                    field_kind_in(pool, x).is_ok()
+                        && matches!(
+                            resolved(x),
+                            Some(&Resolved::Field(FieldRes::Static { class, .. })) if initialized(class)
+                        )
+                }
+                I::LdcString(x) => matches!(resolved(x), Some(Resolved::String(_))),
+                I::InvokeStatic(x) | I::InvokeSpecial(x) | I::InvokeVirtual(x) => {
+                    call_shape(pool, x)?;
+                    let target = known_target(pool, machine.state, methods, insn)?;
+                    let t = methods.method(target);
+                    if matches!(t.body, MethodBody::Empty) {
+                        calls.insert(at, Nested::Empty(target));
+                        t.ret == Kind::Void
+                    } else if level < INLINE_DEPTH {
+                        let p = self.plan(target, level + 1, &inner)?;
+                        insns += p.insns;
+                        depth = depth.max(p.depth + 1);
+                        calls.insert(at, Nested::Inline(p));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !fits {
+                return None;
+            }
+        }
+        Some(Rc::new(Plan {
+            method: m,
+            code,
+            pool,
+            kinds,
+            calls,
+            insns,
+            depth,
+            stored,
+        }))
+    }
+
+    /// Whether the top `args` slots of the stack are the locals `plan`'s
+    /// method starts with, kind for kind.
+    fn args_fit(&self, plan: &Plan<'_>, args: usize) -> bool {
+        let initial = plan.kinds.initial();
+        let Some(start) = self.stack.len().checked_sub(args) else {
+            return false;
+        };
+        initial.len() == args
+            && initial
+                .iter()
+                .zip(&self.stack[start..])
+                .all(|(&s, &e)| match (K::of(s), e) {
+                    (Some(k), Entry::Value(have)) => k == have,
+                    (None, Entry::Second) => matches!(s, Slot::LongSecond | Slot::DoubleSecond),
+                    _ => false,
+                })
+    }
+
+    /// What call `insn` of the compiled method's own code, with `args`
+    /// slots of arguments, inlines: its target `known`, which the call does
+    /// not select; or for a virtual call, the methods it selects for each
+    /// class of receivers initialized now, at most [`INLINE_TARGETS`] of
+    /// them for at most [`INLINE_CLASSES`] classes, each guarded by the
+    /// receiver's class. A class whose method does not inline, or that
+    /// loads later, goes on to the call. Nothing more inlines once the
+    /// method has [`INLINE_INSNS`] instructions inlined.
+    fn choose(&mut self, insn: Insn, known: Option<MethodId>, args: usize) -> Option<Choice<'a>> {
+        let left = INLINE_INSNS.checked_sub(self.inlined_insns)?;
+        let outer = [self.machine.method];
+        let choice = match known {
+            Some(id) => {
+                let plan = self.plan(id, 1, &outer)?;
+                if plan.insns > left || !self.args_fit(&plan, args) {
+                    return None;
+                }
+                Choice::Known(plan)
+            }
+            None => {
+                let I::InvokeVirtual(index) = insn else {
+                    return None;
+                };
+                let Some(Resolved::Method(res)) = self.resolved(index) else {
+                    return None;
+                };
+                if res.is_static {
+                    return None;
+                }
+                let classes = &self.machine.state.classes;
+                let mut found: Vec<(u32, MethodId)> = Vec::new();
+                for (i, init) in classes.init.iter().enumerate() {
+                    let Ok(raw) = u32::try_from(i) else {
+                        break;
+                    };
+                    let c = ClassId(raw);
+                    let class = classes.get(c);
+                    if *init != InitState::Done
+                        || raw >= NO_CLASS
+                        || class.is_interface()
+                        || class.is_abstract()
+                        || class.is_array()
+                        || !classes.is_subclass(c, res.class)
+                    {
+                        continue;
+                    }
+                    // As the interpreter selects it.
+                    let m = match res.vindex {
+                        Some(v) => class
+                            .vtable
+                            .get(v as usize)
+                            .filter(|m| m.selector == res.selector),
+                        None => class.virtual_method(res.selector),
+                    }?;
+                    found.push((raw, m.id));
+                    if found.len() > INLINE_CLASSES {
+                        return None;
+                    }
+                }
+                let mut targets: Vec<MethodId> = Vec::new();
+                for &(_, t) in &found {
+                    if !targets.contains(&t) {
+                        targets.push(t);
+                    }
+                }
+                if targets.len() > INLINE_TARGETS {
+                    return None;
+                }
+                let (mut guards, mut plans, mut used) = (Vec::new(), Vec::new(), 0);
+                for t in targets {
+                    let Some(plan) = self.plan(t, 1, &outer) else {
+                        continue;
+                    };
+                    if used + plan.insns > left || !self.args_fit(&plan, args) {
+                        continue;
+                    }
+                    used += plan.insns;
+                    let k = plans.len();
+                    guards.extend(found.iter().filter(|f| f.1 == t).map(|f| (f.0, k)));
+                    plans.push(plan);
+                }
+                if plans.is_empty() {
+                    return None;
+                }
+                Choice::Guarded(guards, plans)
+            }
+        };
+        self.inlined_insns += match &choice {
+            Choice::Known(plan) => plan.insns,
+            Choice::Guarded(_, plans) => plans.iter().map(|p| p.insns).sum(),
+        };
+        Some(choice)
+    }
+
+    /// Call `call` of the compiled method's own code, which inlines
+    /// `choice`. A known target runs in place once its receiver is not
+    /// `null`; a virtual call's receiver goes to the method its class
+    /// selects, by the class id in its view. Any other receiver, and a
+    /// thread whose vector of frames or frame limit has no room for the
+    /// frames the inlined methods stand for, goes on to the call as it is
+    /// without inlining, which throws `StackOverflowError` where the
+    /// interpreter does.
+    fn call_inlined(&mut self, call: &Call, choice: Choice<'a>) -> Result<(), Unfit> {
+        let before = self.stack.clone();
+        let len = before.len();
+        let general = self.b.create_block();
+        let join = self.b.create_block();
+        let depth = match &choice {
+            Choice::Known(plan) => plan.depth,
+            Choice::Guarded(_, plans) => plans.iter().map(|p| p.depth).max().unwrap_or(1),
+        };
+        self.frames_room(depth, general);
+        match choice {
+            Choice::Known(plan) => {
+                self.b.set_cold_block(general);
+                if call.receiver {
+                    let this = self.peek(len - call.args, K::Ref);
+                    let on = self.b.create_block();
+                    self.b.ins().brif(this, on, &[], general, &[]);
+                    self.b.switch_to_block(on);
+                }
+                self.inline_body(call.at, call.args, &plan, call.ret)?;
+                self.b.ins().jump(join, &[]);
+            }
+            Choice::Guarded(guards, plans) => {
+                let this = self.peek(len - call.args, K::Ref);
+                let index = self.b.ins().iadd_imm_s(this, -1);
+                let count = self
+                    .b
+                    .ins()
+                    .load(types::I32, self.flags, self.env, ENV_VIEWS_LEN);
+                let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, index, count);
+                let look = self.b.create_block();
+                self.b.ins().brif(inside, look, &[], general, &[]);
+                self.b.switch_to_block(look);
+                let table = self.b.ins().load(self.ptr, self.flags, self.env, ENV_VIEWS);
+                let i = self.b.ins().uextend(self.ptr, index);
+                let offset = self.b.ins().imul_imm_u(i, i64::from(VIEW_BYTES));
+                let view = self.b.ins().iadd(table, offset);
+                let meta = self.b.ins().load(types::I32, self.flags, view, VIEW_META);
+                let class = self.b.ins().ushr_imm_u(meta, i64::from(KIND_BITS));
+                let bodies: Vec<Block> = plans.iter().map(|_| self.b.create_block()).collect();
+                for &(c, t) in &guards {
+                    let next = self.b.create_block();
+                    let same = self.b.ins().icmp_imm_u(IntCC::Equal, class, i64::from(c));
+                    self.b.ins().brif(same, bodies[t], &[], next, &[]);
+                    self.b.switch_to_block(next);
+                }
+                self.b.ins().jump(general, &[]);
+                for (plan, &body) in plans.iter().zip(&bodies) {
+                    self.b.switch_to_block(body);
+                    self.stack.clone_from(&before);
+                    self.inline_body(call.at, call.args, plan, call.ret)?;
+                    self.b.ins().jump(join, &[]);
+                }
+            }
+        }
+        // The call as it is without inlining. A known target's is rare, for
+        // a `null` receiver or a thread near its frames' end, and goes
+        // through the `call` helper, which throws or grows the frames; a
+        // virtual call's, for other classes, through the site's cells.
+        self.b.switch_to_block(general);
+        self.stack = before;
+        match call.known {
+            Some(method) => {
+                self.spill();
+                self.store_budget();
+                let id = self.int(method.to_raw() as i32);
+                let cell = self.int(NO_CELL as i32);
+                let back = self.b.create_block();
+                self.call_through(call.at, len, id, cell, back);
+                self.b.switch_to_block(back);
+                self.reload_after_call();
+            }
+            None if matches!(call.insn, I::InvokeVirtual(_) | I::InvokeInterface(_)) => {
+                self.call_cached(call.at, call.args);
+            }
+            None => self.call_unknown(call.at, call.args, call.receiver),
+        }
+        self.drop_slots(call.args);
+        if let Some(k) = call.ret {
+            self.take(k, call.at);
+        }
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        Ok(())
+    }
+
+    /// Call `at` of an inlined method, with `args` slots of arguments,
+    /// `this` among them when `receiver`, and a result of kind `ret`, which
+    /// the method's plan says runs an empty method or a method inlined in
+    /// turn. A `null` receiver of the latter leaves for the interpreter at
+    /// the call, which throws.
+    fn invoke_nested(
+        &mut self,
+        at: u32,
+        args: usize,
+        receiver: bool,
+        ret: Option<K>,
+    ) -> Result<(), Unfit> {
+        let nested = self
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.calls.get(&at))
+            .cloned()
+            .ok_or_else(|| Unfit::Failed(format!("call {at} of an inlined method has no plan")))?;
+        match nested {
+            Nested::Empty(method) => {
+                self.call_empty_inlined(method, at, args, receiver);
+                self.drop_slots(args);
+            }
+            Nested::Inline(plan) => {
+                if !self.args_fit(&plan, args) {
+                    return Err(Unfit::Failed(format!(
+                        "call {at} of an inlined method has arguments its target does not take"
+                    )));
+                }
+                if receiver {
+                    let len = self.stack.len();
+                    let this = self.peek(len - args, K::Ref);
+                    let null = self.b.ins().icmp_imm_u(IntCC::Equal, this, 0);
+                    self.exit_if(null, at);
+                }
+                self.inline_body(at, args, &plan, ret)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `plan`'s method in place at call `at` of the method being
+    /// translated, with `args` slots of arguments on top of the stack: the
+    /// call counts in the budget, the callee's locals are the slots its
+    /// frame would have, from its first argument's, and its returns go on
+    /// after the call, with the result of kind `ret` on the stack. The
+    /// translation goes on there.
+    fn inline_body(
+        &mut self,
+        at: u32,
+        args: usize,
+        plan: &Rc<Plan<'a>>,
+        ret: Option<K>,
+    ) -> Result<(), Unfit> {
+        let len = self.stack.len();
+        if self.scope == 0 {
+            let back = self.count_call(at, len);
+            let go = self.b.create_block();
+            self.b.ins().jump(go, &[]);
+            self.b.switch_to_block(back);
+            self.reload_after_call();
+            self.b.ins().jump(go, &[]);
+            self.b.switch_to_block(go);
+        } else {
+            self.count_inlined(at, len);
+        }
+        let base = self.stack_slot(len - args);
+        let below = self.stack[..len - args].to_vec();
+        let code = plan.code;
+        let max_locals = u32::from(code.max_locals);
+        // An argument or a local the callee stores to is in its slot from
+        // the start, as its frame would have it, and each store writes
+        // through. The others reach their slots only when its frame is
+        // written back.
+        let initial = plan.kinds.initial();
+        let mut lazy = Vec::new();
+        for (n, &s) in initial.iter().enumerate() {
+            let Some(k) = K::of(s) else {
+                continue;
+            };
+            let slot = base + n as u32;
+            if (n..n + k.slots()).any(|i| plan.stored.get(i).copied().unwrap_or(false)) {
+                let var = self.var(slot, k);
+                let v = self.b.use_var(var);
+                self.write_slot(slot, k, v);
+                if k.wide() {
+                    self.write_void(slot + 1);
+                }
+            } else {
+                lazy.push((n as u32, k));
+            }
+        }
+        let mut voids = Vec::new();
+        for n in initial.len() as u32..max_locals {
+            if plan.stored[n as usize] {
+                self.write_void(base + n);
+            } else {
+                voids.push(n);
+            }
+        }
+        self.slots = self
+            .slots
+            .max(base + max_locals + u32::from(code.max_stack) + 2);
+        self.scopes.push(Scope {
+            parent: self.scope,
+            method: plan.method.id.to_raw(),
+            base,
+            max_locals,
+            call: at,
+            below: below.clone(),
+            lazy,
+            voids,
+        });
+        let scope = self.scopes.len() - 1;
+        let cont = self.b.create_block();
+        let saved = self.enter_scope(scope, plan, cont, ret);
+        let kinds = Rc::clone(&plan.kinds);
+        let translated = self.body_of(&kinds, true);
+        self.leave_scope(saved);
+        translated?;
+        self.b.switch_to_block(cont);
+        self.stack = below;
+        if let Some(k) = ret {
+            self.stack.push(Entry::Value(k));
+            if k.wide() {
+                self.stack.push(Entry::Second);
+            }
+        }
+        self.inlined += 1;
+        Ok(())
+    }
+
+    /// Goes on in the method of `plan`, scope `scope`, whose returns go to
+    /// `cont` with a result of kind `ret`. Returns what the translation
+    /// goes back to after it.
+    fn enter_scope(
+        &mut self,
+        scope: usize,
+        plan: &Rc<Plan<'a>>,
+        cont: Block,
+        ret: Option<K>,
+    ) -> Saved<'a> {
+        let saved = Saved {
+            code: self.code,
+            pool: self.pool,
+            max_locals: self.max_locals,
+            at_base: self.at_base,
+            scope: self.scope,
+            plan: self.plan.replace(Rc::clone(plan)),
+            cont: self.cont.replace((cont, ret)),
+            blocks: std::mem::take(&mut self.blocks),
+        };
+        self.code = plan.code;
+        self.pool = plan.pool;
+        self.max_locals = u32::from(plan.code.max_locals);
+        self.at_base = self.scopes[scope].base;
+        self.scope = scope;
+        self.stack.clear();
+        saved
+    }
+
+    fn leave_scope(&mut self, saved: Saved<'a>) {
+        self.code = saved.code;
+        self.pool = saved.pool;
+        self.max_locals = saved.max_locals;
+        self.at_base = saved.at_base;
+        self.scope = saved.scope;
+        self.plan = saved.plan;
+        self.cont = saved.cont;
+        self.blocks = saved.blocks;
+    }
+
+    /// Goes to `short` unless the thread's vector of frames and its frame
+    /// limit have room for `depth` frames more.
+    fn frames_room(&mut self, depth: u32, short: Block) {
+        let count = self.env_word(ENV_FRAMES_LEN);
+        let cap = self.env_word(ENV_FRAMES_CAP);
+        let max = self.env_word(ENV_MAX_FRAMES);
+        let room = self.b.ins().umin(cap, max);
+        let need = self.b.ins().iadd_imm_s(count, i64::from(depth));
+        let full = self.b.ins().icmp(IntCC::UnsignedGreaterThan, need, room);
+        let go = self.b.create_block();
+        self.b.ins().brif(full, short, &[], go, &[]);
+        self.b.switch_to_block(go);
+    }
+
+    /// Counts call `at` of an inlined method in the budget, with `len`
+    /// slots of its stack, as [`Lower::count_call`] does in the compiled
+    /// method's own code. At 0 the frames of the methods inlined here are
+    /// written back, the safepoint helper runs with the innermost at the
+    /// call, and the frames are taken off again after it. The translation
+    /// goes on after the count.
+    fn count_inlined(&mut self, at: u32, len: usize) {
+        let left = self.b.use_var(self.budget);
+        let left = self.b.ins().iadd_imm_s(left, -1);
+        self.b.def_var(self.budget, left);
+        let on = self.b.create_block();
+        let point = self.b.create_block();
+        self.b.set_cold_block(point);
+        self.b.ins().brif(left, on, &[], point, &[]);
+
+        self.b.switch_to_block(point);
+        let full = self.int(YIELD_INTERVAL as i32);
+        self.b.def_var(self.budget, full);
+        let frames = self.materialize(at + 1, len);
+        self.store_budget();
+        let sig = self.safepoint_sig();
+        let helper = self.b.ins().iconst(
+            self.ptr,
+            (enter::safepoint as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32 + 1);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.env, pc, top]);
+        let status = self.b.inst_results(call)[0];
+        let back = self.b.create_block();
+        self.leave_if(status, back);
+        self.b.switch_to_block(back);
+        self.b
+            .ins()
+            .store(self.flags, frames, self.env, ENV_FRAMES_LEN);
+        self.reload_after_call();
+        self.b.ins().jump(on, &[]);
+        self.b.switch_to_block(on);
+    }
+
+    /// A call at `at` of an inlined method of `method`, an empty method,
+    /// with `args` slots of arguments, `this` among them when `receiver`,
+    /// as [`Lower::call_empty`] makes it: only counted in the budget. A
+    /// `null` receiver, or a heap that asked for a collection, goes
+    /// through the `call` helper with the frames of the methods inlined
+    /// here written back, which throws, or collects there as the
+    /// interpreter's check after an empty method does.
+    fn call_empty_inlined(&mut self, method: MethodId, at: u32, args: usize, receiver: bool) {
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        if receiver {
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            self.b.ins().brif(this, on, &[], slow, &[]);
+            self.b.switch_to_block(on);
+        }
+        let flag = self.env_word(ENV_GC_FLAG);
+        let asked = self.b.ins().uload8(types::I32, self.flags, flag, 0);
+        let count = self.b.create_block();
+        self.b.ins().brif(asked, slow, &[], count, &[]);
+        self.b.switch_to_block(count);
+        self.count_inlined(at, len);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow);
+        let frames = self.materialize(at + 1, len);
+        self.store_budget();
+        let id = self.int(method.to_raw() as i32);
+        let cell = self.int(NO_CELL as i32);
+        let back = self.b.create_block();
+        self.call_through(at, len, id, cell, back);
+        self.b.switch_to_block(back);
+        self.b
+            .ins()
+            .store(self.flags, frames, self.env, ENV_FRAMES_LEN);
+        self.reload_after_call();
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+    }
+
+    /// Writes back the frames of the methods inlined where the translation
+    /// is, as the interpreter would have them with the innermost at
+    /// instruction `pc` and `depth` slots of its stack, and counts them in
+    /// the record, as [`Lower::write_frames`] does. Returns the record's
+    /// count of frames before them.
+    fn materialize(&mut self, pc: u32, depth: usize) -> Value {
+        self.spill();
+        let pc = self.int(pc as i32);
+        let depth = self.int(depth as i32);
+        self.write_frames(pc, depth)
+    }
+
+    /// The block that the exits of the inlined method of scope `scope`
+    /// end in, with the instruction and the depth of its stack, written
+    /// back, as parameters: it writes the frames back and leaves. Made on
+    /// first use, and filled after the body.
+    fn scope_tail(&mut self, scope: usize) -> Block {
+        if let Some(&b) = self.scope_tails.get(&scope) {
+            return b;
+        }
+        let b = self.b.create_block();
+        self.b.append_block_param(b, types::I32);
+        self.b.append_block_param(b, types::I32);
+        self.b.set_cold_block(b);
+        self.scope_tails.insert(scope, b);
+        b
+    }
+
+    /// Writes back the frames of the methods inlined where the translation
+    /// is, as the interpreter would have them with the innermost at
+    /// instruction `pc` with `depth` slots of its stack, which are in its
+    /// slots already: each one's stack below the call in its caller, the
+    /// arguments and locals its code does not write through, and a frame
+    /// for each, pushed above the compiled method's own, which goes on at
+    /// the first inlined call. Counts them in the record, and returns the
+    /// record's count of frames before them.
+    fn write_frames(&mut self, pc: Value, depth: Value) -> Value {
+        debug_assert_ne!(
+            self.scope, 0,
+            "the compiled method's code has no inlined frames"
+        );
+        let mut chain = Vec::new();
+        let mut s = self.scope;
+        while s != 0 {
+            chain.push(s);
+            s = self.scopes[s].parent;
+        }
+        chain.reverse();
+        for &s in &chain {
+            let (first, below, lazy, voids, base) = {
+                let scope = &self.scopes[s];
+                let caller = &self.scopes[scope.parent];
+                (
+                    caller.base + caller.max_locals,
+                    scope.below.clone(),
+                    scope.lazy.clone(),
+                    scope.voids.clone(),
+                    scope.base,
+                )
+            };
+            for (j, &e) in below.iter().enumerate() {
+                let slot = first + j as u32;
+                match e {
+                    Entry::Value(k) => {
+                        let var = self.var(slot, k);
+                        let v = self.b.use_var(var);
+                        self.write_slot(slot, k, v);
+                    }
+                    Entry::Second => self.write_void(slot),
+                }
+            }
+            for (n, k) in lazy {
+                let slot = base + n;
+                let var = self.var(slot, k);
+                let v = self.b.use_var(var);
+                self.write_slot(slot, k, v);
+                if k.wide() {
+                    self.write_void(slot + 1);
+                }
+            }
+            for n in voids {
+                self.write_void(base + n);
+            }
+        }
+        let frames = self.env_word(ENV_FRAMES);
+        let count = self.env_word(ENV_FRAMES_LEN);
+        let offset = self.b.ins().imul_imm_u(count, FRAME_BYTES);
+        let first = self.b.ins().iadd(frames, offset);
+        // The compiled method's own frame, below the first: at its call,
+        // with its stack ending where the call's arguments start.
+        let below = |field: i32| (i64::from(field) - FRAME_BYTES) as i32;
+        let (call, start) = (self.scopes[chain[0]].call, self.scopes[chain[0]].base);
+        let call = self.int(call as i32 + 1);
+        self.b.ins().store(self.flags, call, first, below(FRAME_PC));
+        let sp = self.b.ins().iadd_imm_s(self.bp, i64::from(start));
+        self.b.ins().store(self.flags, sp, first, below(FRAME_SP));
+        let zero = self.int(0);
+        for (i, &s) in chain.iter().enumerate() {
+            let at = |field: i32| (i as i64 * FRAME_BYTES + i64::from(field)) as i32;
+            let (method, base, max_locals) = {
+                let scope = &self.scopes[s];
+                (scope.method, scope.base, scope.max_locals)
+            };
+            // At the call of the next, with its stack ending at the next's
+            // arguments; the innermost at `pc`.
+            let (next_pc, sp) = match chain.get(i + 1) {
+                Some(&next) => {
+                    let (call, start) = (self.scopes[next].call, self.scopes[next].base);
+                    let next_pc = self.int(call as i32 + 1);
+                    let sp = self.b.ins().iadd_imm_s(self.bp, i64::from(start));
+                    (next_pc, sp)
+                }
+                None => {
+                    let sp = self.b.ins().iadd(self.bp, depth);
+                    let sp = self.b.ins().iadd_imm_s(sp, i64::from(base + max_locals));
+                    (pc, sp)
+                }
+            };
+            let method = self.int(method as i32);
+            let bp = self.b.ins().iadd_imm_s(self.bp, i64::from(base));
+            self.b
+                .ins()
+                .store(self.flags, method, first, at(FRAME_METHOD));
+            self.b.ins().store(self.flags, next_pc, first, at(FRAME_PC));
+            self.b.ins().store(self.flags, bp, first, at(FRAME_BP));
+            self.b.ins().store(self.flags, sp, first, at(FRAME_SP));
+            self.b.ins().store(self.flags, zero, first, at(FRAME_SYNC));
+            self.b
+                .ins()
+                .store(self.flags, zero, first, at(FRAME_NATIVE));
+        }
+        let pushed = self.b.ins().iadd_imm_s(count, chain.len() as i64);
+        self.b
+            .ins()
+            .store(self.flags, pushed, self.env, ENV_FRAMES_LEN);
+        count
     }
 }
