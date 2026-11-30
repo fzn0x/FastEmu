@@ -25,6 +25,10 @@
 //! runs the one instruction on its own paths, and the results come back
 //! through the slots. Compiled code makes no exception itself.
 //!
+//! Allocation first tries a helper of its own, which makes the object
+//! only when the interpreter would make it at once, without collecting,
+//! and gives its handle back in a register; anything more goes to `step`.
+//!
 //! A backward branch takes one off the thread's safepoint budget, as the
 //! interpreter's does, and when it runs out the function calls the
 //! safepoint helper with the stack written back.
@@ -1918,15 +1922,21 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.take(K::Ref, at);
                 }
             },
-            I::LdcClass(_) | I::New(_) => {
+            I::LdcClass(_) => {
                 self.step(at);
                 self.take(K::Ref, at);
             }
-            I::NewArray(_) | I::ANewArray(_) => {
-                self.step(at);
-                self.drop_slots(1);
-                self.take(K::Ref, at);
-            }
+            I::New(i) => self.new_object(at, i),
+            I::NewArray(atype) => self.new_array(at, u32::from(atype), 0),
+            I::ANewArray(i) => match self.resolved(i) {
+                // The helper finds the array class, once one is made.
+                Some(&Resolved::Class(elem)) => self.new_array(at, 0, elem.0),
+                _ => {
+                    self.step(at);
+                    self.drop_slots(1);
+                    self.take(K::Ref, at);
+                }
+            },
             I::MultiANewArray(_, dims) => {
                 if usize::from(dims) > self.stack.len() {
                     return Err(Unfit::Refused);
@@ -2108,5 +2118,104 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.search(key, low, default);
         self.b.switch_to_block(right);
         self.search(key, high, default);
+    }
+}
+
+// Allocation: `new`, `newarray` and `anewarray` make their object through
+// a helper that does only what the interpreter does when it allocates at
+// once, and leave anything more to `step`.
+impl Lower<'_, '_> {
+    /// `new` of class entry `index` at `at`. A class initialized when the
+    /// method compiled, which has instances, makes its object through the
+    /// `alloc_object` helper, with its id and bytes fixed here. Any other
+    /// runs through `step`, which initializes the class or throws.
+    fn new_object(&mut self, at: u32, index: u16) {
+        let classes = &self.machine.state.classes;
+        let fast = match self.resolved(index) {
+            Some(&Resolved::Class(c)) if classes.init.get(c.index()) == Some(&InitState::Done) => {
+                crate::interp::exec::instance_bytes(classes.get(c))
+                    .and_then(|bytes| u32::try_from(bytes).ok())
+                    .map(|bytes| (c.0, bytes))
+            }
+            _ => None,
+        };
+        let Some((class, bytes)) = fast else {
+            self.step(at);
+            self.take(K::Ref, at);
+            return;
+        };
+        let class = self.int(class as i32);
+        let bytes = self.int(bytes as i32);
+        let f = (enter::alloc_object as *const ()).expose_provenance();
+        self.alloc(at, f, &[class, bytes], 0);
+    }
+
+    /// `newarray` of type code `atype`, or with `atype` 0 `anewarray` of
+    /// elements of class `elem`, at `at`, with the length on the stack.
+    /// The `alloc_array` helper makes the array; a negative length, an
+    /// array class not made yet, and a collection go through `step`.
+    fn new_array(&mut self, at: u32, atype: u32, elem: u32) {
+        let len = self.stack.len();
+        let count = self.peek(len - 1, K::Int);
+        let atype = self.int(atype as i32);
+        let elem = self.int(elem as i32);
+        let f = (enter::alloc_array as *const ()).expose_provenance();
+        self.alloc(at, f, &[atype, elem, count], 1);
+    }
+
+    /// Calls allocation helper `f` for instruction `at` with the record and
+    /// `args`, and puts the handle it returns in place of the `operands`
+    /// slots on top of the stack. Nothing is written back first, since the
+    /// helper cannot collect or throw, and the views checked stay valid,
+    /// since it frees nothing. A handle of 0 runs the instruction through
+    /// `step`, which collects, throws or allocates on the interpreter's
+    /// path; a panic, in the high half, ends the function.
+    fn alloc(&mut self, at: u32, f: usize, args: &[Value], operands: usize) {
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(self.ptr));
+        sig.params
+            .extend(args.iter().map(|_| AbiParam::new(types::I32)));
+        sig.returns.push(AbiParam::new(types::I64));
+        let sig = self.b.import_signature(sig);
+        let helper = self.b.ins().iconst(self.ptr, f as i64);
+        let mut params = vec![self.env];
+        params.extend_from_slice(args);
+        let call = self.b.ins().call_indirect(sig, helper, &params);
+        let made = self.b.inst_results(call)[0];
+        let handle = self.b.ins().ireduce(types::I32, made);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let stepped = self.b.create_block();
+        let panicked = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.set_cold_block(slow);
+        self.b.set_cold_block(stepped);
+        self.b.set_cold_block(panicked);
+        self.b.ins().brif(handle, fast, &[], slow, &[]);
+
+        let before = self.stack.clone();
+        self.b.switch_to_block(fast);
+        self.drop_slots(operands);
+        self.push(K::Ref, handle);
+        self.b.ins().jump(join, &[]);
+
+        self.stack = before;
+        self.b.switch_to_block(slow);
+        let high = self.b.ins().ushr_imm_u(made, 32);
+        let status = self.b.ins().ireduce(types::I32, high);
+        self.b.ins().brif(status, panicked, &[], stepped, &[]);
+
+        self.b.switch_to_block(panicked);
+        self.store_budget();
+        let leave = self.leave();
+        self.b.ins().jump(leave, &[BlockArg::Value(status)]);
+
+        self.b.switch_to_block(stepped);
+        self.step(at);
+        self.drop_slots(operands);
+        self.take(K::Ref, at);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
     }
 }

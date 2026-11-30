@@ -475,10 +475,124 @@ pub(crate) extern "C" fn drem(a: f64, b: f64) -> f64 {
     a % b
 }
 
+/// `new` of class `class`, initialized and with instances, whose object
+/// the heap checks for `bytes` as [`exec::new_object`] counts them: makes
+/// the object when the interpreter's `new` would make it at once, that is
+/// unless the heap asked for a collection or has no room for `bytes`.
+/// Returns its handle, or 0 when the interpreter would collect first:
+/// compiled code then runs the `new` through [`step`], which collects and
+/// throws `OutOfMemoryError` on the interpreter's path. [`PANICKED`] in
+/// the high half says a panic waits in the record.
+///
+/// It cannot collect, throw or run Java, so compiled code writes nothing
+/// back before it and keeps the views it checked: making an object frees
+/// none. The table of views can grow, and its address and length go to
+/// the record.
+pub(crate) extern "C" fn alloc_object(env: *mut JitEnv, class: u32, bytes: u32) -> u64 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let made = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        tests::helper_runs(ctx.shared.id);
+        let st = &mut *ctx.state;
+        at_once(&st.heap, bytes as usize).then(|| st.alloc_instance(crate::class::ClassId(class)))
+    }));
+    allocated(env, ctx, made)
+}
+
+/// `newarray` and `anewarray` of `len` elements, as [`alloc_object`] makes
+/// an object: `atype` is the type code of a `newarray`, or 0 for an
+/// `anewarray` of elements of class `elem`. Returns the array's handle,
+/// or 0 when the interpreter would do more than make it: for a negative
+/// length, an array class not made yet, or a heap that asked for a
+/// collection or has no room for the array.
+pub(crate) extern "C" fn alloc_array(env: *mut JitEnv, atype: u32, elem: u32, len: i32) -> u64 {
+    use crate::class::{ArrayType, ClassId};
+    use crate::heap::Heap;
+
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let made = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        tests::helper_runs(ctx.shared.id);
+        let n = usize::try_from(len).ok()?;
+        let st = &mut *ctx.state;
+        // No type has code 0, which is `anewarray`'s.
+        match ArrayType::from_atype(atype as u8) {
+            Some(t) => {
+                let bytes = Heap::array_bytes(n, t.elem_bytes());
+                at_once(&st.heap, bytes).then(|| st.alloc_prim_array(t, n))
+            }
+            None => {
+                let class = *st.classes.get(ClassId(elem)).array_type.get()?;
+                let bytes = Heap::array_bytes(n, 4);
+                at_once(&st.heap, bytes).then(|| st.alloc_ref_array(class, n))
+            }
+        }
+    }));
+    allocated(env, ctx, made)
+}
+
+/// Whether the interpreter makes an object of `bytes` at once, without
+/// collecting first, as `exec::new_object` and the array functions
+/// decide.
+fn at_once(heap: &crate::heap::Heap, bytes: usize) -> bool {
+    !heap.gc_requested() && !heap.would_exceed(bytes)
+}
+
+/// What an allocation helper answers compiled code: the new object's
+/// handle, with the views' table written to the record; 0 to run the
+/// instruction through [`step`]; or [`PANICKED`] in the high half, with
+/// the payload in the record.
+fn allocated(
+    env: &mut JitEnv,
+    ctx: &Ctx<'_>,
+    made: Result<Option<crate::value::ObjRef>, Box<dyn Any + Send>>,
+) -> u64 {
+    match made {
+        Ok(Some(obj)) => {
+            #[cfg(test)]
+            tests::made_in(ctx.shared.id);
+            let (views, views_len) = ctx.state.heap.views_table();
+            env.views = views;
+            env.views_len = views_len;
+            u64::from(obj.to_raw())
+        }
+        Ok(None) => 0,
+        Err(payload) => {
+            env.panic = Some(payload);
+            u64::from(PANICKED) << 32
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// The machine, by id, whose safepoints in compiled code panic.
+    /// The machine, by id, whose safepoints and allocations in compiled
+    /// code panic.
     pub(crate) static PANIC_IN: AtomicU64 = AtomicU64::new(0);
+    /// The machine, by id, whose objects made by the allocation helpers
+    /// [`MADE`] counts.
+    pub(crate) static COUNT_IN: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
+
+    /// An allocation helper of machine `id` runs: it panics if the test
+    /// asked.
+    pub(crate) fn helper_runs(id: u64) {
+        assert!(
+            PANIC_IN.load(Ordering::Relaxed) != id,
+            "a helper of compiled code panicked, as the test asked"
+        );
+    }
+
+    /// An allocation helper of machine `id` made an object.
+    pub(crate) fn made_in(id: u64) {
+        if COUNT_IN.load(Ordering::Relaxed) == id {
+            MADE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
