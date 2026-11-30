@@ -379,6 +379,31 @@ public class Rules {
         }
         return sum + keep.size() * 7;
     }
+
+    // Arrays made by a compiled callee for a caller that stays
+    // interpreted: the allocation that passes the heap's threshold is the
+    // callee's last act. The interpreter collects at the next allocation,
+    // after the caller has put what the callee returned in `last`.
+    static int[] gcReturnMake(int i) {
+        return new int[] {i};
+    }
+
+    static int gcReturnLoop(int n) {
+        Object[] keep = new Object[n / 100 + 1];
+        int[] last = null;
+        int sum = 0;
+        for (int i = 0; i < n; i++) {
+            int[] a = gcReturnMake(i);
+            if (i % 100 == 0) {
+                keep[i / 100] = a;
+            }
+            last = a;
+            sum += (a[0] & 3) == 1 ? 1 : 0;
+            sum += (a[0] & 7) == 2 ? 2 : 0;
+            sum -= (a[0] & 15) == 3 ? 1 : 0;
+        }
+        return sum + (last == null ? 0 : 1) + keep.length;
+    }
 }
 
 class Boom {
