@@ -9,6 +9,13 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+# The compiler of hot methods, fastemu-jvm's `jit`: the apps, the tests
+# and the tools have it. The fuzz targets in fuzz/ build without it,
+# which leaves Cranelift out of their build.
+default = ["jit"]
+jit = ["fastemu-jvm/jit"]
+
 [dependencies]
 crc32fast = "1.5.0"
 fastemu-audio.workspace = true

@@ -13,7 +13,7 @@ publish = false
 # `cargo xtask stubs`, `coverage` and `compat` read the classes the runtime
 # registers, and `compat` runs games with the real launcher.
 fastemu-core.workspace = true
-fastemu-jvm.workspace = true
+fastemu-jvm = { workspace = true, features = ["jit"] }
 fastemu-midp.workspace = true
 # `cargo xtask bench` runs games with the app's sound engine, on a silent
 # output.

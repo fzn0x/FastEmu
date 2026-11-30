@@ -1,0 +1,67 @@
+# The fuzz targets: the readers of the files a game brings, run with
+# `cargo +nightly fuzz run <target>` from the repository's root. This is a
+# workspace of its own, so the main workspace's builds, tests, release and
+# dependency checks never see it. docs/building.md says how to run them.
+[package]
+name = "fastemu-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+fastemu-audio = { path = "../crates/fastemu-audio" }
+fastemu-gfx = { path = "../crates/fastemu-gfx" }
+# Without the compiler of hot methods, which no reader uses: Cranelift
+# would take most of the build.
+fastemu-jvm = { path = "../crates/fastemu-jvm", default-features = false }
+fastemu-midp = { path = "../crates/fastemu-midp", default-features = false }
+libfuzzer-sys = "0.4.13"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "class_file"
+path = "fuzz_targets/class_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jar"
+path = "fuzz_targets/jar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jad"
+path = "fuzz_targets/jad.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sound"
+path = "fuzz_targets/sound.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_store"
+path = "fuzz_targets/record_store.rs"
+test = false
+doc = false
+bench = false

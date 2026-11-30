@@ -32,9 +32,11 @@ CI and the release builds use the same release.
 `fastemu-jvm` has one feature, `jit`, on by default: the compiler of hot
 methods, built on Cranelift. `cargo test -p fastemu-jvm
 --no-default-features` builds and tests the virtual machine with the
-interpreter alone. What the compiler costs a release build on Windows, on
-the development machine, built clean with `cargo build --release -p
-fastemu -p xtask`:
+interpreter alone. `fastemu-midp` passes it on as its own `jit` feature,
+on by default too, so the apps and the tools have it, and the fuzz
+targets leave it off. What the compiler costs a release build on
+Windows, on the development machine, built clean with `cargo build
+--release -p fastemu -p xtask`:
 
 | | With `jit` | Without |
 | --- | ---: | ---: |
@@ -184,6 +186,46 @@ Many tests compile small Java programs, so they need a JDK 9 or newer
 set, as CI does, in which case they fail. The
 [contributing guide](https://github.com/fzn0x/FastEmu/blob/main/CONTRIBUTING.md#test-tools)
 describes the test tools.
+
+## Fuzzing
+
+The fuzz targets in `fuzz/` feed the readers of class files, JARs and
+JADs, images, sounds and record stores with bytes that
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and libFuzzer make
+up. The
+[security policy](https://github.com/fzn0x/FastEmu/blob/main/SECURITY.md#fuzzing)
+says what each one reads and checks. `fuzz/` is a workspace of its own,
+which the workspace's builds, tests and checks leave out. It needs
+nightly Rust and cargo-fuzz:
+
+```
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --version 0.13.2 --locked
+```
+
+Then, from the repository's root:
+
+```
+cargo +nightly fuzz list
+cargo +nightly fuzz run -a jar fuzz/corpus/jar fuzz/seeds/jar -- -max_total_time=60
+```
+
+`-a` turns on overflow checks and debug assertions, as CI does. The
+first folder keeps the inputs that reach new code, the second holds the
+seeds. A crash stops the run and saves its input in
+`fuzz/artifacts/jar/`. `cargo +nightly fuzz tmin -a jar <file>` makes it
+smaller, and `cargo +nightly fuzz run -a jar <file>` runs it again. The
+fix comes with the input as a test of the crate that has the reader.
+`python3 fuzz/seeds/make.py` writes the seeds again; it needs a JDK for
+the class file and the JARs.
+
+Run the targets on Linux, as CI does. On Windows they build, but they
+did not start with the AddressSanitizer runtime of Visual Studio 2022
+17.5, and built without a sanitizer they do not link.
+
+`cargo fuzz` builds every crate with `--cfg fuzzing`, which adds
+`fastemu_midp::suite::fuzzing`: the parts of `Suite::open` that read no
+file, for the `jar` and `jad` targets.
 
 ## The site
 
