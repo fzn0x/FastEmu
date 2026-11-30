@@ -12,10 +12,11 @@ use super::{Members, brief, keys, library_class};
 use crate::class::ClassId;
 use crate::classfile::access::{PROTECTED, PUBLIC, SYNCHRONIZED};
 use crate::ctx::{Ctx, FieldId, JResult, Throw};
-use crate::heap::{Payload, Tracer};
+use crate::heap::{Body, Payload, Tracer};
 use crate::lang::{string_value, this, throw};
-use crate::native::NativeClass;
+use crate::native::{Leaf, NativeClass};
 use crate::value::{ObjRef, Value};
+use crate::vm::VmState;
 
 const VECTOR: &str = "java/util/Vector";
 const STACK: &str = "java/util/Stack";
@@ -239,6 +240,107 @@ fn last_index_of(ctx: &mut Ctx<'_>, vector: ObjRef, o: Option<ObjRef>, from: i32
         i -= 1;
     }
     Ok(-1)
+}
+
+// The leaves of the methods games call most: each does what the
+// method's body does, without a native frame, when the monitor may be
+// skipped and the fields hold what the library's own code puts there: an
+// array of references and a count within it. Anything else, a bad index
+// or an array to grow among it, goes to the body.
+
+/// The int field `field` of `obj`.
+fn int_in(state: &VmState, obj: ObjRef, field: FieldId) -> Option<i32> {
+    match &state.heap.get(obj).body {
+        Body::Fields(values) => match values.get(field.slot as usize)? {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The fields of `vector` for a leaf, when its monitor may be skipped
+/// and the library knows them.
+fn fields_in(on: &Leaf<'_>, vector: ObjRef) -> Option<Fields> {
+    if !on.may_skip_monitor(vector) {
+        return None;
+    }
+    on.state.library.vector
+}
+
+/// The count of `vector`, and its array, when the array is one of
+/// references.
+fn view_in(state: &VmState, f: &Fields, vector: ObjRef) -> Option<(i32, ObjRef)> {
+    let Body::Fields(values) = &state.heap.get(vector).body else {
+        return None;
+    };
+    let (Value::Ref(Some(data)), Value::Int(count)) = (
+        *values.get(f.data.slot as usize)?,
+        *values.get(f.count.slot as usize)?,
+    ) else {
+        return None;
+    };
+    matches!(state.heap.get(data).body, Body::Refs(_)).then_some((count, data))
+}
+
+/// `size()`.
+fn size_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let vector = a[0].obj()?;
+    let f = fields_in(on, vector)?;
+    Some(Value::Int(int_in(on.state, vector, f.count)?))
+}
+
+/// `isEmpty()`.
+fn is_empty_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let vector = a[0].obj()?;
+    let f = fields_in(on, vector)?;
+    Some(Value::from(int_in(on.state, vector, f.count)? == 0))
+}
+
+/// `elementAt(index)`, for an index below the count and in the array.
+fn element_at_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let vector = a[0].obj()?;
+    let f = fields_in(on, vector)?;
+    let (count, data) = view_in(on.state, &f, vector)?;
+    let index = a[1].int();
+    if index >= count {
+        return None;
+    }
+    let Body::Refs(elements) = &on.state.heap.get(data).body else {
+        return None;
+    };
+    let e = *elements.get(usize::try_from(index).ok()?)?;
+    Some(value(e))
+}
+
+/// `addElement(e)`, when the array has room and takes `e`.
+fn add_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let vector = a[0].obj()?;
+    let e = a[1].obj();
+    let f = fields_in(on, vector)?;
+    let (count, data) = view_in(on.state, &f, vector)?;
+    let i = usize::try_from(count).ok()?;
+    let state = &mut *on.state;
+    // The element class of an array a subclass put there in place of an
+    // `Object[]`, which `e` must be an instance of.
+    if let Some(e) = e {
+        let classes = &state.classes;
+        if let crate::class::ClassKind::RefArray(elem) = classes.get(state.heap.class_of(data)).kind
+            && !classes.is_assignable(state.heap.class_of(e), elem)
+        {
+            return None;
+        }
+    }
+    let Body::Refs(elements) = &mut state.heap.get_mut(data).body else {
+        return None;
+    };
+    *elements.get_mut(i)? = e;
+    if let Body::Fields(values) = &mut state.heap.get_mut(vector).body
+        && let Some(n) = values.get_mut(f.count.slot as usize)
+    {
+        *n = Value::Int(count + 1);
+    }
+    Some(Value::Void)
 }
 
 // Java's own Vector and Stack methods call these overridable methods of
@@ -526,11 +628,13 @@ fn vector_class() -> NativeClass {
     let class = brief(class, "size", "()I", |ctx, a| {
         let f = fields(ctx)?;
         Ok(ctx.get_field(this(a), f.count))
-    });
+    })
+    .leaf(size_leaf);
     let class = brief(class, "isEmpty", "()Z", |ctx, a| {
         let f = fields(ctx)?;
         Ok(Value::from(ctx.get_field(this(a), f.count).int() == 0))
-    });
+    })
+    .leaf(is_empty_leaf);
     let class = sync(class, "indexOf", "(Ljava/lang/Object;I)I", |ctx, a| {
         Ok(Value::Int(index_of(ctx, this(a), a[1].obj(), a[2].int())?))
     });
@@ -547,7 +651,8 @@ fn vector_class() -> NativeClass {
     });
     let class = brief(class, "elementAt", "(I)Ljava/lang/Object;", |ctx, a| {
         Ok(value(element_at(ctx, this(a), a[1].int())?))
-    });
+    })
+    .leaf(element_at_leaf);
     let class = brief(class, "firstElement", "()Ljava/lang/Object;", |ctx, a| {
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
@@ -612,7 +717,8 @@ fn vector_class() -> NativeClass {
     let class = brief(class, "addElement", "(Ljava/lang/Object;)V", |ctx, a| {
         add(ctx, this(a), a[1].obj())?;
         Ok(Value::Void)
-    });
+    })
+    .leaf(add_leaf);
     let class = sync(class, "removeElement", "(Ljava/lang/Object;)Z", |ctx, a| {
         let i = index_of_call(ctx, this(a), a[1])?;
         if i < 0 {
