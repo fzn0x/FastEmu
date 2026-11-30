@@ -217,11 +217,11 @@ public class Rules {
             keep[i] = new int[] {i};
         }
         WeakReference weak = new WeakReference(new int[100]);
-        int sum = held(keep, churn(n)) + mine[0];
+        int sum = held(keep, churnBelow(n)) + mine[0];
         return sum * 10 + (weak.get() == null ? 1 : 0);
     }
 
-    static int churn(int n) {
+    static int churnBelow(int n) {
         int z = collectDown(3);
         int[] after = new int[] {z};
         for (int i = 0; i < n; i++) {
