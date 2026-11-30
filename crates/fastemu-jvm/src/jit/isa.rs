@@ -30,11 +30,11 @@ const SETTINGS: [(&str, &str); 7] = [
 
 /// The settings that differ for long methods, which compile about twice
 /// as fast with them: Cranelift's single-pass register allocator, and no
-/// optimization. Their code is about 2.7 times larger and runs loops 2 to
+/// optimization. Their code is about 2.8 times larger and runs loops 2 to
 /// 4 times slower than the default's, still 2 to 6 times faster than the
-/// interpreter, so they are for methods that would otherwise stay
-/// interpreted: a game's main loop and its drawing, which spend their time
-/// in the library. The verifier stays on.
+/// interpreter, so they are for methods that stayed interpreted before: a
+/// game's drawing and its key handling, which spend their time in calls.
+/// The verifier stays on.
 const FAST: [(&str, &str); 2] = [("regalloc_algorithm", "single_pass"), ("opt_level", "none")];
 
 /// This machine's instruction set with FastEmu's settings, or why
