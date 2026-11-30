@@ -68,5 +68,15 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.186", optional = true }
 
+# Futex waits with an absolute deadline, so a timed wait reads no clock
+# (src/wait/futex.rs), through rustix's safe calls. The version the
+# lockfile already has.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1.1.4", default-features = false, features = [
+  "std",
+  "thread",
+  "time",
+] }
+
 [lints]
 workspace = true

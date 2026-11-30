@@ -2225,6 +2225,7 @@ dependencies = [
  "jiff",
  "libc",
  "parking_lot",
+ "rustix",
  "smallvec",
  "windows-sys 0.61.2",
 ]

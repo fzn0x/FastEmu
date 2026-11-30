@@ -124,10 +124,9 @@ impl Ctx<'_> {
         }
         let mut interrupted = false;
         let mut outcome = Ok(());
-        // Whether the deadline passed, as the wait tells: it reads the
-        // clock to wait at all, so a wake reads none of its own. A
-        // `notify` that comes as the time runs out still counts, as it is
-        // checked first.
+        // Whether the deadline passed, as the wait tells, so a wake reads
+        // no clock of its own. A `notify` that comes as the time runs out
+        // still counts, as it is checked first.
         let mut passed = false;
         loop {
             let entry = self
