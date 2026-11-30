@@ -178,6 +178,9 @@ pub struct JitStats {
     /// directly: each whose target had code when the caller compiled, and
     /// each time a site's cell took a target that has code since.
     pub direct_calls: u64,
+    /// Calls of compiled code that run their target in place: each copy
+    /// of a method that compiled code holds inlined at a call site.
+    pub inlined: u64,
     /// Bytes of compiled code the machine holds, in whole pages.
     pub code_bytes: u64,
     /// Time spent compiling, in microseconds.
@@ -293,6 +296,7 @@ pub(crate) struct Machine {
     exits: AtomicU64,
     loops_entered: AtomicU64,
     direct_calls: AtomicU64,
+    inlined: AtomicU64,
     compile_nanos: AtomicU64,
 }
 
@@ -337,6 +341,7 @@ impl Machine {
             exits: AtomicU64::new(0),
             loops_entered: AtomicU64::new(0),
             direct_calls: AtomicU64::new(0),
+            inlined: AtomicU64::new(0),
             compile_nanos: AtomicU64::new(0),
         };
         (machine, refused)
@@ -383,6 +388,7 @@ impl Machine {
             exits: get(&self.exits),
             loops_entered: get(&self.loops_entered),
             direct_calls: get(&self.direct_calls),
+            inlined: get(&self.inlined),
             code_bytes: self.code_bytes.load(Ordering::Relaxed) as u64,
             compile_micros: get(&self.compile_nanos) / 1000,
         }
@@ -491,7 +497,7 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
         return;
     };
     jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
-    let direct = lowered.direct;
+    let (direct, inlined) = (lowered.direct, lowered.inlined);
     let compiled = Compiled::new(
         chunk,
         lowered.headers,
@@ -503,6 +509,7 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
     if m.jit.code.set(Box::new(compiled)).is_ok() {
         jit.compiled.fetch_add(1, Ordering::Relaxed);
         jit.count_direct(direct);
+        jit.inlined.fetch_add(inlined, Ordering::Relaxed);
     }
 }
 
@@ -533,6 +540,7 @@ fn lower_method<'m>(
     let kinds = check_kinds(&sig, &bytecode.attr, code, &bytecode.pool.cp)
         .map_err(|_| lower::Unfit::Refused)?;
     let machine = lower::Machine {
+        method: m.id,
         pool: &bytecode.pool,
         state: &ctx.state,
         methods: &ctx.shared.methods,

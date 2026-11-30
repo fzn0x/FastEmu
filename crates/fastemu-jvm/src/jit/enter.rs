@@ -347,9 +347,14 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
     mirror(ctx, &env);
     ctx.thread.budget = env.budget;
     // Every direct call the code made has returned into it, or ended in
-    // its caller's helper, which runs the callee to its end.
+    // its caller's helper, which runs the callee to its end. An exit or a
+    // throw inside a method it inlined leaves that method's frames above.
     debug_assert!(
-        status == PANICKED || ctx.thread.frames.len() == depth,
+        match status {
+            RETURNED => ctx.thread.frames.len() == depth,
+            PANICKED => true,
+            _ => ctx.thread.frames.len() >= depth,
+        },
         "compiled code ends in its own frame"
     );
     match status {
