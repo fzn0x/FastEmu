@@ -162,8 +162,9 @@ pub(crate) struct CallRecord {
     method: u32,
     /// The method's locals, where its operand stack starts.
     max_locals: u32,
-    /// The slots from the frame's first that its call reserves, as
-    /// `push_frame` does: the locals, the operand stack and 2.
+    /// The slots from the frame's first that its call reserves: as
+    /// `push_frame` does, the locals, the operand stack and 2, or more, to
+    /// the end of the deepest frame of a method its code inlines.
     frame_slots: u32,
 }
 
@@ -233,19 +234,23 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
+    /// The code in `chunk` of `method`, whose frame has `max_locals` and
+    /// `max_stack`, and whose inlined frames end `slots` slots from its
+    /// first.
     pub(crate) fn new(
         chunk: Chunk<'static>,
         headers: Vec<u32>,
         method: MethodId,
-        max_locals: u16,
-        max_stack: u16,
+        (max_locals, max_stack): (u16, u16),
         sites: Box<[Cell]>,
+        slots: u32,
     ) -> Self {
+        let own = u32::from(max_locals) + u32::from(max_stack) + 2;
         let record = CallRecord {
             entry: chunk.entry(),
             method: method.to_raw(),
             max_locals: u32::from(max_locals),
-            frame_slots: u32::from(max_locals) + u32::from(max_stack) + 2,
+            frame_slots: own.max(slots),
         };
         Self {
             chunk,
@@ -253,6 +258,13 @@ impl Compiled {
             record,
             sites,
         }
+    }
+
+    /// The slots from its frame's first that the code reaches: its own
+    /// frame's, or to the end of the deepest frame of a method it inlines.
+    /// Every entry from the interpreter reserves them first.
+    pub(crate) fn slots(&self) -> usize {
+        self.record.frame_slots as usize
     }
 
     /// The entry of the loop that starts at instruction `insn`, if the

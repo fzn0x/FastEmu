@@ -83,6 +83,9 @@ pub(crate) struct Lowered {
     /// The call sites whose target had compiled code when the method
     /// compiled, which the code calls directly.
     pub(crate) direct: u64,
+    /// The slots from the frame's first that the code reaches: to the end
+    /// of its own frame, or of the deepest frame of a method it inlines.
+    pub(crate) slots: u32,
 }
 
 /// Why a method did not compile.
@@ -298,7 +301,7 @@ pub(crate) fn lower(
     lower.fill_exits();
     lower.b.seal_all_blocks();
     lower.b.finalize(isa.frontend_config());
-    let direct = lower.direct;
+    let (direct, slots) = (lower.direct, lower.slots);
 
     let mut ctx = Context::for_function(func);
     let compiled = ctx
@@ -312,6 +315,7 @@ pub(crate) fn lower(
         headers,
         sites,
         direct,
+        slots,
     })
 }
 
@@ -450,6 +454,8 @@ struct Lower<'a, 'b> {
     next_site: usize,
     /// The call sites that call a target known to have code directly.
     direct: u64,
+    /// The slots from the frame's first that the code reaches.
+    slots: u32,
     safepoint: Option<SigRef>,
     known: Option<SigRef>,
     call: Option<SigRef>,
@@ -499,6 +505,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             sites: 0,
             next_site: 0,
             direct: 0,
+            slots: u32::from(code.max_locals) + u32::from(code.max_stack) + 2,
             safepoint: None,
             known: None,
             call: None,
