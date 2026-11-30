@@ -1207,8 +1207,10 @@ With the `jit` feature, on by default, a method that runs often compiles
 to machine code with Cranelift 0.137.1. The code runs in the
 interpreter's own frame. It does arithmetic, locals and branches itself,
 and reads and writes fields, statics and array elements in place,
-through checked views of the heap. Calls, allocation, casts, throws and
-monitors go through the interpreter's own Rust code, called from
+through checked views of the heap. It makes objects and arrays through
+a helper that does only what the interpreter's allocation does when it
+need not collect. Calls, casts, throws, monitors and any allocation that
+needs more go through the interpreter's own Rust code, called from
 compiled code, so they count, limit and throw as they always do. The
 code leaves its method to the interpreter only when a check fails.
 
@@ -1294,12 +1296,39 @@ handle.
 
 Everything else goes through a helper: `step` runs the one instruction
 on the interpreter's own paths, with the operand stack written back, and
-the results come back through the slots. That is calls, allocation,
-`aastore` of a reference, casts of other classes, `athrow`, monitors,
-the class constants, and fields, statics and strings not resolved when
-the method compiled. Allocation counts, collects when the heap is full
-and throws `OutOfMemoryError` at the same allocation as the interpreter,
-and a monitor waits as it always does.
+the results come back through the slots. That is calls, the allocation
+that the next paragraph leaves to it, `aastore` of a reference, casts of
+other classes, `athrow`, monitors, the class constants, and fields,
+statics and strings not resolved when the method compiled. Allocation
+counts, collects when the heap is full and throws `OutOfMemoryError` at
+the same allocation as the interpreter, and a monitor waits as it always
+does.
+
+**Allocation.** `new` of a class that was initialized when the method
+compiled, and has instances, calls `alloc_object` with the class and
+the bytes the interpreter's `new` checks the heap for, both fixed in the
+code. `newarray` calls `alloc_array` with its type, and `anewarray` of a
+class resolved then with the element class, whose array class the helper
+reads. A helper makes the object only when the interpreter would make it
+at once: when the heap has not asked for a collection and has room for
+it, and for an array, when the length is not negative and its class is
+made. Then it makes it with the interpreter's own functions, so the
+heap counts it, asks for a collection past its threshold and sets its
+view as for any object, and the handle comes back in a register. It
+answers 0 in every other case, and compiled code runs the instruction
+through `step`, which collects, throws `OutOfMemoryError` or
+`NegativeArraySizeException`, or makes the array class, as the
+interpreter does. So `OutOfMemoryError` comes at the same allocation,
+and the collector runs at the same points, as in the interpreter. The
+helpers cannot collect, throw or run Java, so compiled code writes
+nothing back before them and keeps the views it checked: making an
+object frees none. They write the table of views' new address and
+length to `env`, since the table grows with the heap. A class not
+initialized when the method compiled, an abstract class, an interface,
+an entry not resolved then and `multianewarray` go through `step`,
+which initializes the class or throws. There is no bump allocator: each
+body is a box of its own, and allocating in the code itself needs the
+heap's bodies in blocks the machine owns.
 
 A check that fails, and an integer division by zero, leave compiled code
 before the instruction. The code writes its operand stack back to the
@@ -1463,10 +1492,16 @@ library natives, `StringBuffer`, `Hashtable` and `Vector`, on every
 pass, and run a tenth faster: compiled code saves the interpreter's
 instructions between the calls and the selection of each method, but
 the natives themselves do the same work. `mem.small`, `mem.arrays` and
-`mem.gc` allocate and collect, which the helper runs as the interpreter
-does, and gain 6 to 12 percent. Every call still pushes a frame, which
-is most of what is left of `cpu.call`. Calling natives without a frame,
-fast paths for the library's own classes and allocation in compiled code
+`mem.gc` allocate and collect, and gained 6 to 12 percent with their
+allocation still run by `step`. With the allocation helpers (#130),
+against a build of v0.2.0, three runs each alternating, pinned to one
+logical processor, `mem.small` takes 129 to 135 ms a repetition, the
+median of two sets, against 148 to 154, 13 percent less, and
+`mem.arrays` 26.4 to 28.6 against 27.3 to 31.1, 3 to 8 percent less.
+What is left is the host's allocation and the sweep's freeing of each
+body, and in `mem.small` the call of the constructor. Every call still
+pushes a frame, which is most of what is left of `cpu.call`. Calling
+natives without a frame and fast paths for the library's own classes
 are for after this.
 
 The two columns come from one build, so the layout noise of [Where the
@@ -1760,7 +1795,11 @@ What natives and games can rely on:
   and compare them: arithmetic at its edges, divisions by 0 and by -1,
   both switches and the stack instructions on `long`s. They also enter a
   loop from the interpreter, pause and stop a compiled loop, and make a
-  helper panic, which ends only its own game.
+  helper panic, which ends only its own game. Compiled code makes the
+  arrays of an allocation loop itself, and only those that find a
+  collection asked for go to the interpreter's path; `new` of an
+  abstract class throws `InstantiationError` compiled too; and a panic
+  in an allocation helper ends only its own game.
 - `tests/jit_agree.rs` writes a Java program from a seed, of methods of
   arithmetic, conversions, compares, loops, switches and divisions that
   may throw, and runs it on the JDK, interpreted and with every method
@@ -1781,7 +1820,13 @@ What natives and games can rely on:
   interpreter does, the frame limit and eight exceptions give the same
   traces, a native's panic ends only its machine, deep recursions fit
   the stacks of Java and host threads, `OutOfMemoryError` comes at the
-  same allocation, and past the code limit nothing compiles.
+  same allocation, of plain objects, buffers with their payload and
+  arrays of every type, with the heap's counts the same after it, the
+  collections a compiled allocation loop runs free and keep the same
+  objects at the same points, and past the code limit nothing compiles.
+  With `FASTEMU_JIT=eager`, the heap limit tests of this crate and the
+  memory limit tests of `fastemu-midp` check that the methods they ran
+  compiled.
 - Every test runs in either mode: `FASTEMU_JIT=0` interprets everything,
   and `FASTEMU_JIT=eager FASTEMU_JIT_STRICT=1` compiles every method at
   its first call where the check lets it. CI runs the emulator crates'
