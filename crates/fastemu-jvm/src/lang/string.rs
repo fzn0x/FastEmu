@@ -8,7 +8,7 @@ use crate::charset::Charset;
 use crate::class::ArrayType;
 use crate::ctx::{Ctx, JResult};
 use crate::heap::Payload;
-use crate::native::NativeClass;
+use crate::native::{Leaf, NativeClass};
 use crate::value::{ObjRef, Value};
 use crate::vm::VmState;
 
@@ -75,6 +75,30 @@ pub(crate) fn cached_hash(state: &mut VmState, obj: ObjRef) -> Option<i32> {
         s.hash = hash(&s.chars);
     }
     Some(s.hash)
+}
+
+// The leaves of the methods games call most: each answers what the
+// method's body would, without a native frame, and leaves a bad index, a
+// `null` argument or anything else that throws to the body.
+
+/// `length()`.
+fn length_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let s = chars(on.state, a[0].obj()?)?;
+    Some(Value::Int(s.len() as i32))
+}
+
+/// `charAt(int)`, for an index in the string.
+fn char_at_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let s = chars(on.state, a[0].obj()?)?;
+    let c = *s.get(usize::try_from(a[1].int()).ok()?)?;
+    Some(Value::Int(i32::from(c)))
+}
+
+/// `indexOf(String)`, for a string that is not `null`.
+fn index_of_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let s = chars(on.state, a[0].obj()?)?;
+    let target = chars(on.state, a[1].obj()?)?;
+    Some(Value::Int(index_of(s, target, 0)))
 }
 
 fn units<'a>(ctx: &'a Ctx<'_>, obj: ObjRef) -> &'a [u16] {
@@ -328,6 +352,7 @@ pub(crate) fn classes() -> Vec<NativeClass> {
             .method("length", "()I", |ctx, a| {
                 Ok(Value::Int(this_units(ctx, a).len() as i32))
             })
+            .leaf(length_leaf)
             .method("isEmpty", "()Z", |ctx, a| {
                 Ok(Value::from(this_units(ctx, a).is_empty()))
             })
@@ -338,6 +363,7 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                     None => Err(index_error(ctx, format!("String index out of range: {i}"))),
                 }
             })
+            .leaf(char_at_leaf)
             .method("hashCode", "()I", |ctx, a| {
                 let h =
                     cached_hash(&mut ctx.state, this(a)).expect("a String has a JString payload");
@@ -429,6 +455,7 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                 let o = units(ctx, o);
                 Ok(Value::Int(index_of(this_units(ctx, a), o, 0)))
             })
+            .leaf(index_of_leaf)
             .method("indexOf", "(Ljava/lang/String;I)I", |ctx, a| {
                 let o = ctx.non_null(a[1])?;
                 let o = units(ctx, o);

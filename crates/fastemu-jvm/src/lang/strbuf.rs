@@ -10,12 +10,13 @@
 use std::ops::Range;
 
 use super::float_fmt::{double_to_string, float_to_string};
-use super::string::JString;
+use super::string::{self, JString};
 use super::{check_range, this, throw};
 use crate::ctx::{Ctx, JResult, Throw};
 use crate::heap::{Body, HeapObject, Payload};
-use crate::native::NativeClass;
+use crate::native::{Leaf, NativeClass};
 use crate::value::{ObjRef, Value};
+use crate::vm::VmState;
 
 /// The contents of a string buffer.
 pub(crate) struct StrBuf {
@@ -321,6 +322,111 @@ fn object_text(ctx: &mut Ctx<'_>, v: Value) -> JResult<Vec<u16>> {
     }
 }
 
+// The leaves of the methods games call most: each does what the
+// method's body does, without a native frame, and answers `None`, having
+// changed nothing, where the body would throw or call Java, or the heap
+// would refuse the buffer's new capacity.
+
+/// The buffer of `obj`, if it is a string buffer.
+fn buffer_in(state: &VmState, obj: ObjRef) -> Option<&StrBuf> {
+    state.heap.get(obj).payload::<StrBuf>()
+}
+
+fn buffer_in_mut(state: &mut VmState, obj: ObjRef) -> Option<&mut StrBuf> {
+    state.heap.get_mut(obj).payload_mut::<StrBuf>()
+}
+
+/// [`make_room`] in a leaf: the capacity the buffer of `obj` has now, or
+/// `None` when it is not a buffer or the heap would refuse the capacity
+/// it grows to with `grow` more characters.
+fn room_in(state: &mut VmState, obj: ObjRef, grow: usize) -> Option<usize> {
+    let sb = buffer_in(state, obj)?;
+    let before = sb.capacity;
+    let needed = sb.chars.len().saturating_add(grow);
+    if needed > before && state.heap.refuses(StrBuf::bytes(sb.grown(needed))) {
+        return None;
+    }
+    Some(before)
+}
+
+/// [`counted`] in a leaf.
+fn counted_in(state: &mut VmState, obj: ObjRef, before: usize) {
+    let Some(sb) = buffer_in_mut(state, obj) else {
+        return;
+    };
+    sb.ensure(sb.chars.len());
+    if sb.capacity != before {
+        state.heap.recount(obj);
+    }
+}
+
+/// Adds `chars` to the buffer `obj` in a leaf, as [`append_slice`] does.
+fn append_in(state: &mut VmState, obj: ObjRef, chars: &[u16]) -> Option<()> {
+    let before = room_in(state, obj, chars.len())?;
+    buffer_in_mut(state, obj)?.chars.extend_from_slice(chars);
+    counted_in(state, obj, before);
+    Some(())
+}
+
+/// `append(String)`: `"null"`, or the string's characters copied straight
+/// from it.
+fn append_string_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let sb = a[0].obj()?;
+    let Some(s) = a[1].obj() else {
+        append_in(on.state, sb, &NULL)?;
+        return Some(a[0]);
+    };
+    let n = string::chars(on.state, s)?.len();
+    if s == sb {
+        return None;
+    }
+    let before = room_in(on.state, sb, n)?;
+    let (to, from) = on.state.heap.pair_mut(sb, s);
+    let from = from.payload::<JString>()?;
+    to.payload_mut::<StrBuf>()?
+        .chars
+        .extend_from_slice(&from.chars);
+    counted_in(on.state, sb, before);
+    Some(a[0])
+}
+
+/// `append(char)`.
+fn append_char_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    append_in(on.state, a[0].obj()?, &[a[1].char()])?;
+    Some(a[0])
+}
+
+/// `append(int)`.
+fn append_int_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let mut digits = [0; 20];
+    let start = decimal(i64::from(a[1].int()), &mut digits);
+    append_in(on.state, a[0].obj()?, &digits[start..])?;
+    Some(a[0])
+}
+
+/// `length()`.
+fn length_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let sb = buffer_in(on.state, a[0].obj()?)?;
+    Some(Value::Int(sb.chars.len() as i32))
+}
+
+/// `charAt(int)`, for an index in the text.
+fn char_at_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let sb = buffer_in(on.state, a[0].obj()?)?;
+    let c = *sb.chars.get(usize::try_from(a[1].int()).ok()?)?;
+    Some(Value::Int(i32::from(c)))
+}
+
+/// `toString()`: a new string of the text, when the heap lets it be made.
+fn to_string_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let sb = buffer_in(on.state, a[0].obj()?)?;
+    if !on.has_room(string::string_bytes(sb.chars.len())) {
+        return None;
+    }
+    let chars = sb.chars.clone();
+    Some(string::new_string(on.state, chars).into())
+}
+
 /// The type of the value argument of an `append` or `insert`, from its
 /// descriptor.
 #[derive(Clone, Copy)]
@@ -411,6 +517,7 @@ fn class(name: &str) -> NativeClass {
         .method("length", "()I", |ctx, a| {
             Ok(Value::Int(len(ctx, a)? as i32))
         })
+        .leaf(length_leaf)
         .method("capacity", "()I", |ctx, a| {
             Ok(Value::Int(text(ctx, a)?.capacity as i32))
         })
@@ -427,6 +534,7 @@ fn class(name: &str) -> NativeClass {
             let chars = text(ctx, a)?.chars.clone();
             Ok(ctx.new_string_utf16(chars)?.into())
         })
+        .leaf(to_string_leaf)
         .method("charAt", "(I)C", |ctx, a| {
             let i = a[1].int();
             let c = text(ctx, a)?.chars.get(i as usize).copied();
@@ -438,6 +546,7 @@ fn class(name: &str) -> NativeClass {
                 }
             }
         })
+        .leaf(char_at_leaf)
         .method("setCharAt", "(IC)V", |ctx, a| {
             let i = a[1].int();
             let c = a[2].char();
@@ -609,6 +718,7 @@ fn class(name: &str) -> NativeClass {
     let append = |desc: &str| format!("({desc}){me}");
     class = class
         .method("append", &append("Ljava/lang/String;"), append_string)
+        .leaf(append_string_leaf)
         .method("append", &append("Ljava/lang/Object;"), append_object)
         .method("append", &append("Ljava/lang/StringBuffer;"), append_object)
         .method("append", &append("Ljava/lang/CharSequence;"), append_object)
@@ -620,9 +730,11 @@ fn class(name: &str) -> NativeClass {
         .method("append", &append("C"), |ctx, a| {
             append_slice(ctx, a, &[a[1].char()])
         })
+        .leaf(append_char_leaf)
         .method("append", &append("I"), |ctx, a| {
             append_decimal(ctx, a, i64::from(a[1].int()))
         })
+        .leaf(append_int_leaf)
         .method("append", &append("J"), |ctx, a| {
             append_decimal(ctx, a, a[1].long())
         })
