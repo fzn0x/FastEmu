@@ -572,9 +572,10 @@ fn allocated(
 pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// The machine, by id, whose safepoints and allocations in compiled
-    /// code panic.
+    /// The machine, by id, whose safepoints in compiled code panic.
     pub(crate) static PANIC_IN: AtomicU64 = AtomicU64::new(0);
+    /// The machine, by id, whose allocation helpers panic.
+    pub(crate) static ALLOC_PANIC_IN: AtomicU64 = AtomicU64::new(0);
     /// The machine, by id, whose objects made by the allocation helpers
     /// [`MADE`] counts.
     pub(crate) static COUNT_IN: AtomicU64 = AtomicU64::new(0);
@@ -584,8 +585,8 @@ pub(crate) mod tests {
     /// asked.
     pub(crate) fn helper_runs(id: u64) {
         assert!(
-            PANIC_IN.load(Ordering::Relaxed) != id,
-            "a helper of compiled code panicked, as the test asked"
+            ALLOC_PANIC_IN.load(Ordering::Relaxed) != id,
+            "an allocation helper of compiled code panicked, as the test asked"
         );
     }
 

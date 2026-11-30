@@ -33,6 +33,13 @@ struct M {
 /// Class `J` with `methods`, version 49, with a `StackMap` in each
 /// method's code.
 fn class(methods: &[M]) -> Vec<u8> {
+    class_with(0x0021, methods)
+}
+
+/// Class `J` with access flags `flags` and `methods`, as [`class`] makes
+/// it. Its pool holds the names, then `J`'s entry, at
+/// `5 + 2 * methods.len()`, and `Object`'s.
+fn class_with(flags: u16, methods: &[M]) -> Vec<u8> {
     let mut pool: Vec<Vec<u8>> = Vec::new();
     let mut utf8 = |s: &str| {
         let mut e = vec![1];
@@ -59,7 +66,7 @@ fn class(methods: &[M]) -> Vec<u8> {
     for e in &pool {
         b.extend(e);
     }
-    b.extend([0x00, 0x21]);
+    b.extend(flags.to_be_bytes());
     b.extend(this_class.to_be_bytes());
     b.extend(super_class.to_be_bytes());
     b.extend([0, 0, 0, 0]);
@@ -238,6 +245,44 @@ fn shuffle() -> M {
     }
 }
 
+/// `static int alloc(int n)`: makes `n` arrays of one `int`, and adds
+/// their lengths.
+fn alloc() -> M {
+    M {
+        name: "alloc",
+        desc: "(I)I",
+        stack: 2,
+        locals: 3,
+        #[rustfmt::skip]
+        code: vec![
+            0x03, 0x3c,             // 0: iconst_0 istore_1
+            0x03, 0x3d,             // 2: iconst_0 istore_2
+            0x1c, 0x1a,             // 4: iload_2 iload_0
+            0xa2, 0x00, 0x10,       // 6: if_icmpge 22
+            0x1b, 0x04,             // 9: iload_1 iconst_1
+            0xbc, 0x0a,             // 11: newarray int
+            0xbe, 0x60, 0x3c,       // 13: arraylength iadd istore_1
+            0x84, 0x02, 0x01,       // 16: iinc 2 1
+            0xa7, 0xff, 0xf1,       // 19: goto 4
+            0x1b, 0xac,             // 22: iload_1 ireturn
+        ],
+        frames: vec![(4, vec![INT; 3], vec![]), (22, vec![INT; 3], vec![])],
+    }
+}
+
+/// `static Object make()`: `new J`, which is entry 7 of a class of this
+/// method alone.
+fn make() -> M {
+    M {
+        name: "make",
+        desc: "()Ljava/lang/Object;",
+        stack: 1,
+        locals: 0,
+        code: vec![0xbb, 0x00, 0x07, 0xb0],
+        frames: vec![],
+    }
+}
+
 /// The methods every test's class holds.
 fn methods() -> Vec<M> {
     vec![
@@ -253,9 +298,22 @@ fn methods() -> Vec<M> {
 }
 
 fn vm_with(mode: JitMode, call_threshold: u32, lines: Option<Arc<Mutex<Vec<LogLine>>>>) -> Vm {
+    let heap = VmConfig::default().heap_bytes;
+    vm_of(class(&methods()), heap, mode, call_threshold, lines)
+}
+
+/// A machine whose class `J` is `j`, on a heap of `heap` bytes.
+fn vm_of(
+    j: Vec<u8>,
+    heap: usize,
+    mode: JitMode,
+    call_threshold: u32,
+    lines: Option<Arc<Mutex<Vec<LogLine>>>>,
+) -> Vm {
     let mut source = MemorySource::new();
-    source.add_class("J", class(&methods()));
+    source.add_class("J", j);
     let config = VmConfig {
+        heap_bytes: heap,
         log: Arc::new(move |line| {
             if let Some(lines) = &lines {
                 lines.lock().unwrap().push(line);
@@ -471,5 +529,79 @@ fn methods_compile_once_hot_and_not_before() {
         (stats.compiled, stats.code_bytes > 0),
         (1, true),
         "{stats:?}"
+    );
+}
+
+#[test]
+fn compiled_code_makes_objects_itself_and_leaves_collections_to_the_interpreter() {
+    // 256 KiB of heap and 16 bytes an array: a collection about every
+    // 14000 arrays.
+    let vm = vm_of(class(&[alloc()]), 256 << 10, JitMode::Eager, 1000, None);
+    enter::tests::COUNT_IN.store(vm.shared.id, Ordering::Relaxed);
+    let n = 200_000;
+    let got = call(&vm, "alloc", "(I)I", &[Value::Int(n)]);
+    assert_eq!(got, Ok(Value::Int(n)));
+    let made = enter::tests::MADE.load(Ordering::Relaxed);
+    let collections = vm.heap_stats().collections;
+    assert!(collections >= 10, "{collections} collections");
+    // Every array the helper made, but those whose allocation found a
+    // collection asked for: those ran in the interpreter's path, which
+    // collected first.
+    let n = n as u64;
+    assert!(
+        made <= n && made + collections >= n,
+        "{made} of {n} arrays made by the helper, {collections} collections"
+    );
+    assert_eq!(vm.jit_stats().compiled, 1);
+}
+
+#[test]
+fn new_of_an_abstract_class_throws_compiled_as_interpreted() {
+    // Abstract `J`: the third call is compiled, with `J` resolved and
+    // initialized.
+    let vm = vm_of(class_with(0x0421, &[make()]), 1 << 20, JitMode::On, 2, None);
+    for _ in 0..4 {
+        let thrown = call(&vm, "make", "()Ljava/lang/Object;", &[]).unwrap_err();
+        assert_eq!(thrown, "java.lang.InstantiationError: J");
+    }
+    let stats = vm.jit_stats();
+    assert_eq!((stats.compiled, stats.refused), (1, 0), "{stats:?}");
+}
+
+#[test]
+fn a_panic_in_an_allocation_helper_ends_only_its_own_game() {
+    let lines: Arc<Mutex<Vec<LogLine>>> = Arc::default();
+    let heap = VmConfig::default().heap_bytes;
+    let broken = vm_of(
+        class(&[alloc()]),
+        heap,
+        JitMode::Eager,
+        1000,
+        Some(Arc::clone(&lines)),
+    );
+    let other = vm_of(class(&[alloc()]), heap, JitMode::Eager, 1000, None);
+    enter::tests::ALLOC_PANIC_IN.store(broken.shared.id, Ordering::Relaxed);
+    broken
+        .spawn("alloc", |ctx| {
+            ctx.call_static("J", "alloc", "(I)I", &[Value::Int(10)])
+                .map(drop)
+        })
+        .expect("the thread starts");
+    assert!(
+        broken.wait_finished(Some(Duration::from_secs(10))),
+        "the thread ended"
+    );
+    assert!(broken.is_stopping(), "the panic stopped its machine");
+    let logged = lines.lock().unwrap();
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.level == LogLevel::Err && l.text.contains("internal error")),
+        "{logged:?}"
+    );
+    drop(logged);
+    assert_eq!(
+        call(&other, "alloc", "(I)I", &[Value::Int(10)]),
+        Ok(Value::Int(10))
     );
 }
