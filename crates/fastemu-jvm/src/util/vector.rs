@@ -6,7 +6,7 @@
 //! hold the vector's monitor here too, so a game that locks a vector
 //! while it walks it keeps other threads out.
 
-use super::keys;
+use super::{Members, keys, library_class};
 use crate::class::ClassId;
 use crate::classfile::access::{PROTECTED, PUBLIC, SYNCHRONIZED};
 use crate::ctx::{Ctx, FieldId, JResult, Throw};
@@ -21,18 +21,26 @@ const ELEMENTS: &str = "java/util/Vector$Elements";
 const DATA: &str = "[Ljava/lang/Object;";
 
 /// The protected fields of a `Vector`.
-struct Fields {
+#[derive(Clone, Copy)]
+pub(super) struct Fields {
     data: FieldId,
     count: FieldId,
     increment: FieldId,
 }
 
+/// The fields, looked up by name the first time only: every method
+/// reads them.
 fn fields(ctx: &mut Ctx<'_>) -> JResult<Fields> {
-    Ok(Fields {
+    if let Some(f) = ctx.state.library.vector {
+        return Ok(f);
+    }
+    let f = Fields {
         data: ctx.field_id(VECTOR, "elementData", DATA)?,
         count: ctx.field_id(VECTOR, "elementCount", "I")?,
         increment: ctx.field_id(VECTOR, "capacityIncrement", "I")?,
-    })
+    };
+    ctx.state.library.vector = Some(f);
+    Ok(f)
 }
 
 /// A vector's array and count as its fields hold them now.
@@ -90,8 +98,8 @@ fn set(ctx: &mut Ctx<'_>, v: &View, index: i32, e: Option<ObjRef>) -> JResult<()
     Ok(())
 }
 
-fn object_class(ctx: &mut Ctx<'_>) -> JResult<ClassId> {
-    ctx.find_class("java/lang/Object")
+fn object_class(ctx: &Ctx<'_>) -> ClassId {
+    ctx.state.wk.object
 }
 
 /// Replaces the array with one of `capacity` holding the first `keep`
@@ -104,7 +112,7 @@ fn reallocate(
     capacity: usize,
     keep: usize,
 ) -> JResult<View> {
-    let object = object_class(ctx)?;
+    let object = object_class(ctx);
     let data = ctx.new_object_array(object, capacity as i32)?;
     let keep = keep.min(v.capacity).min(capacity);
     let old = ctx.array::<Option<ObjRef>>(v.data)?[..keep].to_vec();
@@ -362,7 +370,7 @@ fn init(ctx: &mut Ctx<'_>, vector: ObjRef, capacity: i32, increment: i32) -> JRe
         let message = format!("Illegal Capacity: {capacity}");
         return throw(ctx, "java/lang/IllegalArgumentException", &message);
     }
-    let object = object_class(ctx)?;
+    let object = object_class(ctx);
     let data = ctx.new_object_array(object, capacity)?;
     let f = fields(ctx)?;
     ctx.set_field(vector, f.data, data.into());
@@ -465,7 +473,7 @@ fn vector_class() -> NativeClass {
             init(ctx, this(a), a[1].int(), a[2].int())
         })
         .method("elements", "()Ljava/util/Enumeration;", |ctx, a| {
-            let class = ctx.find_class(ELEMENTS)?;
+            let class = library_class(ctx, |m: &mut Members| &mut m.elements, ELEMENTS)?;
             let e = ctx.new_object(class)?;
             ctx.payload_mut::<Elements>(e)?.vector = Some(this(a));
             Ok(e.into())

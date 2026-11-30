@@ -2,12 +2,17 @@
 //! game's own overrides, but computed in Rust for the keys games use
 //! most (strings, boxed numbers, and objects that keep `Object`'s
 //! identity), which no game code can change.
+//!
+//! What a class is as a key is worked out the first time an instance of
+//! it is hashed or compared, and kept for the machine's life: a class's
+//! methods never change once it is linked.
 
-use crate::class::ClassId;
+use crate::class::{ClassId, Selector};
 use crate::ctx::{Ctx, JResult};
 use crate::heap::{Body, identity_hash};
 use crate::lang::string;
 use crate::value::{ObjRef, Value};
+use crate::vm::VmState;
 
 /// The value of a boxed primitive, as its `equals` compares it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,79 +46,179 @@ impl Boxed {
     }
 }
 
-/// The class and value of `obj` if it is a boxed primitive.
-fn boxed(ctx: &Ctx<'_>, obj: ObjRef) -> Option<(ClassId, Boxed)> {
-    let class = ctx.class_of(obj);
-    let c = ctx.state.classes.get(class);
-    let field = |desc: &str| {
-        let f = c.declared_field("value", desc)?;
-        match &ctx.state.heap.get(obj).body {
-            Body::Fields(values) => values.get(f.slot as usize).copied(),
-            _ => None,
+/// How a box's `value` field reads as a [`Boxed`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unbox {
+    Int,
+    Long,
+    Bool,
+    Float,
+    Double,
+}
+
+/// What a class is as a key.
+#[derive(Clone, Copy, Default)]
+enum Kind {
+    /// Not worked out yet.
+    #[default]
+    Unknown,
+    /// `java.lang.String`.
+    String,
+    /// A box, with its `value` field's slot.
+    Box(Unbox, u32),
+    /// Any other class: whether it keeps `Object`'s `hashCode` and
+    /// `equals`, which hash and compare by identity.
+    Other { hash: bool, equals: bool },
+}
+
+/// What each class seen so far is as a key, by class index, and the
+/// selectors of `hashCode` and `equals`.
+#[derive(Default)]
+pub(super) struct Classes {
+    kinds: Vec<Kind>,
+    selectors: Option<[Selector; 2]>,
+}
+
+/// The box a class of this name is, and its `value` field's descriptor.
+fn unbox_of(name: &str) -> Option<(Unbox, &'static str)> {
+    Some(match name {
+        "java/lang/Integer" => (Unbox::Int, "I"),
+        "java/lang/Short" => (Unbox::Int, "S"),
+        "java/lang/Byte" => (Unbox::Int, "B"),
+        "java/lang/Character" => (Unbox::Int, "C"),
+        "java/lang/Boolean" => (Unbox::Bool, "Z"),
+        "java/lang/Long" => (Unbox::Long, "J"),
+        "java/lang/Float" => (Unbox::Float, "F"),
+        "java/lang/Double" => (Unbox::Double, "D"),
+        _ => return None,
+    })
+}
+
+/// Works out what `class` is as a key.
+fn classify(state: &mut VmState, class: ClassId) -> Kind {
+    if class == state.wk.string {
+        return Kind::String;
+    }
+    let classes = &state.classes;
+    let c = classes.get(class);
+    if let Some((unbox, desc)) = unbox_of(&c.name)
+        && let Some(f) = c.declared_field("value", desc)
+    {
+        return Kind::Box(unbox, f.slot);
+    }
+    let selectors = match state.library.keys.selectors {
+        Some(s) => Some(s),
+        None => {
+            let found = classes
+                .find_selector("hashCode", "()I")
+                .zip(classes.find_selector("equals", "(Ljava/lang/Object;)Z"))
+                .map(|(h, e)| [h, e]);
+            state.library.keys.selectors = found;
+            found
         }
     };
-    let value = match &*c.name {
-        "java/lang/Integer" => Boxed::Int(field("I")?.int()),
-        "java/lang/Short" => Boxed::Int(field("S")?.int()),
-        "java/lang/Byte" => Boxed::Int(field("B")?.int()),
-        "java/lang/Character" => Boxed::Int(field("C")?.int()),
-        "java/lang/Boolean" => Boxed::Bool(field("Z")?.boolean()),
-        "java/lang/Long" => Boxed::Long(field("J")?.long()),
-        "java/lang/Float" => {
-            let v = field("F")?.float();
+    let object = state.wk.object;
+    let keeps = |sel: Selector| {
+        state
+            .classes
+            .get(class)
+            .virtual_method(sel)
+            .is_some_and(|m| m.class == object)
+    };
+    match selectors {
+        Some([hash, equals]) => Kind::Other {
+            hash: keeps(hash),
+            equals: keeps(equals),
+        },
+        None => Kind::Other {
+            hash: false,
+            equals: false,
+        },
+    }
+}
+
+/// What the class of `obj` is as a key.
+fn kind(state: &mut VmState, obj: ObjRef) -> Kind {
+    let class = state.heap.class_of(obj);
+    let i = class.index();
+    if let Some(&k) = state.library.keys.kinds.get(i)
+        && !matches!(k, Kind::Unknown)
+    {
+        return k;
+    }
+    let k = classify(state, class);
+    let kinds = &mut state.library.keys.kinds;
+    if kinds.len() <= i {
+        kinds.resize(i + 1, Kind::Unknown);
+    }
+    kinds[i] = k;
+    k
+}
+
+/// The value of box `obj`, whose `value` field is in `slot`.
+fn unboxed(state: &VmState, obj: ObjRef, unbox: Unbox, slot: u32) -> Option<Boxed> {
+    let Body::Fields(values) = &state.heap.get(obj).body else {
+        return None;
+    };
+    let v = *values.get(slot as usize)?;
+    Some(match unbox {
+        Unbox::Int => Boxed::Int(v.int()),
+        Unbox::Bool => Boxed::Bool(v.boolean()),
+        Unbox::Long => Boxed::Long(v.long()),
+        Unbox::Float => {
+            let v = v.float();
             Boxed::Float(if v.is_nan() { 0x7FC0_0000 } else { v.to_bits() })
         }
-        "java/lang/Double" => {
-            let v = field("D")?.double();
-            let bits = if v.is_nan() {
+        Unbox::Double => {
+            let v = v.double();
+            Boxed::Double(if v.is_nan() {
                 0x7FF8_0000_0000_0000
             } else {
                 v.to_bits()
-            };
-            Boxed::Double(bits)
+            })
         }
-        _ => return None,
-    };
-    Some((class, value))
-}
-
-/// Whether `obj` keeps `java.lang.Object`'s own method `name`, which
-/// compares and hashes by identity.
-fn keeps_object_method(ctx: &Ctx<'_>, obj: ObjRef, name: &str, desc: &str) -> bool {
-    let classes = &ctx.state.classes;
-    let Some(selector) = classes.find_selector(name, desc) else {
-        return false;
-    };
-    let class = classes.get(ctx.class_of(obj));
-    class
-        .virtual_method(selector)
-        .is_some_and(|m| Some(m.class) == classes.lookup("java/lang/Object"))
+    })
 }
 
 /// `obj.hashCode()`.
 pub(crate) fn hash_code(ctx: &mut Ctx<'_>, obj: ObjRef) -> JResult<i32> {
-    if let Some(h) = string::cached_hash(&mut ctx.state, obj) {
-        return Ok(h);
-    }
-    if let Some((_, value)) = boxed(ctx, obj) {
-        return Ok(value.hash());
-    }
-    if keeps_object_method(ctx, obj, "hashCode", "()I") {
-        return Ok(identity_hash(obj));
+    match kind(&mut ctx.state, obj) {
+        Kind::String => {
+            if let Some(h) = string::cached_hash(&mut ctx.state, obj) {
+                return Ok(h);
+            }
+        }
+        Kind::Box(unbox, slot) => {
+            if let Some(value) = unboxed(&ctx.state, obj, unbox, slot) {
+                return Ok(value.hash());
+            }
+        }
+        Kind::Other { hash: true, .. } => return Ok(identity_hash(obj)),
+        Kind::Other { .. } | Kind::Unknown => {}
     }
     Ok(ctx.call_virtual(obj, "hashCode", "()I", &[])?.int())
 }
 
 /// `a.equals(b)`.
 pub(crate) fn equals(ctx: &mut Ctx<'_>, a: ObjRef, b: Option<ObjRef>) -> JResult<bool> {
-    if let Some(chars) = string::chars(&ctx.state, a) {
-        return Ok(b.is_some_and(|b| string::chars(&ctx.state, b) == Some(chars)));
-    }
-    if let Some((class, value)) = boxed(ctx, a) {
-        return Ok(b.and_then(|b| boxed(ctx, b)) == Some((class, value)));
-    }
-    if keeps_object_method(ctx, a, "equals", "(Ljava/lang/Object;)Z") {
-        return Ok(b == Some(a));
+    match kind(&mut ctx.state, a) {
+        Kind::String => {
+            if let Some(chars) = string::chars(&ctx.state, a) {
+                return Ok(b.is_some_and(|b| string::chars(&ctx.state, b) == Some(chars)));
+            }
+        }
+        Kind::Box(unbox, slot) => {
+            if let Some(value) = unboxed(&ctx.state, a, unbox, slot) {
+                // Equal boxes are of one class, so `b`'s field is in the
+                // same slot.
+                let class = ctx.class_of(a);
+                return Ok(b.is_some_and(|b| {
+                    ctx.class_of(b) == class && unboxed(&ctx.state, b, unbox, slot) == Some(value)
+                }));
+            }
+        }
+        Kind::Other { equals: true, .. } => return Ok(b == Some(a)),
+        Kind::Other { .. } | Kind::Unknown => {}
     }
     let arg = b.map_or(Value::NULL, Value::from);
     Ok(ctx

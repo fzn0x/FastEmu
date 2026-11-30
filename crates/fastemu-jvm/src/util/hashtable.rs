@@ -11,8 +11,8 @@
 //! `equals` (see [`super::keys`] for the fast paths). Every public method
 //! holds the table's monitor, as Java's `synchronized` ones do.
 
-use super::keys;
 use super::vector::element_text;
+use super::{Members, keys, library_class};
 use crate::classfile::access::{PROTECTED, PUBLIC, SYNCHRONIZED};
 use crate::ctx::{Ctx, JResult};
 use crate::heap::{Payload, Tracer};
@@ -123,7 +123,7 @@ fn next(ctx: &mut Ctx<'_>, e: ObjRef) -> JResult<Option<ObjRef>> {
 }
 
 fn new_buckets(ctx: &mut Ctx<'_>, capacity: usize) -> JResult<ObjRef> {
-    let object = ctx.find_class("java/lang/Object")?;
+    let object = ctx.state.wk.object;
     ctx.new_object_array(object, capacity as i32)
 }
 
@@ -216,7 +216,7 @@ fn put(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value, value: Value) -> JResult<Value
     }
     let (arr, len) = buckets(ctx, ht)?;
     let index = bucket_of(hash, len);
-    let class = ctx.find_class(ENTRY)?;
+    let class = library_class(ctx, |m: &mut Members| &mut m.entry, ENTRY)?;
     let e = ctx.new_object(class)?;
     let head = ctx.array::<Option<ObjRef>>(arr)?[index];
     ctx.set_payload(
@@ -282,7 +282,7 @@ fn entries(ctx: &mut Ctx<'_>, ht: ObjRef) -> JResult<Vec<ObjRef>> {
 
 fn enumerate(ctx: &mut Ctx<'_>, ht: ObjRef, keys: bool) -> JResult<Value> {
     let (arr, len) = buckets(ctx, ht)?;
-    let class = ctx.find_class(ENUMERATOR)?;
+    let class = library_class(ctx, |m: &mut Members| &mut m.enumerator, ENUMERATOR)?;
     let cursor = ctx.new_object(class)?;
     ctx.set_payload(
         cursor,

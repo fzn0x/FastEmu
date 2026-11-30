@@ -204,6 +204,7 @@ pub type Task = Box<dyn FnOnce(&mut Ctx<'_>) -> JResult<()> + Send>;
 
 /// Classes the virtual machine itself needs at hand.
 pub(crate) struct WellKnown {
+    pub(crate) object: ClassId,
     pub(crate) string: ClassId,
     pub(crate) class: ClassId,
     pub(crate) thread: ClassId,
@@ -246,6 +247,9 @@ pub(crate) struct VmState {
     /// logged once.
     pub(crate) reported_full: bool,
     pub(crate) wk: WellKnown,
+    /// The members of the library's collections their natives use on
+    /// every call, each looked up by name once.
+    pub(crate) library: crate::util::Members,
     pub(crate) exit_code: Option<i32>,
     pub(crate) live_threads: usize,
 }
@@ -448,7 +452,7 @@ impl Vm {
                 .load(name)
                 .unwrap_or_else(|e| panic!("core class {name} does not link: {}", e.message))
         };
-        load("java/lang/Object");
+        let object = load("java/lang/Object");
         let string = load("java/lang/String");
         let class = load("java/lang/Class");
         let thread = load("java/lang/Thread");
@@ -497,12 +501,14 @@ impl Vm {
             reported: HashSet::new(),
             reported_full: false,
             wk: WellKnown {
+                object,
                 string,
                 class,
                 thread,
                 throwable,
                 message_slot,
             },
+            library: crate::util::Members::default(),
             exit_code: None,
             live_threads: 0,
         };
