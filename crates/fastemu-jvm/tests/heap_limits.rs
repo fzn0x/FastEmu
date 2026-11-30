@@ -10,12 +10,16 @@
 //! 256 KiB heap (the smallest the heap allows is 64 KiB) and loops a
 //! bounded number of times, so even a machine that never throws holds
 //! only a few megabytes.
+//!
+//! With `FASTEMU_JIT=eager`, as CI runs the tests too, every method a case
+//! runs is compiled at its first call, so the limits hold for compiled
+//! code's allocations as well.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use fastemu_jvm::{HeapStats, MemorySource, Throw, Vm, VmConfig};
+use fastemu_jvm::{HeapStats, JitMode, MemorySource, Throw, Vm, VmConfig};
 
 const HEAP: usize = 256 * 1024;
 
@@ -123,9 +127,10 @@ fn with_vm(heap: usize, body: impl FnOnce(&Vm)) {
     vm.wait_finished(Some(std::time::Duration::from_secs(10)));
 }
 
-/// Calls `HeapCases.<method>()I` and returns its value.
+/// Calls `HeapCases.<method>()I` and returns its value. In eager mode,
+/// every method it ran compiled.
 fn call(vm: &Vm, method: &str) -> i32 {
-    vm.attach("test", |ctx| {
+    let got = vm.attach("test", |ctx| {
         match ctx.call_static("HeapCases", method, "()I", &[]) {
             Ok(v) => v.int(),
             Err(Throw::Exception(e)) => {
@@ -133,7 +138,13 @@ fn call(vm: &Vm, method: &str) -> i32 {
             }
             Err(Throw::Stop) => panic!("HeapCases.{method} was stopped"),
         }
-    })
+    });
+    let jit = vm.jit_stats();
+    if jit.mode == JitMode::Eager {
+        assert!(jit.compiled > 0, "{method}: {jit:?}");
+        assert_eq!((jit.refused, jit.failed), (0, 0), "{method}: {jit:?}");
+    }
+    got
 }
 
 fn stats(vm: &Vm) -> HeapStats {
