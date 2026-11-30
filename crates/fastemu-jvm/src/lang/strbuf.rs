@@ -787,6 +787,7 @@ pub(crate) fn classes() -> Vec<NativeClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::LeafFn;
 
     #[test]
     fn reverse_keeps_surrogate_pairs() {
@@ -822,6 +823,53 @@ mod tests {
         for t in thrown {
             assert!(t.starts_with("java.lang.OutOfMemoryError"), "{t}");
         }
+    }
+
+    /// A leaf's append whose text would grow the buffer past what the heap
+    /// lets through answers `None` with the text and the heap's count as
+    /// they were, for the body to throw; one that fits answers, and the
+    /// leaves read the text it made.
+    #[test]
+    fn a_leaf_append_past_the_heap_answers_none_and_changes_nothing() {
+        let config = crate::VmConfig {
+            heap_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        };
+        let source = std::sync::Arc::new(crate::MemorySource::new());
+        let vm = crate::Vm::new(config, source, Vec::new());
+        vm.attach("test", |ctx| {
+            let n = 300_000;
+            let text = ctx.new_string_utf16(vec![u16::from(b'a'); n]).unwrap();
+            let sb = ctx.construct("java/lang/StringBuffer", "()V", &[]).unwrap();
+            let fits = Leaf::run(ctx, append_string_leaf, &[sb.into(), text.into()]);
+            assert_eq!(fits, Some(Value::from(sb)));
+            let used = ctx.state.heap.used();
+            // Each would grow the buffer to twice its 300000 characters,
+            // past the whole heap.
+            let past: [(LeafFn, Value); 4] = [
+                (append_string_leaf, text.into()),
+                (append_string_leaf, Value::NULL),
+                (append_char_leaf, Value::Int(i32::from(b'x'))),
+                (append_int_leaf, Value::Int(i32::MIN)),
+            ];
+            for (leaf, arg) in past {
+                assert_eq!(Leaf::run(ctx, leaf, &[sb.into(), arg]), None);
+                assert_eq!(ctx.state.heap.used(), used);
+            }
+            let args = [Value::from(sb)];
+            assert_eq!(
+                Leaf::run(ctx, length_leaf, &args),
+                Some(Value::Int(300_000))
+            );
+            let at = |i: i32| [Value::from(sb), Value::Int(i)];
+            let a = Some(Value::Int(i32::from(b'a')));
+            assert_eq!(Leaf::run(ctx, char_at_leaf, &at(n as i32 - 1)), a);
+            assert_eq!(Leaf::run(ctx, char_at_leaf, &at(n as i32)), None);
+            assert_eq!(Leaf::run(ctx, char_at_leaf, &at(-1)), None);
+            let s = Leaf::run(ctx, to_string_leaf, &args).and_then(Value::obj);
+            let made = s.map(|s| ctx.string_utf16(s).unwrap().len());
+            assert_eq!(made, Some(n));
+        });
     }
 
     /// An append whose text would grow the buffer past what the heap

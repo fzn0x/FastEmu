@@ -805,7 +805,69 @@ pub(crate) fn classes() -> Vec<NativeClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::Monitor;
+    use crate::native::LeafFn;
+    use crate::thread::ThreadId;
     use crate::{MemorySource, Vm, VmConfig};
+
+    /// The leaves answer what the bodies would for a vector as the
+    /// library keeps it, and `None` for everything the body must do:
+    /// throw for an index, grow the array, wait for a monitor another
+    /// thread holds, read an array a subclass put there.
+    #[test]
+    fn the_leaves_answer_only_what_needs_no_throw_growth_or_wait() {
+        let source = std::sync::Arc::new(MemorySource::new());
+        let vm = Vm::new(VmConfig::default(), source, Vec::new());
+        vm.attach("test", |ctx| {
+            let v = ctx.construct(VECTOR, "(I)V", &[Value::Int(2)]).unwrap();
+            let a = ctx.new_string("a").unwrap();
+            let run = |ctx: &mut Ctx<'_>, leaf: LeafFn, args: &[Value]| Leaf::run(ctx, leaf, args);
+            let this = [Value::from(v)];
+            assert_eq!(run(ctx, size_leaf, &this), Some(Value::Int(0)));
+            assert_eq!(run(ctx, is_empty_leaf, &this), Some(Value::from(true)));
+            for e in [Value::from(a), Value::NULL] {
+                assert_eq!(run(ctx, add_leaf, &[v.into(), e]), Some(Value::Void));
+            }
+            // The array is full: the body grows it.
+            assert_eq!(run(ctx, add_leaf, &[v.into(), a.into()]), None);
+            assert_eq!(run(ctx, size_leaf, &this), Some(Value::Int(2)));
+            let at = |i: i32| [Value::from(v), Value::Int(i)];
+            assert_eq!(run(ctx, element_at_leaf, &at(0)), Some(Value::from(a)));
+            assert_eq!(run(ctx, element_at_leaf, &at(1)), Some(Value::NULL));
+            for bad in [2, -1, i32::MIN] {
+                assert_eq!(run(ctx, element_at_leaf, &at(bad)), None);
+            }
+            // A monitor another thread holds is the body's; this thread's
+            // own is skipped.
+            let held = Monitor {
+                owner: Some(ThreadId(u32::MAX)),
+                count: 1,
+                ..Monitor::default()
+            };
+            ctx.state.monitors.insert(v, held);
+            assert_eq!(run(ctx, size_leaf, &this), None);
+            assert_eq!(run(ctx, element_at_leaf, &at(0)), None);
+            ctx.state.monitors.remove(&v);
+            ctx.monitor_enter(v).unwrap();
+            assert_eq!(run(ctx, size_leaf, &this), Some(Value::Int(2)));
+            ctx.monitor_exit(v).unwrap();
+            // An array of strings takes a string and leaves an Integer to
+            // the body, which throws; no array leaves everything to it.
+            let f = fields(ctx).unwrap();
+            let strings = ctx.find_class("java/lang/String").unwrap();
+            let data = ctx.new_object_array(strings, 4).unwrap();
+            ctx.set_field(v, f.data, data.into());
+            ctx.set_field(v, f.count, Value::Int(0));
+            assert_eq!(run(ctx, add_leaf, &[v.into(), a.into()]), Some(Value::Void));
+            let boxed = ctx.construct("java/lang/Integer", "(I)V", &[Value::Int(1)]);
+            let boxed = boxed.unwrap();
+            assert_eq!(run(ctx, add_leaf, &[v.into(), boxed.into()]), None);
+            assert_eq!(run(ctx, size_leaf, &this), Some(Value::Int(1)));
+            ctx.set_field(v, f.data, Value::NULL);
+            assert_eq!(run(ctx, element_at_leaf, &at(0)), None);
+            assert_eq!(run(ctx, add_leaf, &[v.into(), a.into()]), None);
+        });
+    }
 
     /// A subclass may set `elementCount` to anything; the sums with it
     /// wrap as Java's do, so the methods throw as Java's would instead of
