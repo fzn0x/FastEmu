@@ -1,7 +1,10 @@
-//! A wakeup signal from a mutex and a condition variable. Its timeouts are
-//! as precise as the OS's: well under a millisecond on Linux, Android and
-//! macOS, whose waits take nanosecond deadlines. On Windows it is only
-//! the fallback, as there they wake on the system timer tick.
+//! A wakeup signal from a mutex and a condition variable, for macOS and
+//! the other systems without a signal of their own. Its timeouts are as
+//! precise as the OS's: well under a millisecond on macOS, whose waits
+//! take nanosecond deadlines. On Windows it is only the fallback, as there
+//! they wake on the system timer tick. Linux and Android use it only in
+//! tests: their futex signal reads no clock, where this one's timed park
+//! reads it twice a wait.
 
 use std::time::Instant;
 

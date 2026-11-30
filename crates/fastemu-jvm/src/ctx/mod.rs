@@ -132,7 +132,8 @@ impl<'vm> Ctx<'vm> {
     /// Like [`Ctx::wait_raw`], but wakes only for what is meant for this
     /// thread ([`Topic::Own`]): a `notify` that chose it, an interrupt, a
     /// stop, a pause or a resume. For waits whose condition nothing else
-    /// changes, such as `Thread.sleep`: each wake costs a clock read.
+    /// changes, such as `Thread.sleep`, so a repaint or a key does not
+    /// wake them.
     pub(crate) fn wait_own(&mut self, deadline: Option<Instant>) -> JResult<bool> {
         self.wait_on(deadline, Topic::Own, Doing::Waiting)
     }

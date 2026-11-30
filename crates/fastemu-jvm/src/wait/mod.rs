@@ -7,20 +7,27 @@
 //! wait on one [`WaitQueue`] per virtual machine. Each waiter says what
 //! it waits for, its [`Topic`], and a wake goes only to the waiters of
 //! its topic: a sleeping thread wakes for its deadline, an interrupt or a
-//! stop, not for every repaint another thread asks for. Each wake costs
-//! the woken thread a read of the clock, which on some devices, such as
-//! the Android emulator, is a call into the kernel.
+//! stop, not for every repaint another thread asks for.
 //!
 //! It works as a condition variable does, but each thread waits on a
-//! [`Signal`] of its own, so that on Windows the wait can take a
-//! high-resolution timer instead of the 15.6 ms system tick that
-//! condition variables time out on there. Elsewhere a signal is a mutex
-//! and a condition variable, whose timeouts are already precise.
+//! [`Signal`] of its own, the best wait each platform has:
+//!
+//! - On Linux and Android, a futex whose timed waits take an absolute
+//!   deadline, so a wait reads no clock: on the Android emulator each read
+//!   is a call into the kernel, and a sleeping game thread spent most of
+//!   its time in them.
+//! - On Windows, an event and a high-resolution timer, instead of the
+//!   15.6 ms system tick that condition variables time out on there.
+//! - Elsewhere, a mutex and a condition variable, whose timeouts are
+//!   already precise.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod futex;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
 mod portable;
-// The Win32 event and timer calls are foreign functions.
 #[cfg(test)]
 mod wakes;
+// The Win32 event and timer calls are foreign functions.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
@@ -36,32 +43,45 @@ use crate::value::ObjRef;
 
 /// A flag one thread waits on and others raise.
 enum Signal {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Futex(futex::Signal),
     #[cfg(windows)]
     Windows(windows::Signal),
+    /// On Linux and Android only in tests, which try every kind.
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     Portable(portable::Signal),
 }
 
 impl Signal {
     fn new() -> Self {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return Signal::Futex(futex::Signal::default());
         #[cfg(windows)]
         if let Some(signal) = windows::Signal::new() {
             return Signal::Windows(signal);
         }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         Signal::Portable(portable::Signal::default())
     }
 
     fn reset(&self) {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Signal::Futex(s) => s.reset(),
             #[cfg(windows)]
             Signal::Windows(s) => s.reset(),
+            #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
             Signal::Portable(s) => s.reset(),
         }
     }
 
     fn raise(&self) {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Signal::Futex(s) => s.raise(),
             #[cfg(windows)]
             Signal::Windows(s) => s.raise(),
+            #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
             Signal::Portable(s) => s.raise(),
         }
     }
@@ -69,8 +89,11 @@ impl Signal {
     /// Returns whether `deadline` passed before a raise.
     fn wait(&self, deadline: Option<Instant>) -> bool {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Signal::Futex(s) => s.wait(deadline),
             #[cfg(windows)]
             Signal::Windows(s) => s.wait(deadline),
+            #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
             Signal::Portable(s) => s.wait(deadline),
         }
     }
@@ -243,6 +266,8 @@ mod tests {
     fn signals() -> Vec<Signal> {
         vec![
             Signal::Portable(portable::Signal::default()),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Signal::Futex(futex::Signal::default()),
             #[cfg(windows)]
             Signal::Windows(windows::Signal::new().expect("an event")),
         ]

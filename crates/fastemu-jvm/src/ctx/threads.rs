@@ -61,11 +61,12 @@ impl Ctx<'_> {
     /// deadline, an interrupt, a stop, a pause or a resume wake it.
     pub fn sleep(&mut self, duration: Duration) -> JResult<()> {
         let deadline = Instant::now() + duration;
-        // Whether the deadline passed. The wait tells, as it reads the
-        // clock to wait at all, so the sleep reads it once more, at the
-        // start, and a wake by another thread's change costs no read of
-        // its own: on some devices, such as the Android emulator, each read
-        // is a call into the kernel. A sleep of no time waits for nothing.
+        // Whether the deadline passed. The wait tells, so the sleep reads
+        // the clock once, here, and a wake costs no read of its own. On
+        // Linux and Android the wait reads none either: it gives the
+        // kernel the deadline itself, not the time left. On the Android
+        // emulator each read is a call into the kernel. A sleep of no time
+        // waits for nothing.
         let mut passed = duration.is_zero();
         loop {
             if self.take_interrupt() {
