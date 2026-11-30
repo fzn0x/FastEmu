@@ -11,9 +11,10 @@
 //!
 //! - [`RETURNED`]: the method returned, with its result in its first slots,
 //!   as the interpreter's return leaves it.
-//! - [`EXITED`]: the method goes on in the interpreter at
-//!   [`JitEnv::exit_pc`], with [`JitEnv::exit_depth`] slots of stack, all
-//!   written back.
+//! - [`EXITED`]: the method goes on in the interpreter. The code wrote its
+//!   frame back, its stack in the slots and the instruction to go on at,
+//!   and a frame for each method it had inlined there, so the interpreter
+//!   goes on in the innermost.
 //! - [`THROWN`]: a helper threw. The fault waits on the thread, in
 //!   [`crate::thread::ThreadStack::pending`], with the frame written back
 //!   at the instruction that threw.
@@ -63,11 +64,6 @@ pub(crate) struct JitEnv {
     /// The thread's safepoint budget, as [`crate::thread::ThreadStack`]
     /// keeps it.
     budget: u32,
-    /// Where the interpreter goes on after [`EXITED`]: an instruction
-    /// index.
-    exit_pc: u32,
-    /// The slots of operand stack written back for [`EXITED`].
-    exit_depth: u32,
     /// How many views the heap's table has.
     views_len: u32,
     /// The address of the heap's table of views, 16 bytes a slot of the
@@ -103,8 +99,6 @@ pub(crate) struct JitEnv {
 /// Where compiled code finds the fields of [`JitEnv`].
 pub(crate) const ENV_SLOTS: i32 = offset_of!(JitEnv, slots) as i32;
 pub(crate) const ENV_BUDGET: i32 = offset_of!(JitEnv, budget) as i32;
-pub(crate) const ENV_EXIT_PC: i32 = offset_of!(JitEnv, exit_pc) as i32;
-pub(crate) const ENV_EXIT_DEPTH: i32 = offset_of!(JitEnv, exit_depth) as i32;
 pub(crate) const ENV_VIEWS: i32 = offset_of!(JitEnv, views) as i32;
 pub(crate) const ENV_VIEWS_LEN: i32 = offset_of!(JitEnv, views_len) as i32;
 pub(crate) const ENV_STATICS: i32 = offset_of!(JitEnv, statics) as i32;
@@ -305,8 +299,6 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
     let mut env = JitEnv {
         slots: 0,
         budget,
-        exit_pc: 0,
-        exit_depth: 0,
         views_len: 0,
         views: 0,
         statics: 0,
@@ -350,12 +342,8 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
     );
     match status {
         RETURNED => Ok(Outcome::Returned),
-        EXITED => {
-            let frame = ctx.thread.frames.last_mut().expect("the frame is on top");
-            frame.pc = env.exit_pc;
-            frame.sp = bp + code.record.max_locals + env.exit_depth;
-            Ok(Outcome::Exited)
-        }
+        // The code wrote the frames back itself.
+        EXITED => Ok(Outcome::Exited),
         THROWN => Err(ctx
             .thread
             .pending
@@ -748,14 +736,17 @@ fn keep(ctx: &Ctx<'_>, cell: &Cell, key: u64, target: &Method) {
 }
 
 /// What follows a direct call from compiled code that did not return:
-/// the callee, the frame on top, left its code for the interpreter
-/// ([`EXITED`]) or threw ([`THROWN`]), and its caller's frame is written
-/// back at the call. As [`after_call`] does for a callee a helper called,
-/// the interpreter runs the callee from where it left, or throws its fault
-/// from it, so the callee's handlers come first, until it returns into
-/// the caller, with its result where the return leaves it. A [`PANICKED`]
-/// goes on up. Returns 0 to go on, or [`THROWN`] or [`PANICKED`].
-pub(crate) extern "C" fn finish_call(env: *mut JitEnv, status: u32) -> u32 {
+/// the callee, the frame above the caller's `frames`, left its code for
+/// the interpreter ([`EXITED`]) or threw ([`THROWN`]), with its frame
+/// written back and, above it, the frames of the methods it had inlined
+/// there, and its caller's frame is written back at the call. As
+/// [`after_call`] does for a callee a helper called, the interpreter runs
+/// the frames above the caller from where they left, or throws the fault
+/// from the top one, so the callee's handlers come first, until the callee
+/// returns into the caller, with its result where the return leaves it. A
+/// [`PANICKED`] goes on up. Returns 0 to go on, or [`THROWN`] or
+/// [`PANICKED`].
+pub(crate) extern "C" fn finish_call(env: *mut JitEnv, status: u32, frames: u32) -> u32 {
     if status == PANICKED {
         return PANICKED;
     }
@@ -763,22 +754,13 @@ pub(crate) extern "C" fn finish_call(env: *mut JitEnv, status: u32) -> u32 {
     // it.
     let (env, ctx) = unsafe { context(env) };
     let budget = env.budget;
-    let (exit_pc, exit_depth) = (env.exit_pc, env.exit_depth);
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         ctx.thread.budget = budget;
         let shared = ctx.shared;
         let t = &mut *ctx.thread;
-        let fi = t.frames.len() - 2;
+        let fi = frames as usize - 1;
+        debug_assert!(t.frames.len() > fi + 1, "the callee's frame is on top");
         if status == EXITED {
-            let frame = t.frames.last_mut().expect("the callee's frame");
-            let code = shared
-                .methods
-                .method(frame.method)
-                .jit
-                .compiled()
-                .expect("a direct callee has compiled code");
-            frame.pc = exit_pc;
-            frame.sp = frame.bp + code.record.max_locals + exit_depth;
             shared.jit.count_exit();
         } else if t.pending.is_none() {
             t.pending = Some(Box::new(Fault::Throw(Throw::Stop)));

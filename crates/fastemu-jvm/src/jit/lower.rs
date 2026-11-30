@@ -47,11 +47,11 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use super::enter::{
-    self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC,
-    ENV_FRAMES, ENV_FRAMES_CAP, ENV_FRAMES_LEN, ENV_GC_FLAG, ENV_MAX_FRAMES, ENV_SLOTS,
-    ENV_SLOTS_LEN, ENV_STACK_LIMIT, ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED,
-    FRAME_BP, FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL,
-    RECORD_ENTRY, RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
+    self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_FRAMES, ENV_FRAMES_CAP,
+    ENV_FRAMES_LEN, ENV_GC_FLAG, ENV_MAX_FRAMES, ENV_SLOTS, ENV_SLOTS_LEN, ENV_STACK_LIMIT,
+    ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED, FRAME_BP, FRAME_BYTES,
+    FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL, RECORD_ENTRY,
+    RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
 };
 use crate::class::{InitState, Method, MethodArena, MethodBody, MethodId, RtPool};
 use crate::classfile::Constant;
@@ -436,9 +436,10 @@ struct Lower<'a, 'b> {
     cache: Vec<[Variable; 4]>,
     /// The blocks that leave for the interpreter, filled after the body.
     exits: Vec<Exit>,
-    /// Where every exit ends, with the instruction and the stack's depth
-    /// as parameters: it stores them and the budget, and returns. Made on
-    /// first use, and filled after the body, as is `leave`.
+    /// Where every exit of the compiled method's own code ends, with the
+    /// instruction and the stack's depth as parameters: it writes them to
+    /// the method's frame, stores the budget, and returns. Made on first
+    /// use, and filled after the body, as is `leave`.
     tail: Option<Block>,
     /// Where a helper's status other than 0 ends: it returns the status,
     /// its parameter.
@@ -775,12 +776,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         self.stack.clear();
         if let Some(tail) = self.tail {
+            // The frame on top is the compiled method's own: it goes on at
+            // `pc`, with `depth` slots of stack.
             self.b.switch_to_block(tail);
             let (pc, depth) = (self.b.block_params(tail)[0], self.b.block_params(tail)[1]);
-            self.b.ins().store(self.flags, pc, self.env, ENV_EXIT_PC);
-            self.b
-                .ins()
-                .store(self.flags, depth, self.env, ENV_EXIT_DEPTH);
+            let frame = self.own_frame();
+            self.b.ins().store(self.flags, pc, frame, FRAME_PC);
+            let sp = self.b.ins().iadd(self.bp, depth);
+            let sp = self.b.ins().iadd_imm_s(sp, i64::from(self.max_locals));
+            self.b.ins().store(self.flags, sp, frame, FRAME_SP);
             self.store_budget();
             let status = self.int(EXITED as i32);
             self.b.ins().return_(&[status]);
@@ -1624,7 +1628,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             ptr,
             (enter::finish_call as *const ()).expose_provenance() as i64,
         );
-        let call = self.b.ins().call_indirect(sig, f, &[env, status]);
+        let frames = self.b.ins().ireduce(types::I32, frames_len);
+        let call = self.b.ins().call_indirect(sig, f, &[env, status, frames]);
         let status = self.b.inst_results(call)[0];
         self.leave_if(status, join);
     }
@@ -1632,6 +1637,16 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// The word of the record at `at`, an address or a count.
     fn env_word(&mut self, at: i32) -> Value {
         self.b.ins().load(self.ptr, self.flags, self.env, at)
+    }
+
+    /// The address of the compiled method's own frame, the last the record
+    /// counts.
+    fn own_frame(&mut self) -> Value {
+        let frames = self.env_word(ENV_FRAMES);
+        let count = self.env_word(ENV_FRAMES_LEN);
+        let offset = self.b.ins().imul_imm_u(count, FRAME_BYTES);
+        let offset = self.b.ins().iadd_imm_s(offset, -FRAME_BYTES);
+        self.b.ins().iadd(frames, offset)
     }
 
     /// Calls the `call` helper for the call at `at`, with `len` slots of
@@ -1696,7 +1711,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         s
     }
 
-    /// `finish_call`'s signature: the record and the callee's status.
+    /// `finish_call`'s signature: the record, the callee's status and the
+    /// frames up to the caller's.
     fn finish_sig(&mut self) -> SigRef {
         if let Some(s) = self.finish {
             return s;
@@ -1704,6 +1720,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let call_conv = self.b.func.signature.call_conv;
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(self.ptr));
+        sig.params.push(AbiParam::new(types::I32));
         sig.params.push(AbiParam::new(types::I32));
         sig.returns.push(AbiParam::new(types::I32));
         let s = self.b.import_signature(sig);
