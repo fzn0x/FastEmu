@@ -138,11 +138,14 @@ Compiling costs a game processor time while it compiles, on the game's
 own thread. A first build of the compiler compiled every method after
 1000 calls, at any length. In this bench Stick Fight then took 32.1 ms
 a second and 96 MiB at its peak, more than it took interpreted. Its
-main loop alone, 3278 instructions, took 145 ms to compile. FastEmu now
-leaves methods of more than 500 instructions interpreted, and makes a
-method hot only after 10000 calls, as HotSpot's server compiler counts
-them, so a method that runs once a frame waits minutes. Stick Fight
-took 24.6 ms a second here and 60.5 MiB at its peak.
+main loop alone, 3278 instructions, took 145 ms to compile. In this run
+FastEmu left methods of more than 500 instructions interpreted, and it
+makes a method hot only after 10000 calls, as HotSpot's server compiler
+counts them, so a method that runs once a frame waits minutes. Stick
+Fight took 24.6 ms a second here and 60.5 MiB at its peak. Since this
+run, methods of up to 2000 instructions compile, those over 500 with
+Cranelift's single-pass register allocator, which compiles them about
+twice as fast.
 
 ### CPU kernels
 
@@ -774,10 +777,14 @@ The bench clears folders such as `data` and `logs` in it, so it refuses
 a folder that holds other files.
 
 - `--fastemu-only` measures FastEmu alone, with no MicroEmulator.
-- `--interpreted` runs FastEmu's kernels a second time with compiling
-  off, `FASTEMU_JIT=0`, right after the first. `bench.md` then has a
-  table of each CPU and memory kernel compiled and interpreted, and
-  flags a kernel whose check differs between them.
+- `--interpreted` runs FastEmu's kernels and each game a second time
+  with compiling off, `FASTEMU_JIT=0`, right after the compiled run.
+  `bench.md` then has a table of each CPU and memory kernel compiled and
+  interpreted, and flags a kernel whose check differs between them. Each
+  game gets a row interpreted beside its compiled one, and a table gives
+  its frame rate, processor time a frame and peak working set in both
+  modes, so a game that compiling costs more than it gains shows there.
+  It adds at least 7 minutes a run: 45 seconds a game, and the kernels.
 - `--runs N` changes the number of runs.
 - If MicroEmulator rejects a class with `VerifyError`, add
   `--me-jvm-arg -XX:+UnlockDiagnosticVMOptions --me-jvm-arg
