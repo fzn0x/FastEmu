@@ -609,6 +609,7 @@ fn site_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, site: usize) -> Result<(), Faul
             };
             cell.record.store(0, Ordering::Relaxed);
             cell.key.store(key, Ordering::Relaxed);
+            keep(ctx, cell, key, target);
             kept = Some((cell, key));
         }
     }
@@ -640,7 +641,8 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) ->
         return Ok(());
     }
     // The cell, and the receiver's class it is for, read before the call,
-    // which may use the site again for another class.
+    // which may use the site again for another class. A target with code
+    // is kept at once, so that a recursion's next level calls it directly.
     let kept = shared
         .methods
         .method(ctx.thread.frames[fi].method)
@@ -648,6 +650,9 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) ->
         .compiled()
         .and_then(|code| code.sites.get(cell as usize))
         .map(|c| (c, c.key.load(Ordering::Relaxed)));
+    if let Some((c, key)) = kept {
+        keep(ctx, c, key, m);
+    }
     let called = exec::call(ctx, fi, m, &mut sp).and_then(|pushed| {
         if !pushed {
             exec::after_native(ctx, fi, sp)?;
@@ -661,10 +666,10 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) ->
 }
 
 /// Lets call site cell `cell` call `target` directly from its next call
-/// on, when compiled code may: `target` has compiled code now, which it
-/// may have got at this very call, and takes no monitor, and the cell
-/// still holds `key`, the receiver's class the call took `target` for (0
-/// at a call of a known target).
+/// on, when compiled code may: `target` has compiled code, which it may
+/// get at the call itself, so the helpers ask before and after it, and
+/// takes no monitor, and the cell still holds `key`, the receiver's class
+/// the call took `target` for (0 at a call of a known target).
 fn keep(ctx: &Ctx<'_>, cell: &Cell, key: u64, target: &Method) {
     if cell.key.load(Ordering::Relaxed) != key {
         return;
