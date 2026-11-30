@@ -181,9 +181,9 @@ fn unboxed(state: &VmState, obj: ObjRef, unbox: Unbox, slot: u32) -> Option<Boxe
 }
 
 /// Whether [`hash_code`] of `obj` runs no Java.
-pub(crate) fn hashes_in_rust(ctx: &mut Ctx<'_>, obj: ObjRef) -> bool {
-    match kind(&mut ctx.state, obj) {
-        Kind::String => string::chars(&ctx.state, obj).is_some(),
+pub(crate) fn hashes_in_rust(state: &mut VmState, obj: ObjRef) -> bool {
+    match kind(state, obj) {
+        Kind::String => string::chars(state, obj).is_some(),
         Kind::Box(..) => true,
         Kind::Other { hash, .. } => hash,
         Kind::Unknown => false,
@@ -191,54 +191,60 @@ pub(crate) fn hashes_in_rust(ctx: &mut Ctx<'_>, obj: ObjRef) -> bool {
 }
 
 /// Whether [`equals`] with `obj` first runs no Java.
-pub(crate) fn compares_in_rust(ctx: &mut Ctx<'_>, obj: ObjRef) -> bool {
-    match kind(&mut ctx.state, obj) {
-        Kind::String => string::chars(&ctx.state, obj).is_some(),
+pub(crate) fn compares_in_rust(state: &mut VmState, obj: ObjRef) -> bool {
+    match kind(state, obj) {
+        Kind::String => string::chars(state, obj).is_some(),
         Kind::Box(..) => true,
         Kind::Other { equals, .. } => equals,
         Kind::Unknown => false,
     }
 }
 
-/// `obj.hashCode()`.
-pub(crate) fn hash_code(ctx: &mut Ctx<'_>, obj: ObjRef) -> JResult<i32> {
-    match kind(&mut ctx.state, obj) {
+/// `obj.hashCode()` when Rust computes it: `None` when the key's own
+/// `hashCode` must run.
+pub(crate) fn hash_in_rust(state: &mut VmState, obj: ObjRef) -> Option<i32> {
+    match kind(state, obj) {
+        Kind::String => string::cached_hash(state, obj),
+        Kind::Box(unbox, slot) => unboxed(state, obj, unbox, slot).map(Boxed::hash),
+        Kind::Other { hash: true, .. } => Some(identity_hash(obj)),
+        Kind::Other { .. } | Kind::Unknown => None,
+    }
+}
+
+/// `a.equals(b)` when Rust computes it: `None` when the key's own
+/// `equals` must run.
+pub(crate) fn equals_in_rust(state: &mut VmState, a: ObjRef, b: Option<ObjRef>) -> Option<bool> {
+    match kind(state, a) {
         Kind::String => {
-            if let Some(h) = string::cached_hash(&mut ctx.state, obj) {
-                return Ok(h);
-            }
+            let chars = string::chars(state, a)?;
+            Some(b.is_some_and(|b| string::chars(state, b) == Some(chars)))
         }
         Kind::Box(unbox, slot) => {
-            if let Some(value) = unboxed(&ctx.state, obj, unbox, slot) {
-                return Ok(value.hash());
-            }
+            let value = unboxed(state, a, unbox, slot)?;
+            // Equal boxes are of one class, so `b`'s field is in the same
+            // slot.
+            let class = state.heap.class_of(a);
+            Some(b.is_some_and(|b| {
+                state.heap.class_of(b) == class && unboxed(state, b, unbox, slot) == Some(value)
+            }))
         }
-        Kind::Other { hash: true, .. } => return Ok(identity_hash(obj)),
-        Kind::Other { .. } | Kind::Unknown => {}
+        Kind::Other { equals: true, .. } => Some(b == Some(a)),
+        Kind::Other { .. } | Kind::Unknown => None,
+    }
+}
+
+/// `obj.hashCode()`.
+pub(crate) fn hash_code(ctx: &mut Ctx<'_>, obj: ObjRef) -> JResult<i32> {
+    if let Some(h) = hash_in_rust(&mut ctx.state, obj) {
+        return Ok(h);
     }
     Ok(ctx.call_virtual(obj, "hashCode", "()I", &[])?.int())
 }
 
 /// `a.equals(b)`.
 pub(crate) fn equals(ctx: &mut Ctx<'_>, a: ObjRef, b: Option<ObjRef>) -> JResult<bool> {
-    match kind(&mut ctx.state, a) {
-        Kind::String => {
-            if let Some(chars) = string::chars(&ctx.state, a) {
-                return Ok(b.is_some_and(|b| string::chars(&ctx.state, b) == Some(chars)));
-            }
-        }
-        Kind::Box(unbox, slot) => {
-            if let Some(value) = unboxed(&ctx.state, a, unbox, slot) {
-                // Equal boxes are of one class, so `b`'s field is in the
-                // same slot.
-                let class = ctx.class_of(a);
-                return Ok(b.is_some_and(|b| {
-                    ctx.class_of(b) == class && unboxed(&ctx.state, b, unbox, slot) == Some(value)
-                }));
-            }
-        }
-        Kind::Other { equals: true, .. } => return Ok(b == Some(a)),
-        Kind::Other { .. } | Kind::Unknown => {}
+    if let Some(equal) = equals_in_rust(&mut ctx.state, a, b) {
+        return Ok(equal);
     }
     let arg = b.map_or(Value::NULL, Value::from);
     Ok(ctx
