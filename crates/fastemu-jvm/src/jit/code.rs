@@ -11,6 +11,10 @@
 //! `MAP_JIT`, and the thread that copies code in makes the arena writable
 //! for itself alone while it does.
 //!
+//! On arm64 a thread that runs code another thread loaded synchronizes its
+//! instructions first, as Arm's architecture asks: see
+//! [`sync_instructions`].
+//!
 //! When the system refuses any of it, or the arena's self-test does not
 //! run, no code is compiled and the interpreter runs everything.
 
@@ -81,6 +85,52 @@ impl Chunk<'_> {
 impl Drop for Chunk<'_> {
     fn drop(&mut self) {
         self.arena.give_back(self.offset, self.len);
+    }
+}
+
+/// The chunks loaded so far in the process, counted once each is in place
+/// and its caches are flushed, before its address leaves [`Arena::load`].
+#[cfg(target_arch = "aarch64")]
+static LOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_arch = "aarch64")]
+mod seen {
+    // The initializer is `const` already; see `descriptor::counts` for why
+    // Clippy asks for it on Android.
+    #![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+
+    thread_local! {
+        /// [`super::LOADED`] when this thread last synchronized its
+        /// instructions.
+        pub(super) static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+}
+
+/// Makes this thread see the code other threads loaded, as Arm's
+/// architecture asks of a core that runs code another core wrote: after
+/// the writer's cache maintenance, which [`Arena::load`] did, a context
+/// synchronization event on the core that runs it, an `isb`. A thread
+/// calls this before it runs compiled code that may be new to it: when it
+/// enters compiled code, and when a helper returns to compiled code, since
+/// the helper may have filled a call site's cell, or taken the VM lock
+/// after another thread filled one. It synchronizes only when a chunk was
+/// loaded since its last time, so otherwise it is a load and a compare.
+/// Other machines keep instruction fetches coherent with stores, and do
+/// nothing here.
+#[inline]
+pub(crate) fn sync_instructions() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let loaded = LOADED.load(Ordering::Acquire);
+        seen::SEEN.with(|seen| {
+            if seen.get() != loaded {
+                // SAFETY: `isb` only flushes this core's pipeline, so the
+                // instructions it fetches next are read again from memory;
+                // it touches no memory, stack or flags.
+                unsafe { std::arch::asm!("isb", options(nostack, preserves_flags)) };
+                seen.set(loaded);
+            }
+        });
     }
 }
 
@@ -198,6 +248,10 @@ impl Arena {
             return Err(why);
         }
         os::flush(start, code.len());
+        // Counted after the flush and before the chunk's address leaves
+        // here, so a thread that has the address sees the count too.
+        #[cfg(target_arch = "aarch64")]
+        LOADED.fetch_add(1, Ordering::Release);
         Ok(chunk)
     }
 
@@ -590,9 +644,10 @@ mod os {
 /// `__clear_cache` does on arm64: cleans the data cache lines to the point
 /// of unification unless the system says it need not (`CTR_EL0.IDC`),
 /// invalidates the instruction cache lines unless it need not
-/// (`CTR_EL0.DIC`), and synchronizes. The pages were never executable
-/// while they held other bytes, so no other core holds stale instructions
-/// for them.
+/// (`CTR_EL0.DIC`), and synchronizes this core. The pages were never
+/// executable while they held other bytes, so no other core holds stale
+/// instructions for them, and a core that runs the code synchronizes its
+/// own instructions first, in [`sync_instructions`].
 #[cfg(all(unix, target_arch = "aarch64", not(target_vendor = "apple")))]
 fn flush_aarch64(start: usize, len: usize) {
     use std::arch::asm;

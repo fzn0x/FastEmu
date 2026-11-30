@@ -424,7 +424,8 @@ section says is in scope.
   method and builds its IR, with the VM lock held, and one compile thread
   for the process makes the machine code from that IR alone and installs
   it, so a long method holds the game's threads up for a tenth of its
-  compile.
+  compile. On arm64 a thread runs code another thread loaded only after
+  an `isb`, as Arm's architecture asks.
 - The process reserves 256 MiB of address space for compiled code, of
   which only the pages that hold code are memory.
 - Compiled code that calls compiled code recurses on the thread's own

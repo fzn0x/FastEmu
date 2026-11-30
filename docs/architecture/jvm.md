@@ -1273,7 +1273,11 @@ compile thread for the process while the game goes on. That thread loads
 the code into the arena, checks the machine's limit of code, and sets
 the method's code, which the game's threads see at its next call, and a
 loop at its next safepoint, where the interpreter looks for compiled
-loops already. Nothing the code relies on changes meanwhile: a resolved
+loops already. On arm64 a thread that may run code another thread loaded
+first synchronizes its instructions with an `isb`, as Arm's architecture
+asks of a core that runs code another core wrote: when it enters
+compiled code and when a helper returns to it, only if code was loaded
+since its last time. Nothing the code relies on changes meanwhile: a resolved
 entry stays resolved, an initialized class initialized, a compiled
 method's code where it is, and a virtual call inlines only for the
 classes initialized when it was built, by their ids. The queue holds 64
