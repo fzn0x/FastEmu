@@ -16,8 +16,10 @@ use std::sync::{Arc, OnceLock};
 
 use super::Method;
 
-/// Identifies a method within one virtual machine.
+/// Identifies a method within one virtual machine. It is its `u32`, which
+/// compiled code writes into the frames it pushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub(crate) struct MethodId(u32);
 
 #[cfg(feature = "jit")]
