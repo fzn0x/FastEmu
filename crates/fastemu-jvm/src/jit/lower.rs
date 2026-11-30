@@ -315,6 +315,36 @@ pub(crate) fn lower(
     })
 }
 
+/// The method call `insn` of a method whose class has pool `pool` calls,
+/// when nothing is left to choose: a static method of a class that is
+/// initialized, the method an `invokespecial` selected once, or a final or
+/// private one. A call of another kind of the entry throws
+/// `IncompatibleClassChangeError` on the interpreter's path. What it
+/// reads never changes back, so a target known stays known.
+pub(crate) fn known_target(
+    pool: &RtPool,
+    state: &VmState,
+    methods: &MethodArena,
+    insn: Insn,
+) -> Option<MethodId> {
+    let (I::InvokeStatic(index) | I::InvokeSpecial(index) | I::InvokeVirtual(index)) = insn else {
+        return None;
+    };
+    let Some(Resolved::Method(res)) = pool.cache.get(index as usize)?.get() else {
+        return None;
+    };
+    match insn {
+        I::InvokeStatic(_) if res.is_static => {
+            let m = res.target(methods);
+            let init = state.classes.init.get(m.class.index());
+            (init == Some(&InitState::Done)).then_some(m.id)
+        }
+        I::InvokeSpecial(_) if !res.is_static => res.special.get().copied(),
+        I::InvokeVirtual(_) if !res.is_static && res.direct => Some(res.method),
+        _ => None,
+    }
+}
+
 /// The targets of backward branches and switches, where the interpreter
 /// may enter compiled code in the middle of a loop. A lookup switch whose
 /// keys are not increasing is refused: the interpreter picks its target by
@@ -1156,27 +1186,6 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ok_or(Unfit::Refused)
     }
 
-    /// The method call `insn` of method entry `index` calls, when nothing
-    /// is left to choose: a static method of a class that is initialized,
-    /// the method an `invokespecial` selected once, or a final or private
-    /// one. A call of another kind of the entry throws
-    /// `IncompatibleClassChangeError` on the interpreter's path.
-    fn known_target(&self, insn: Insn, index: u16) -> Option<MethodId> {
-        let Some(Resolved::Method(res)) = self.resolved(index) else {
-            return None;
-        };
-        match insn {
-            I::InvokeStatic(_) if res.is_static => {
-                let m = res.target(self.machine.methods);
-                let init = self.machine.state.classes.init.get(m.class.index());
-                (init == Some(&InitState::Done)).then_some(m.id)
-            }
-            I::InvokeSpecial(_) if !res.is_static => res.special.get().copied(),
-            I::InvokeVirtual(_) if !res.is_static && res.direct => Some(res.method),
-            _ => None,
-        }
-    }
-
     /// A call of `method`, a known target, at `at`, with `args` slots of
     /// arguments, `this` among them when `receiver`. An empty method is
     /// only counted. A target with compiled code that takes no monitor is
@@ -1352,6 +1361,60 @@ impl<'a, 'b> Lower<'a, 'b> {
         let status = self.b.inst_results(call)[0];
         self.leave_if(status, join);
 
+        self.b.switch_to_block(join);
+        self.reload_after_call();
+    }
+
+    /// A static or special call at `at` of `args` slots, `this` among them
+    /// when `receiver`, whose target the caller did not know when it
+    /// compiled: its entry was not resolved, or its class not initialized.
+    /// The `call_step` helper runs it on the interpreter's path, which
+    /// resolves, initializes and selects, and then gives the site's cell
+    /// the target's record once compiled code may call it directly. From
+    /// then on the call is direct.
+    fn call_unknown(&mut self, at: u32, args: usize, receiver: bool) {
+        let cell = self.next_site;
+        self.next_site += 1;
+        self.spill();
+        self.store_budget();
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let helper = self.b.create_block();
+        if receiver {
+            // `null` goes to the helper, which throws.
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            self.b.ins().brif(this, on, &[], helper, &[]);
+            self.b.switch_to_block(on);
+        }
+        let addr = self
+            .b
+            .ins()
+            .iconst(self.ptr, (self.sites + cell * CELL_BYTES) as i64);
+        let record = self
+            .b
+            .ins()
+            .load(self.ptr, self.flags, addr, CELL_RECORD);
+        let go = self.b.create_block();
+        self.b.ins().brif(record, go, &[], helper, &[]);
+        self.b.switch_to_block(go);
+        self.direct_call(at, args, Callee::Record(record), helper, &[], join);
+
+        self.b.switch_to_block(helper);
+        let sig = self.known_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call_step as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let index = self.int(cell as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, f, &[self.env, pc, top, index]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
         self.b.switch_to_block(join);
         self.reload_after_call();
     }
@@ -1677,12 +1740,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         if args > self.stack.len() {
             return Err(Unfit::Refused);
         }
-        match self.known_target(insn, index) {
+        let machine = self.machine;
+        match known_target(machine.pool, machine.state, machine.methods, insn) {
             Some(method) => self.call_known(method, at, args, receiver),
             None if matches!(insn, I::InvokeVirtual(_) | I::InvokeInterface(_)) => {
                 self.call_cached(at, args);
             }
-            None => self.step(at),
+            None => self.call_unknown(at, args, receiver),
         }
         self.drop_slots(args);
         if let Some(k) = K::of_kind(ret) {

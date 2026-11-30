@@ -37,7 +37,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::code::Chunk;
-use crate::class::{Method, MethodBody, MethodId};
+use crate::class::{Method, MethodBody, MethodId, RtPool};
 use crate::ctx::{Ctx, Throw};
 use crate::heap::{KIND_BITS, NO_CLASS};
 use crate::interp::{Fault, Insn, exec};
@@ -491,6 +491,59 @@ fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
     }
     let called = exec::step(ctx, fi, pool, insn, &mut sp);
     after_call(ctx, fi, called)
+}
+
+/// Runs call instruction `pc` of the frame on top on the interpreter's
+/// path, as [`step`] does, for a static or special call whose target
+/// compiled code did not know when it compiled. Then call site cell
+/// `cell` of the frame's code takes the target's record, once the call's
+/// entry is resolved and its class initialized, if compiled code may call
+/// the target directly. Returns 0 to go on, or [`THROWN`] or
+/// [`PANICKED`].
+pub(crate) extern "C" fn call_step(env: *mut JitEnv, pc: u32, top: u32, cell: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        call_step_in(ctx, pc, top, cell)
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn call_step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, cell: u32) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(ctx.thread.frames[fi].method);
+    let (Some(Ok(code)), Some(pool)) = (m.code(), m.pool()) else {
+        unreachable!("compiled code runs in a frame of decoded bytecode")
+    };
+    let insn = code.insns[pc as usize].plain();
+    let cell = m
+        .jit
+        .compiled()
+        .and_then(|compiled| compiled.sites.get(cell as usize));
+    // Before the call, for a target known already, so that a recursion's
+    // next level calls it directly; and after it, which resolves the entry
+    // and initializes the class.
+    keep_known(ctx, cell, pool, insn);
+    let called = exec::step(ctx, fi, pool, insn, &mut sp);
+    keep_known(ctx, cell, pool, insn);
+    after_call(ctx, fi, called)
+}
+
+/// Lets `cell` call the target of call `insn` directly, if the target is
+/// known now: see [`keep`].
+fn keep_known(ctx: &Ctx<'_>, cell: Option<&Cell>, pool: &RtPool, insn: Insn) {
+    let Some(cell) = cell else {
+        return;
+    };
+    let methods = &ctx.shared.methods;
+    if let Some(target) = super::lower::known_target(pool, &ctx.state, methods, insn) {
+        keep(ctx, cell, 0, methods.method(target));
+    }
 }
 
 /// Writes the frame on top back at instruction `pc` with `top` slots,
