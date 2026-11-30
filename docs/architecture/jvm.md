@@ -150,7 +150,7 @@ vm.spawn("main", |ctx| {
 | `clock()` | The machine's run time, a `VmClock` (see [Run time](#run-time)). |
 | `activity()` | What the threads are doing now: an `Activity` with the live threads, those waiting for something to happen (a sleep, `Object.wait`, `Thread.join`, posted work, a pause, or a wait marked with `Ctx::wait_without_lock`), those waiting for a lock (a monitor, or a class another thread initializes), and the posted tasks. `is_idle()` holds when there are threads, every one waits, and no task is posted. For tools that tell a game waiting on a still screen from a stuck one. |
 | `thread_count`, `exit_code`, `heap_stats`, `flush_output` | Status. |
-| `jit_stats()` | What the compiler has done: a `JitStats` with the mode the machine runs in, the methods that became hot by their calls and by their loops, those compiled, refused and failed, the exits to the interpreter, the loops entered from it, the bytes of code held and the time spent compiling. Takes no lock. |
+| `jit_stats()` | What the compiler has done: a `JitStats` with the mode the machine runs in, the methods that became hot by their calls and by their loops, those compiled, refused and failed, the exits to the interpreter, the loops entered from it, the call sites that call compiled code directly, the bytes of code held and the time spent compiling. Takes no lock. |
 | `downgrade()` | A `WeakVm`, which does not keep the machine alive. `WeakVm::upgrade` gives a `Vm` while anything holds the machine; `WeakVm::is_freed` says whether nothing does, without holding it. |
 
 `Vm` methods take the VM lock, so they are for host threads only. Native
@@ -1219,11 +1219,13 @@ method's first locals and for the locals and stack of every frame.
 With the `jit` feature, on by default, a method that runs often compiles
 to machine code with Cranelift 0.137.1. The code runs in the
 interpreter's own frame. It does arithmetic, locals and branches itself,
-and reads and writes fields, statics and array elements in place,
-through checked views of the heap. It makes objects and arrays through
-a helper that does only what the interpreter's allocation does when it
-need not collect. Calls, casts, throws, monitors and any allocation that
-needs more go through the interpreter's own Rust code, called from
+reads and writes fields, statics and array elements in place, through
+checked views of the heap, and calls other compiled methods directly,
+pushing their frames itself. It makes objects and arrays through a
+helper that does only what the interpreter's allocation does when it
+need not collect. Other calls, casts, throws, monitors and any
+allocation that needs more go through the interpreter's own Rust code,
+called from
 compiled code, so they count, limit and throw as they always do. The
 code leaves its method to the interpreter only when a check fails.
 
@@ -1395,28 +1397,71 @@ stored such a value in a field or a static.
 
 **Calls from compiled code.** An invoke writes the stack back, with the
 arguments in the slots where the callee's frame starts, as in the
-interpreter, and calls a helper. The helper counts the call in the
+interpreter. A call of a compiled method then goes straight to its
+code, and compiled code pushes the callee's frame itself, as the
+interpreter's call would: the caller's frame is written at the call,
+with its stack ending where the arguments start, and the callee's
+frame, with its method id, its first slot and its stack after its
+locals, goes on the thread's vector of frames, past the frames Rust has
+counted. The record `env` counts the frames compiled code sees, and
+Rust gives the vector that length before it looks at it, in every
+helper and when compiled code returns. So a trace, the collector and
+the interpreter see the frames the interpreter would have pushed. The
+callee's function runs with the same record, and its start sets its
+locals past the arguments to `Void`, as `push_frame` does. When it
+returns, its frame is popped and its result is where its return leaves
+it; nothing more runs, as after a return in the interpreter. When it
+leaves its code for the interpreter, or throws, a helper finishes it:
+the interpreter runs the callee from where it left, or throws from its
+frame, so its handlers come first, until it returns into the caller.
+
+A direct call first checks what the interpreter's call would: that the
+thread has the stack, as below, that one more frame fits the frame
+limit and the vector's room, and that the thread's slots hold the
+callee's frame. With any of them short, the call goes through the
+helper, which grows the vector or the slots, runs the callee in the
+interpreter, or throws `StackOverflowError` at the same call, with the
+same trace. Then it takes one off the safepoint budget, as every call
+does, with the safepoint at 0. A synchronized method, a native, an
+empty method and a method without code are never called directly.
+
+Any other call goes through a helper, which counts the call in the
 budget, picks the method and calls it as the interpreter does, so
 natives, empty methods and synchronized methods run as they do from
 bytecode, the frame limit throws `StackOverflowError` and a static call
 initializes its class. A callee with compiled code runs in it; one
 without runs in the interpreter until it returns. Its result comes back
-where its return leaves it. A known target is called without being
-selected again: a static method of a class that was initialized when
-the caller compiled, the method an `invokespecial` selected, and a final
-or private method. Every other virtual or interface call site keeps,
-in a cell of the method's code, the receiver's view and the method it
-took for that receiver: a method depends on the receiver's class alone,
-and a class never changes. A receiver whose view is the one the site saw
-goes to that method without a selection, and any other is selected as
-in the interpreter and kept. A native that compiled code calls runs from
-the helper at once, with the same arguments, frame and result as from
-the interpreter's call. So a call of a library method costs less from
-compiled code than from the interpreter.
+where its return leaves it.
+
+A known target is called without being selected again: a static method
+of a class that was initialized when the caller compiled, the method an
+`invokespecial` selected, and a final or private method. If it had
+compiled code when the caller compiled, the call goes to that code as a
+constant. Otherwise the site keeps a cell for the target's call record,
+its entry, method id and frame size, which the helper fills once the
+target has code. A static or special call whose entry was not resolved,
+or whose class was not initialized, when the caller compiled runs on
+the interpreter's path until it is, and then keeps its target in a cell
+the same way. Every virtual or interface call site keeps two cells,
+each with the view of one class of receivers and the method the call
+took for it: a method depends on the receiver's class alone, and a
+class never changes. A receiver whose view is a cell's goes to that
+method without a selection, directly once the method has code. Any
+other receiver is selected as in the interpreter and kept, in the first
+cell while it is empty and else in the second, so a site that sees two
+classes, as the `update` call of `cpu.actors` does, keeps both. A call
+of an empty method, `Object.<init>` above all, checks its receiver and
+counts in the budget, and does nothing else. A native that compiled
+code calls runs from the helper at once, with the same arguments, frame
+and result as from the interpreter's call. So a call of a library
+method costs less from compiled code than from the interpreter.
+`JitStats::direct_calls` counts the call sites that went direct.
 
 Compiled code that calls compiled code recurses on the thread's own
-stack, through the helper and the interpreter's call. So compiled code
-is entered only with 128 KiB of that stack left. A Java thread knows its
+stack: a direct call through a call of the machine code, any other
+through the helper and the interpreter's call. So compiled code is
+entered only with 128 KiB of that stack left, and a direct call checks
+the stack pointer against the same mark first. A Java thread knows its
 stack, 16 MiB; a thread that attaches is taken to have 256 KiB below the
 point where it entered. With less left, the callee runs in the
 interpreter's loop, which takes no more stack for its own calls, so a
@@ -1431,8 +1476,8 @@ compiled frame, and its handlers, those of its callers, or those of a
 callee that threw run as in the interpreter.
 
 **The frame.** Compiled code of a method runs for a frame of it that the
-interpreter pushed: the same slots, the same frame record, the same
-method id. It is one function, `extern "C" fn(env, bp, entry) ->
+interpreter or a direct call pushed: the same slots, the same frame
+record, the same method id. It is one function, `extern "C" fn(env, bp, entry) ->
 status`, where `bp` is the frame's first slot and `entry` 0 for the
 start of the method. It reads and writes the slots in place, as tagged
 `Value`s in the layout [Values and references](#values-and-references)
@@ -1443,15 +1488,15 @@ stack lives in variables, one for each slot and kind, and reaches the
 slots at an exit and before each helper. A return writes the result to the
 frame's first slots, where the interpreter's return leaves it, and the
 call pops the frame as a return does. The record `env` holds the address
-of the slots, the safepoint budget, where an exit goes on, and what the
-helpers need; it is the only state compiled code shares with the
-machine.
+of the slots, the safepoint budget, where an exit goes on, the frames
+and the limits a direct call checks, and what the helpers need; it is
+the only state compiled code shares with the machine.
 
-Calls reach compiled code in two places: the interpreter's call, once
-it has pushed the callee's frame and taken its monitor, and
-`Ctx::invoke`, for natives that call Java. A method that returns
-answers the call as a native does, and one that exits leaves its frame
-for the interpreter to run.
+Calls reach compiled code in three places: the interpreter's call, once
+it has pushed the callee's frame and taken its monitor; `Ctx::invoke`,
+for natives that call Java; and a direct call from compiled code. A
+method that returns answers the call as a native does, and one that
+exits leaves its frame for the interpreter to run.
 
 **Loops and safepoints.** A backward branch in compiled code takes one
 off the thread's budget, as the interpreter's does, and so does a call.
