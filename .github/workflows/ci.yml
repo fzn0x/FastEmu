@@ -34,6 +34,8 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install
       - run: cargo fmt --all --check
+      - name: The fuzz targets
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --check
 
   changelog:
     name: Changelog
@@ -156,6 +158,70 @@ jobs:
         env:
           FASTEMU_JIT: eager
           FASTEMU_JIT_STRICT: "1"
+
+  # The readers of the files a game brings, fuzzed for a minute each from
+  # the seeds in fuzz/seeds: class files, JARs, JADs, images, sounds and
+  # record stores. The targets run side by side, built with overflow
+  # checks and debug assertions (-a). A crash, an input that takes 10 s or
+  # one that takes 2 GiB fails the job, and the input is kept as the
+  # fuzz-artifacts artifact. fuzz/ is a workspace of its own, built with
+  # nightly Rust, which cargo-fuzz needs for its sanitizer.
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Also what rust-cache keys its cache on.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/linux-deps
+      - name: Rust toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: cargo-fuzz
+        run: |
+          if [ "$(cargo fuzz --version 2>/dev/null)" != "cargo-fuzz 0.13.2" ]; then
+            cargo install cargo-fuzz --version 0.13.2 --locked --force
+          fi
+      - name: Build
+        run: cargo +nightly fuzz build -a
+      - name: Fuzz
+        run: |
+          mkdir -p fuzz/logs
+          runs=()
+          for target in $(cargo +nightly fuzz list); do
+            mkdir -p "fuzz/corpus/$target"
+            cargo +nightly fuzz run -a "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" \
+              -- -max_total_time=60 -timeout=10 -rss_limit_mb=2048 \
+              > "fuzz/logs/$target.log" 2>&1 &
+            runs+=("$!:$target")
+          done
+          failed=0
+          for run in "${runs[@]}"; do
+            target="${run#*:}"
+            if wait "${run%%:*}"; then
+              echo "::group::$target"
+              tail -n 20 "fuzz/logs/$target.log"
+            else
+              failed=1
+              echo "::group::$target failed"
+              tail -n 200 "fuzz/logs/$target.log"
+              echo "::error::The fuzz target $target failed; its input is in the fuzz-artifacts artifact."
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: |
+            fuzz/artifacts
+            fuzz/logs
+          if-no-files-found: ignore
 
   # The GPUI desktop app builds, and the tests of the apps' crates pass, on
   # every system it ships for. The runner's tests compile a probe MIDlet.
