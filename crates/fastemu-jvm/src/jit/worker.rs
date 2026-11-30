@@ -31,8 +31,8 @@ use crate::vm::VmShared;
 /// The jobs the queue holds at most, from every machine of the process.
 pub(crate) const QUEUE: usize = 64;
 
-/// The host stack of the compile thread. Cranelift's passes walk the
-/// function with stacks of their own, so a compile takes little of it.
+/// The host stack of the compile thread, as much as a program's main
+/// thread has on Linux; only the pages a compile touches are memory.
 const STACK: usize = 8 << 20;
 
 /// A method to compile: its IR and what installing the code needs.

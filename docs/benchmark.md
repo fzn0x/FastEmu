@@ -145,7 +145,8 @@ counts them, so a method that runs once a frame waits minutes. Stick
 Fight took 24.6 ms a second here and 60.5 MiB at its peak. Since this
 run, methods of up to 2000 instructions compile, those over 500 with
 Cranelift's single-pass register allocator, which compiles them about
-twice as fast.
+twice as fast, and Cranelift's part of every compile runs on a compile
+thread of its own, so the game's thread waits only for FastEmu's part.
 
 ### CPU kernels
 
