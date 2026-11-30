@@ -111,8 +111,11 @@ pub struct JitConfig {
     /// each after 4096 backward branches or calls, that make the method
     /// hot. 0 means its loops never do.
     pub loop_threshold: u32,
-    /// The instructions a hot method may have and compile. A longer one
-    /// stays interpreted.
+    /// The instructions a hot method may have and compile; a longer one
+    /// stays interpreted. With no limit, Stick Fight's main loop and its
+    /// largest drawing method, 3278 and 4219 instructions, compiled too
+    /// and raised the game's peak memory 12 percent over v0.2.0's,
+    /// against 5 with this one.
     pub max_insns: usize,
     /// The instructions above which a method compiles with Cranelift's
     /// single-pass register allocator and no optimization: about twice as
@@ -129,7 +132,7 @@ impl Default for JitConfig {
             mode: JitMode::default(),
             call_threshold: 10_000,
             loop_threshold: 2,
-            max_insns: 500,
+            max_insns: 2000,
             fast_above: 500,
         }
     }
@@ -717,7 +720,9 @@ mod tests {
     fn hot_takes_10000_calls_or_2_loop_runs_and_a_game_gets_8_mib_of_code() {
         let config = JitConfig::default();
         assert_eq!((config.call_threshold, config.loop_threshold), (10_000, 2));
-        assert_eq!((config.max_insns, config.fast_above), (500, 500));
+        // Up to 2000 instructions compile, over 500 with the single-pass
+        // allocator.
+        assert_eq!((config.max_insns, config.fast_above), (2000, 500));
         assert_eq!(crate::VmLimits::default().max_code_bytes, 8 << 20);
         assert_eq!(std::mem::size_of::<JitSlot>(), 32);
     }
