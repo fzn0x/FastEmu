@@ -323,36 +323,72 @@ virtual machine you installed, whose compilers turn the busy code into
 machine code with inlining, allocation in the compiled code and years
 of tuning. FastEmu has a virtual machine of its own: it interprets a
 method first, and compiles it with Cranelift once it is hot, a method at
-a time, with every call, allocation and library method going through
-the virtual machine's own Rust code.
+a time.
 
-So FastEmu now runs arithmetic about as fast as MicroEmulator, and
-floating point 2.5 times faster: 9.19 ms against 22.71 a repetition. In
-integer arithmetic MicroEmulator was 1.1 times faster, in arrays,
-sorting and `long` arithmetic 1.9 to 2.4 times. Where code calls methods
-and makes objects, it was far faster: 26.7 times in calls, 48.4 times in
-the actors kernel, 9.4 times in strings, 4.1 times in collections, and
-56.2 and 4.5 times in making small objects and arrays. FastEmu was
-faster at a full collection: 2.99 ms against 11.43. The next steps are
-issues of FastEmu's
-[v0.3.0](https://github.com/fzn0x/FastEmu/milestone/4): calls between
-compiled methods and inlining, allocation in compiled code, and the
-library's own classes.
+Since 0.2.0, compiled code calls the methods it compiled directly,
+inlines the smallest, makes objects and arrays itself, does `Math.max`,
+`Math.min` and `Math.abs` itself, and lets the library's other short
+calls skip the frame they were given. So FastEmu runs arithmetic
+about as fast as MicroEmulator, and floating point 2.5 times faster:
+9.22 ms against 22.59 a repetition. In integer arithmetic MicroEmulator
+was 1.1 times faster, in the sieve, sorting, `long` arithmetic and
+collections 1.6 to 2.0 times. Where code calls methods and makes
+objects, it was still faster: 8.0 times in calls, 11.8 times in the
+actors kernel, 5.7 times in strings, and 35.0 and 3.8 times in making
+small objects and arrays. FastEmu was faster at a full collection: 2.62
+ms against 10.70.
 
-In drawing, MicroEmulator was faster at text, 1.7 times. Lines took
-about the same.
+Against the page for 0.2.0, the gap closed most where the work is calls
+and small objects:
+
+| Kernel | MicroEmulator faster, 0.2.0 | MicroEmulator faster, 0.3.0 | FastEmu warm, 0.2.0 to 0.3.0, ms |
+| --- | --- | --- | --- |
+| cpu.call | 26.7x | 8.0x | 60.47 to 18.07 |
+| cpu.actors | 48.4x | 11.8x | 64.56 to 15.38 |
+| cpu.string | 9.4x | 5.7x | 101.90 to 61.57 |
+| cpu.collections | 4.1x | 1.6x | 119.65 to 47.75 |
+| cpu.sort | 2.4x | 1.7x | 19.95 to 13.72 |
+| mem.small | 56.2x | 35.0x | 147.81 to 85.46 |
+| mem.arrays | 4.5x | 3.8x | 62.30 to 50.63 |
+
+The integer, sieve, `long` and float kernels, which were compiled
+already, ran as before.
+
+What is left to gain, as far as the code says:
+
+- **Inlining stops at 35 bytes.** A method of more than 35 bytes of
+  bytecode is called, not copied into its caller, and so is one with a
+  loop, an exception handler or a lock, and one that calls itself. A
+  game's own methods, past a getter, a setter or a constructor, still
+  pay for the call. That is the likely cost left in the call and actors
+  kernels, 18.07 and 15.38 ms; the bench does not split it out.
+- **The library's methods that are not the shortest** still go through
+  the virtual machine's Rust code, with a helper around each call. That
+  is the likely cost in strings, 61.57 ms against 10.74, and in
+  collections; the bench does not split it out either.
+- **Allocation goes through Rust's allocator.** Compiled code makes the
+  object itself and no longer hands it to the interpreter, but each one
+  is a call into the heap, where a Java virtual machine usually moves a
+  pointer. Small objects took 85.46 ms against 2.44.
+
+In drawing, MicroEmulator was faster at text, 1.7 times, and at lines,
+1.1 times.
 
 A game that draws a few sprites a frame and then sleeps until the next
 one spends little time in such loops. For it, the costs that show are
 starting up, memory, and the processor time a frame takes, and there
 FastEmu used less in all five games compared. Stick Fight comes
-closest: 24.6 ms a second against 28.8. A game that makes many objects
-or calls many small methods each frame can still cost more on FastEmu.
+closest: 24.6 ms a second against 30.1. A game that makes many objects
+or calls many methods of its own each frame can still cost more on
+FastEmu. And compiling does not yet make the games here cheaper a
+frame than interpreting them, as
+[Real games, compiled and interpreted](#real-games-compiled-and-interpreted)
+shows.
 
 The Java virtual machine's compiler and garbage collector run on other
 cores beside the game, and the bench counts the processor time of every
 thread. In the kernel run, that came to 1.03 cores in use against
-FastEmu's 0.99.
+FastEmu's 1.00. FastEmu's own compile thread counts too.
 
 ## Results on Android
 
