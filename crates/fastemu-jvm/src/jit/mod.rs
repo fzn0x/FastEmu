@@ -174,6 +174,10 @@ pub struct JitStats {
     /// Times the interpreter went on in the compiled code of a loop it was
     /// running.
     pub loops_entered: u64,
+    /// Call sites of compiled code that call their target's compiled code
+    /// directly: each whose target had code when the caller compiled, and
+    /// each time a site's cell took a target that has code since.
+    pub direct_calls: u64,
     /// Bytes of compiled code the machine holds, in whole pages.
     pub code_bytes: u64,
     /// Time spent compiling, in microseconds.
@@ -288,6 +292,7 @@ pub(crate) struct Machine {
     failed: AtomicU64,
     exits: AtomicU64,
     loops_entered: AtomicU64,
+    direct_calls: AtomicU64,
     compile_nanos: AtomicU64,
 }
 
@@ -331,6 +336,7 @@ impl Machine {
             failed: AtomicU64::new(0),
             exits: AtomicU64::new(0),
             loops_entered: AtomicU64::new(0),
+            direct_calls: AtomicU64::new(0),
             compile_nanos: AtomicU64::new(0),
         };
         (machine, refused)
@@ -376,6 +382,7 @@ impl Machine {
             failed: get(&self.failed),
             exits: get(&self.exits),
             loops_entered: get(&self.loops_entered),
+            direct_calls: get(&self.direct_calls),
             code_bytes: self.code_bytes.load(Ordering::Relaxed) as u64,
             compile_micros: get(&self.compile_nanos) / 1000,
         }
@@ -384,6 +391,11 @@ impl Machine {
     #[cfg(feature = "jit")]
     fn count_exit(&self) {
         self.exits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "jit")]
+    fn count_direct(&self, sites: u64) {
+        self.direct_calls.fetch_add(sites, Ordering::Relaxed);
     }
 }
 
@@ -479,15 +491,18 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
         return;
     };
     jit.code_bytes.fetch_add(pages, Ordering::Relaxed);
+    let direct = lowered.direct;
     let compiled = Compiled::new(
         chunk,
         lowered.headers,
+        m.id,
         code.max_locals,
         code.max_stack,
         lowered.sites,
     );
     if m.jit.code.set(Box::new(compiled)).is_ok() {
         jit.compiled.fetch_add(1, Ordering::Relaxed);
+        jit.count_direct(direct);
     }
 }
 
@@ -542,11 +557,12 @@ fn result(ctx: &Ctx<'_>, m: &Method, bp: usize) -> Value {
 }
 
 /// The stack compiled code is entered with, at the least. Compiled code
-/// that calls a method goes through the interpreter's call path in Rust,
-/// and a compiled callee is entered from there, so each level of a
-/// compiled recursion takes some of the thread's own stack. With less left
-/// than this, the callee runs in the interpreter's loop, which takes no
-/// more stack for its own calls.
+/// that calls compiled code calls it directly, or through the
+/// interpreter's call path in Rust, so each level of a compiled recursion
+/// takes some of the thread's own stack. With less left than this, the
+/// callee runs in the interpreter's loop, which takes no more stack for
+/// its own calls: a direct call checks the stack itself and goes through
+/// the helpers then.
 const STACK_ROOM: usize = 128 * 1024;
 
 /// Whether this thread has the stack to enter compiled code.
