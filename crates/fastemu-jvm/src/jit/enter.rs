@@ -343,6 +343,9 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
     let function = unsafe {
         std::mem::transmute::<*const u8, extern "C" fn(*mut JitEnv, u32, u32) -> u32>(start)
     };
+    // The code, or a method it calls directly, may be new to this thread:
+    // another thread may have loaded it.
+    super::code::sync_instructions();
     let status = function(&raw mut env, bp, entry);
     mirror(ctx, &env);
     ctx.thread.budget = env.budget;
@@ -447,12 +450,16 @@ pub(crate) extern "C" fn safepoint(env: *mut JitEnv, pc: u32, top: u32) -> u32 {
 /// [`THROWN`] with the fault waiting on the thread, or [`PANICKED`] with
 /// the payload in the record. Other threads may run in a helper and load
 /// classes, so the addresses compiled code reads and its budget are
-/// written back first.
+/// written back first. A helper may also have filled a call site's cell
+/// with code new to this thread, or taken the VM lock after another
+/// thread did, so the thread synchronizes its instructions before compiled
+/// code calls through it.
 fn finish(
     env: &mut JitEnv,
     ctx: &mut Ctx<'_>,
     outcome: Result<Result<(), Fault>, Box<dyn Any + Send>>,
 ) -> u32 {
+    super::code::sync_instructions();
     env.refresh(ctx);
     env.budget = ctx.thread.budget;
     match outcome {
@@ -769,7 +776,10 @@ fn leaf_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(),
 /// on, when compiled code may: `target` has compiled code, which it may
 /// get at the call itself, so the helpers ask before and after it, and
 /// takes no monitor, and the cell still holds `key`, the receiver's class
-/// the call took `target` for (0 at a call of a known target).
+/// the call took `target` for (0 at a call of a known target). Only the
+/// helpers fill cells, and each returns to compiled code through
+/// [`finish`], which synchronizes the thread's instructions with the
+/// target's code before compiled code can call through the cell.
 fn keep(ctx: &Ctx<'_>, cell: &Cell, key: u64, target: &Method) {
     if cell.key.load(Ordering::Relaxed) != key {
         return;

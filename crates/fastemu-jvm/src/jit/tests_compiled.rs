@@ -322,6 +322,7 @@ fn vm_of(
         jit: JitConfig {
             mode,
             call_threshold,
+            background: false,
             ..JitConfig::default()
         },
         ..VmConfig::default()
@@ -604,4 +605,226 @@ fn a_panic_in_an_allocation_helper_ends_only_its_own_game() {
         call(&other, "alloc", "(I)I", &[Value::Int(10)]),
         Ok(Value::Int(10))
     );
+}
+
+/// `static int longSum(int n, int d)`: `n` rounds of adding 1 600 times,
+/// over `d`. Its 613 instructions compile with the settings of long
+/// methods.
+fn long_sum() -> M {
+    const ADDS: i16 = 600;
+    let end: i16 = 15 + 3 * ADDS;
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x03, 0x3d,             // 0: iconst_0 istore_2
+        0x03, 0x3e,             // 2: iconst_0 istore_3
+        0x1d, 0x1a,             // 4: iload_3 iload_0
+        0xa2,                   // 6: if_icmpge end
+    ];
+    code.extend((end - 6).to_be_bytes());
+    for _ in 0..ADDS {
+        code.extend([0x84, 0x02, 0x01]); // iinc 2 1
+    }
+    code.extend([0x84, 0x03, 0x01, 0xa7]); // iinc 3 1, goto 4
+    code.extend((4 - (end - 3)).to_be_bytes());
+    code.extend([0x1c, 0x1b, 0x6c, 0xac]); // end: iload_2 iload_1 idiv ireturn
+    M {
+        name: "longSum",
+        desc: "(II)I",
+        stack: 2,
+        locals: 4,
+        code,
+        frames: vec![
+            (4, vec![INT; 4], vec![]),
+            (end as u16, vec![INT; 4], vec![]),
+        ],
+    }
+}
+
+/// A machine whose class `J` is `j` and whose methods compile once hot, on
+/// the compile thread while the game goes on, as a player runs them.
+fn background_vm(j: Vec<u8>, call_threshold: u32) -> Vm {
+    let mut source = MemorySource::new();
+    source.add_class("J", j);
+    let config = VmConfig {
+        log: Arc::new(|_| {}),
+        jit: JitConfig {
+            mode: JitMode::On,
+            call_threshold,
+            ..JitConfig::default()
+        },
+        ..VmConfig::default()
+    };
+    Vm::new(config, Arc::new(source), Vec::new())
+}
+
+/// Whether the compile thread makes the machine code of `vm`, which
+/// compiles in the background: `FASTEMU_JIT_STRICT=1` compiles on the
+/// calling thread, and a system that refuses compiling compiles nothing.
+fn in_background(vm: &Vm) -> bool {
+    !super::strict() && vm.jit_stats().mode == JitMode::On
+}
+
+/// Waits up to 10 seconds for `done`, and says whether it came.
+fn until(done: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn a_long_method_runs_interpreted_until_the_compile_thread_installs_its_code() {
+    let vm = background_vm(class(&[long_sum()]), 2);
+    if !in_background(&vm) {
+        return;
+    }
+    let hold = super::worker::Hold::new();
+    let sum = |d: i32| call(&vm, "longSum", "(II)I", &[Value::Int(10), Value::Int(d)]);
+    // The second call makes it hot, and its job waits in the queue.
+    assert_eq!(sum(1), Ok(Value::Int(6000)));
+    assert_eq!(sum(2), Ok(Value::Int(3000)));
+    let stats = vm.jit_stats();
+    assert_eq!(
+        (stats.hot_by_calls, stats.compiles_waiting, stats.compiled),
+        (1, 1, 0),
+        "{stats:?}"
+    );
+    assert_eq!(super::worker::queued(Some(&vm)), 1);
+    // Interpreted meanwhile: a division by zero throws where it is.
+    let zero = Err("java.lang.ArithmeticException: / by zero".to_owned());
+    assert_eq!(sum(3), Ok(Value::Int(2000)));
+    assert_eq!(sum(0), zero);
+    assert_eq!(vm.jit_stats().exits, 0);
+    drop(hold);
+    assert!(
+        until(|| vm.jit_stats().compiles_waiting == 0),
+        "{:?}",
+        vm.jit_stats()
+    );
+    let stats = vm.jit_stats();
+    assert_eq!(
+        (
+            stats.compiled,
+            stats.refused,
+            stats.failed,
+            stats.code_bytes > 0
+        ),
+        (1, 0, 0, true),
+        "{stats:?}"
+    );
+    // Compiled from the next call: the same answers, and the division by
+    // zero leaves for the interpreter, which throws.
+    assert_eq!(sum(1), Ok(Value::Int(6000)));
+    assert_eq!(sum(3), Ok(Value::Int(2000)));
+    assert_eq!(sum(0), zero);
+    assert_eq!(vm.jit_stats().exits, 1);
+}
+
+#[test]
+fn a_machine_freed_with_compiles_waiting_frees_them_at_once() {
+    let vm = background_vm(class(&[sum(), mix()]), 2);
+    if !in_background(&vm) {
+        return;
+    }
+    let hold = super::worker::Hold::new();
+    for _ in 0..2 {
+        call(&vm, "sum", "(I)I", &[Value::Int(5)]).unwrap();
+        call(&vm, "mix", "(JI)J", &[Value::Long(3), Value::Int(2)]).unwrap();
+    }
+    assert_eq!(vm.jit_stats().compiles_waiting, 2);
+    assert_eq!(super::worker::queued(Some(&vm)), 2);
+    let methods: Vec<std::sync::Weak<crate::class::Method>> = {
+        let state = vm.shared.state.lock();
+        let j = state.classes.lookup("J").expect("J is loaded");
+        let class = state.classes.get(j);
+        [("sum", "(I)I"), ("mix", "(JI)J")]
+            .iter()
+            .map(|&(name, desc)| Arc::downgrade(class.declared_method(name, desc).unwrap()))
+            .collect()
+    };
+    let machine = vm.downgrade();
+    drop(vm);
+    assert!(machine.upgrade().is_none(), "the machine is freed");
+    assert!(
+        methods.iter().all(|m| m.upgrade().is_none()),
+        "the methods whose compiles waited are freed, with their IR"
+    );
+    // Another test's machine may be on its way out meanwhile.
+    assert!(
+        until(|| super::worker::queued(None) == 0),
+        "no job of a freed machine waits"
+    );
+    drop(hold);
+}
+
+#[test]
+fn a_loop_pauses_and_stops_while_its_compile_waits() {
+    // Calls never make `forever` hot; its loop does.
+    let vm = background_vm(class(&[forever()]), 0);
+    if !in_background(&vm) {
+        return;
+    }
+    let spin = |vm: &Vm| {
+        vm.spawn("spin", |ctx| {
+            ctx.call_static("J", "forever", "()V", &[]).map(drop)
+        })
+        .expect("the thread starts");
+    };
+    let hold = super::worker::Hold::new();
+    spin(&vm);
+    assert!(
+        until(|| vm.jit_stats().compiles_waiting == 1),
+        "the loop is hot"
+    );
+    vm.pause();
+    assert!(
+        parks(&vm),
+        "the interpreted loop parked, its compile waiting"
+    );
+    assert_eq!(vm.jit_stats().compiled, 0);
+    vm.resume();
+    drop(hold);
+    // Installed, the code takes the loop over at its next safepoint, and
+    // pauses and stops there.
+    assert!(
+        until(|| vm.jit_stats().loops_entered == 1),
+        "{:?}",
+        vm.jit_stats()
+    );
+    vm.pause();
+    assert!(parks(&vm), "the compiled loop parked");
+    vm.resume();
+    vm.stop();
+    assert!(
+        vm.wait_finished(Some(Duration::from_secs(10))),
+        "the loop stopped"
+    );
+
+    // Stopped and freed while its compile waits.
+    let vm = background_vm(class(&[forever()]), 0);
+    let hold = super::worker::Hold::new();
+    spin(&vm);
+    assert!(
+        until(|| vm.jit_stats().compiles_waiting == 1),
+        "the loop is hot"
+    );
+    vm.stop();
+    assert!(
+        vm.wait_finished(Some(Duration::from_secs(10))),
+        "the loop stopped, its compile waiting"
+    );
+    assert_eq!(vm.jit_stats().compiled, 0);
+    // The thread that ran the loop lets the machine go as it ends.
+    let machine = vm.downgrade();
+    drop(vm);
+    assert!(until(|| machine.is_freed()), "the machine is freed");
+    assert!(
+        until(|| super::worker::queued(None) == 0),
+        "no job of a freed machine waits"
+    );
+    drop(hold);
 }

@@ -36,7 +36,8 @@ code must follow, and how to define a Java class in Rust.
 
 - **`Vm`**: a cheap, cloneable handle to one virtual machine. Each
   FastEmu instance has its own, so instances run in parallel on different
-  cores and share nothing.
+  cores and share nothing but the process's memory for compiled code and
+  its compile thread.
 - **`Ctx`**: a Java thread's view of its locked machine. Native methods
   receive `&mut Ctx` and do everything through it.
 - **`NativeClass`**: a Java class defined in Rust. Bytecode classes and
@@ -1245,14 +1246,15 @@ and where its code is. The interpreter's loop does nothing more for it:
 a call takes one off a count, and the loops are charged on the
 safepoint's path. Every Java thread holds the VM lock, so the counts take
 plain loads and stores. A hot method that passes the [type
-check](#the-type-check) compiles at once, on the thread that found it
-hot, with the lock held, and the game's other threads wait for it. It
-runs compiled from its next call on. A method the check or the compiler
-refuses, or one past the machine's limit of code, stays interpreted and
-is never tried again.
+check](#the-type-check) has its IR built at once, on the thread that
+found it hot, with the lock held, and its machine code is made on the
+compile thread, below. It runs compiled from its first call after its
+code is installed. A method the check or the compiler refuses, or one
+past the machine's limit of code, stays interpreted and is never tried
+again.
 
 The calls are 10000, as HotSpot's server compiler counts them, since
-compiling takes the game's thread its time. A game's methods that run
+compiling takes processor time from the game. A game's methods that run
 once a frame, or a few times, reached 1000 calls within the first 30
 seconds and compiled while the game played, for little gain each: Stick
 Fight took 35 ms of processor time a second against 30 interpreted. At
@@ -1261,15 +1263,53 @@ calls reaches 10000 within a frame or two, and a loop of its own makes
 its method hot after 8192 branches, so the kernels compile as early as
 before.
 
+**The compile thread.** A compile has two parts. FastEmu's own, the type
+check and building Cranelift's IR, reads the machine: the pool's
+resolved entries, which classes are initialized, the code and kinds of
+the methods it inlines. It runs on the thread that found the method
+hot, with the VM lock held, and is about a tenth of the time.
+Cranelift's own, `Context::compile`, reads only the IR, and runs on one
+compile thread for the process while the game goes on. That thread loads
+the code into the arena, checks the machine's limit of code, and sets
+the method's code, which the game's threads see at its next call, and a
+loop at its next safepoint, where the interpreter looks for compiled
+loops already. On arm64 a thread that may run code another thread loaded
+first synchronizes its instructions with an `isb`, as Arm's architecture
+asks of a core that runs code another core wrote: when it enters
+compiled code and when a helper returns to it, only if code was loaded
+since its last time. Nothing the code relies on changes meanwhile: a resolved
+entry stays resolved, an initialized class initialized, a compiled
+method's code where it is, and a virtual call inlines only for the
+classes initialized when it was built, by their ids. The queue holds 64
+jobs from every machine; a method whose job does not fit goes back to
+cold with fresh counts, and becomes hot again later, as HotSpot leaves a
+method interpreted while its queue is full. A job holds its machine
+weakly: a machine freed meanwhile takes its jobs out of the queue, which
+frees their IR and methods at once. `Eager` mode, `FASTEMU_JIT_STRICT=1`
+and `JitConfig::background` set to false make the code on the thread
+that found the method hot, which waits for it, so a test sees the code
+at its next call. `JitStats::compiles_waiting` counts the methods whose
+code is not installed yet, and `compile_micros` the time of both parts.
+
+In Stick Fight's first 45 seconds, with the bench's keys, the game's
+thread waited 28 ms in all for its 44 compiles, against 361 ms when it
+made the code itself, and 4 ms at the most for one method, against 33,
+a frame at 30 a second; the compile thread took 342 ms. The process's
+processor time and memory stay as they were: from the 10th to the 40th
+second, 29.9 ms a second with the compile thread and 29.7 with the same
+build waiting for its code, and a peak working set of 59 MiB against
+60. These are medians of 4 to 9 runs of `xtask bench-run`, pinned to two
+logical processors at high priority.
+
 **Long methods.** A method of more than 500 instructions compiles with
 Cranelift's single-pass register allocator and no optimization, and a
 shorter one with the default allocator, `backtracking`, and
 `opt_level=speed`. A method of more than 2000 stays interpreted. With
 the default settings Cranelift takes about 25 microseconds an
 instruction for game code, half of it in register allocation, from the
-values live across a game method's many calls, and the thread that
-found the method hot waits for it: Stick Fight's main loop, 3278
-instructions, took 138 ms, four frames at 30 a second. The single-pass
+values live across a game method's many calls: Stick Fight's main
+loop, 3278 instructions, took 138 ms, four frames at 30 a second, all of
+it on the game's thread before the compile thread. The single-pass
 allocator compiled the game's methods of 501 to 2000 instructions in 11
 microseconds an instruction against 25, and the main loop in 50 ms. Its
 code is 2.8 times larger, 139 bytes an instruction against 50, and runs
@@ -1295,6 +1335,13 @@ it took 27 (24 to 39), against 29 (26 to 39) interpreted and 38 (29 to
 bench-run` with the bench's keys, pinned to two logical processors at
 high priority, on a machine that other work loaded.
 
+Measured again with direct calls, inlining and the compile thread, the
+limit holds. At 3300 the main loop compiles on the compile thread, 78
+ms, and its IR takes the game's thread 10 ms, but the game peaked at 67
+MiB against 60 at 2000 and 55 with v0.2.0, 22 percent above it, and
+took no less processor time after: 22.0 ms a second from the 50th to
+the 80th second, against 22.3.
+
 Two other ways were measured and dropped. Reading live locals again from
 their slots after each helper, so fewer values live across calls, made
 the IR 75 percent larger and compiling 24 percent slower. Keeping one
@@ -1312,6 +1359,7 @@ compiled.
 | `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot; 0 for none |
 | `max_insns` | 2000 | instructions a hot method may have and compile; a longer one stays interpreted |
 | `fast_above` | 500 | instructions above which a method compiles with the single-pass register allocator and no optimization |
+| `background` | true | whether the compile thread makes a hot method's machine code while the game goes on; false makes it on the thread that found the method hot, which waits |
 
 `FASTEMU_JIT` is read once per process. `0` or `off` turns compiling
 off and `eager` makes it eager; anything else, or no variable, leaves it
@@ -1319,7 +1367,8 @@ on. It is the only switch: the apps have no setting for it, and every
 host and test that builds its `VmConfig` from the default follows it. A
 machine with `Off` never maps the memory for code. `FASTEMU_JIT_STRICT=1`
 makes a method that passed the check and then failed to compile panic,
-so that a test run in eager mode proves it ran compiled code.
+so that a test run in eager mode proves it ran compiled code; it also
+makes every machine compile on the thread that found the method hot.
 `VmLimits::max_code_bytes`, 8 MiB, bounds the code of one machine,
 counted in whole pages; past it the machine logs once that it holds its
 limit, and methods that become hot after stay interpreted.
@@ -2087,21 +2136,29 @@ What natives and games can rely on:
   arrays of an allocation loop itself, and only those that find a
   collection asked for go to the interpreter's path; `new` of an
   abstract class throws `InstantiationError` compiled too; and a panic
-  in an allocation helper ends only its own game.
+  in an allocation helper ends only its own game. With the compile
+  thread held, a long method answers from the interpreter while its job
+  waits and from compiled code once it is installed, a machine freed
+  with jobs waiting frees them and its methods at once, and a loop
+  pauses and stops while its compile waits and after its code takes
+  over.
 - `tests/jit_agree.rs` writes a Java program from a seed, of methods of
   arithmetic, conversions, compares, loops, switches and divisions that
-  may throw, and runs it on the JDK, interpreted and with every method
-  compiled at its first call. The three outputs must match.
+  may throw, and runs it on the JDK, interpreted, with every method
+  compiled at its first call, and compiled at its second call, waiting
+  for its code or with the code made on the compile thread. The outputs
+  must match.
   `FASTEMU_AGREE_SEED` and `FASTEMU_AGREE_METHODS` make another run.
 - `tests/jit_paths.rs` runs the programs in `tests/jit_java/` on the
-  JDK, interpreted, compiled once hot and compiled at the first call:
+  JDK, interpreted, compiled once hot, compiled at the first call, and
+  compiled once hot on the compile thread while the program goes on:
   fields, statics and arrays of every type, calls of every kind,
   natives, synchronized methods, allocation, casts, throws, monitors,
   and the exceptions their checks throw; and the library's leaves with
   every way back to their natives' bodies (bad indices, `null`, a full
   array, a rehash, a key with its own `equals`, subclasses that override,
   a vector and a table another thread holds), and `Math` on NaN, -0.0
-  and the smallest values. The four outputs must match.
+  and the smallest values. The five outputs must match.
   It also changes methods of the programs and of the kernels at random,
   and runs each one the type check still accepts interpreted and
   compiled; both must print and end the same. `FASTEMU_CRAFTED` runs

@@ -420,9 +420,12 @@ section says is in scope.
   wrong value or another of its own objects, never a read or a write
   outside them. A failed check runs the instruction in the interpreter,
   which throws as it always does.
-- A method compiles on the game's thread with the VM lock held, so the
-  game's threads wait for it: about half a millisecond for the bench's
-  methods, more for one of many kilobytes of bytecode.
+- Compiling runs on its own thread: a game's thread only checks a hot
+  method and builds its IR, with the VM lock held, and one compile thread
+  for the process makes the machine code from that IR alone and installs
+  it, so a long method holds the game's threads up for a tenth of its
+  compile. On arm64 a thread runs code another thread loaded only after
+  an `isb`, as Arm's architecture asks.
 - The process reserves 256 MiB of address space for compiled code, of
   which only the pages that hold code are memory.
 - Compiled code that calls compiled code recurses on the thread's own
