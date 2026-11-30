@@ -313,6 +313,34 @@ fn element_at_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
     Some(value(e))
 }
 
+/// `removeElementAt(index)`, for an index below the count, whose last
+/// element is in the array.
+fn remove_at_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
+    let vector = a[0].obj()?;
+    let f = fields_in(on, vector)?;
+    let (count, data) = view_in(on.state, &f, vector)?;
+    let index = a[1].int();
+    if index < 0 || index >= count {
+        return None;
+    }
+    let (i, last) = (index as usize, (count - 1) as usize);
+    let state = &mut *on.state;
+    let Body::Refs(elements) = &mut state.heap.get_mut(data).body else {
+        return None;
+    };
+    if last >= elements.len() {
+        return None;
+    }
+    elements.copy_within(i + 1..=last, i);
+    elements[last] = None;
+    if let Body::Fields(values) = &mut state.heap.get_mut(vector).body
+        && let Some(n) = values.get_mut(f.count.slot as usize)
+    {
+        *n = Value::Int(count - 1);
+    }
+    Some(Value::Void)
+}
+
 /// `addElement(e)`, when the array has room and takes `e`.
 fn add_leaf(on: &mut Leaf<'_>, a: &[Value]) -> Option<Value> {
     let vector = a[0].obj()?;
@@ -683,7 +711,8 @@ fn vector_class() -> NativeClass {
     let class = brief(class, "removeElementAt", "(I)V", |ctx, a| {
         remove_at(ctx, this(a), a[1].int())?;
         Ok(Value::Void)
-    });
+    })
+    .leaf(remove_at_leaf);
     let class = brief(
         class,
         "insertElementAt",
@@ -837,6 +866,22 @@ mod tests {
             for bad in [2, -1, i32::MIN] {
                 assert_eq!(run(ctx, element_at_leaf, &at(bad)), None);
             }
+            // Removing takes the rest down one; an index past the count is
+            // the body's.
+            let b = ctx.new_string("b").unwrap();
+            let count = fields(ctx).unwrap().count;
+            ctx.set_field(v, count, Value::Int(1));
+            assert_eq!(run(ctx, add_leaf, &[v.into(), b.into()]), Some(Value::Void));
+            for bad in [2, -1] {
+                assert_eq!(run(ctx, remove_at_leaf, &at(bad)), None);
+            }
+            assert_eq!(run(ctx, remove_at_leaf, &at(0)), Some(Value::Void));
+            assert_eq!(run(ctx, element_at_leaf, &at(0)), Some(Value::from(b)));
+            assert_eq!(run(ctx, element_at_leaf, &at(1)), None);
+            assert_eq!(
+                run(ctx, add_leaf, &[v.into(), Value::NULL]),
+                Some(Value::Void)
+            );
             // A monitor another thread holds is the body's; this thread's
             // own is skipped.
             let held = Monitor {
