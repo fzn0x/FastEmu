@@ -11,9 +11,10 @@
 //!
 //! And crafted classes: methods of the programs and of the bench's
 //! kernels, changed at random in the ways a damaged or crafted class
-//! could be, that the type check still accepts, run interpreted and
-//! compiled at their first call, and must print the same and end the
-//! same. The rounds are seeded, so a failure names a round that fails
+//! could be, that the type check still accepts, run twice interpreted,
+//! compiled at their first call, and compiled at their second, when the
+//! methods they call have run and inline into them, and must print the
+//! same and end the same. The rounds are seeded, so a failure names a round that fails
 //! again. An ignored test runs many more of them:
 //!
 //! ```text
@@ -264,9 +265,9 @@ fn allocation_casts_throws_monitors_and_constants_give_the_interpreters_results(
 }
 
 // Crafted classes: methods of the programs and of the bench's kernels,
-// changed at random, that the type check still accepts, run interpreted
-// and compiled at their first call, and must print the same and give the
-// same result or throw the same.
+// changed at random, that the type check still accepts, run twice
+// interpreted, compiled at their first call and compiled at their second,
+// and must print the same and give the same results or throw the same.
 
 /// A xorshift generator: a seed gives the same rounds everywhere.
 struct Rng(u64);
@@ -503,14 +504,14 @@ fn arguments(desc: &str, rng: &mut Rng) -> Option<Vec<Value>> {
     Some(args)
 }
 
-/// What a run printed and how its call ended, or `None` when it did not
-/// end in time.
+/// What a run of two calls printed and how each call ended, or `None` when
+/// they did not end in time.
 fn run_crafted(
     classes: &[(String, Vec<u8>)],
     class: &str,
     m: &Code,
     args: &[Value],
-    mode: JitMode,
+    jit: JitConfig,
 ) -> Option<String> {
     let mut source = fastemu_jvm::MemorySource::new();
     for (name, bytes) in classes {
@@ -521,10 +522,7 @@ fn run_crafted(
     let config = VmConfig {
         heap_bytes: 1 << 20,
         log: Arc::new(move |line| sink.lock().unwrap().push(line)),
-        jit: JitConfig {
-            mode,
-            ..JitConfig::default()
-        },
+        jit,
         ..VmConfig::default()
     };
     let vm = Vm::new(config, Arc::new(source), Vec::new());
@@ -536,31 +534,39 @@ fn run_crafted(
         args.to_vec(),
     );
     vm.spawn("crafted", move |ctx| {
-        let ended = match ctx.call_static(&owner, &name, &desc, &args) {
-            Ok(Value::Ref(Some(r))) => {
-                let class = ctx.class_name(ctx.class_of(r)).to_owned();
-                let text = if class == "java/lang/String" {
-                    ctx.string(r).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                format!("returned {class} {text}")
+        let mut ended = Vec::new();
+        for _ in 0..2 {
+            let one = match ctx.call_static(&owner, &name, &desc, &args) {
+                Ok(Value::Ref(Some(r))) => {
+                    let class = ctx.class_name(ctx.class_of(r)).to_owned();
+                    let text = if class == "java/lang/String" {
+                        ctx.string(r).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!("returned {class} {text}")
+                }
+                Ok(v) => format!("returned {v:?}"),
+                Err(fastemu_jvm::Throw::Exception(e)) => {
+                    format!(
+                        "threw {} {:?}",
+                        ctx.describe_exception(e),
+                        ctx.stack_trace(e)
+                    )
+                }
+                Err(fastemu_jvm::Throw::Stop) => "stopped".to_owned(),
+            };
+            let stopped = one == "stopped";
+            ended.push(one);
+            if stopped {
+                break;
             }
-            Ok(v) => format!("returned {v:?}"),
-            Err(fastemu_jvm::Throw::Exception(e)) => {
-                format!(
-                    "threw {} {:?}",
-                    ctx.describe_exception(e),
-                    ctx.stack_trace(e)
-                )
-            }
-            Err(fastemu_jvm::Throw::Stop) => "stopped".to_owned(),
-        };
-        tx.send(ended).ok();
+        }
+        tx.send(ended.join("\n")).ok();
         Ok(())
     })
     .expect("the thread starts");
-    let ended = match rx.recv_timeout(Duration::from_secs(3)) {
+    let ended = match rx.recv_timeout(Duration::from_secs(4)) {
         Ok(ended) => ended,
         // A panic ends the thread, and its machine.
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => "an internal error".to_owned(),
@@ -641,16 +647,31 @@ fn crafted(seed: u64, rounds: usize) {
         };
         let mut set = classes.clone();
         set[k].1 = bytes;
-        let interpreted = run_crafted(&set, class, m, &args, JitMode::Off);
-        let compiled = run_crafted(&set, class, m, &args, JitMode::Eager);
+        let mode = |mode| JitConfig {
+            mode,
+            ..JitConfig::default()
+        };
+        // Compiled at the second call, once its callees have run.
+        let warm = JitConfig {
+            call_threshold: 2,
+            loop_threshold: 1,
+            ..mode(JitMode::On)
+        };
+        let interpreted = run_crafted(&set, class, m, &args, mode(JitMode::Off));
+        let eager = run_crafted(&set, class, m, &args, mode(JitMode::Eager));
+        let warm = run_crafted(&set, class, m, &args, warm);
         ran += 1;
-        match (interpreted, compiled) {
-            (Some(want), Some(got)) => assert!(
-                want == got,
-                "round {tried} of seed {seed}, {class}.{}{}:\ninterpreted {want}\ncompiled {got}",
-                m.name,
-                m.desc
-            ),
+        match (interpreted, eager, warm) {
+            (Some(want), Some(eager), Some(warm)) => {
+                for (got, how) in [(eager, "at the first call"), (warm, "at the second call")] {
+                    assert!(
+                        want == got,
+                        "round {tried} of seed {seed}, {class}.{}{}:\ninterpreted {want}\ncompiled {how} {got}",
+                        m.name,
+                        m.desc
+                    );
+                }
+            }
             _ => endless += 1,
         }
     }
