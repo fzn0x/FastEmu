@@ -119,16 +119,17 @@ pub(crate) const FRAME_METHOD: i32 = offset_of!(Frame, method) as i32;
 pub(crate) const FRAME_PC: i32 = offset_of!(Frame, pc) as i32;
 pub(crate) const FRAME_BP: i32 = offset_of!(Frame, bp) as i32;
 pub(crate) const FRAME_SP: i32 = offset_of!(Frame, sp) as i32;
-/// `sync` and `native`, which compiled code clears with one store of
-/// eight bytes: `None` and `false` are zeros.
+/// `sync`, then `native`, which compiled code clears with a word of 0
+/// each, the second over the padding: `None` and `false` are zeros.
 pub(crate) const FRAME_SYNC: i32 = offset_of!(Frame, sync) as i32;
+pub(crate) const FRAME_NATIVE: i32 = offset_of!(Frame, native) as i32;
 
 // A frame compiled code pushes has no destructor to run when the vector's
-// length drops past it, and its last eight bytes are `sync`, `native` and
+// length drops past it, and its last two words are `sync`, `native` and
 // padding.
 const _: () = assert!(!std::mem::needs_drop::<Frame>());
-const _: () = assert!(offset_of!(Frame, native) as i32 == FRAME_SYNC + 4);
-const _: () = assert!(FRAME_SYNC as i64 + 8 == FRAME_BYTES);
+const _: () = assert!(FRAME_NATIVE == FRAME_SYNC + 4);
+const _: () = assert!(FRAME_NATIVE as i64 + 4 == FRAME_BYTES);
 
 impl JitEnv {
     /// Reads again the addresses that can change while Java runs: the
@@ -283,7 +284,11 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
     let t = &mut *ctx.thread;
     let depth = t.frames.len();
     let frame = t.frames.last().expect("compiled code runs in a frame");
-    debug_assert_eq!(frame.method.to_raw(), code.record.method, "the code's frame");
+    debug_assert_eq!(
+        frame.method.to_raw(),
+        code.record.method,
+        "the code's frame"
+    );
     let bp = frame.bp;
     // `push_frame` reserved the frame's locals and stack. Compiled code
     // reaches no slot past them.

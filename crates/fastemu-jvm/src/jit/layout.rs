@@ -82,21 +82,29 @@ fn the_budget_stays_within_reach_of_a_short_displacement() {
 }
 
 /// A frame as compiled code writes it for a direct call: the method, `pc`,
-/// `bp` and `sp` as `u32`s at their offsets, and eight zero bytes for
+/// `bp` and `sp` as `u32`s at their offsets, and two words of 0 for
 /// `sync`, `native` and the padding.
 #[cfg(feature = "jit")]
 #[test]
 fn a_frame_compiled_code_writes_is_the_frame_rust_reads() {
-    use super::enter::{FRAME_BP, FRAME_BYTES, FRAME_METHOD, FRAME_PC, FRAME_SP, FRAME_SYNC};
+    use super::enter::{
+        FRAME_BP, FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC,
+    };
     use crate::class::MethodId;
     use crate::thread::Frame;
 
     assert_eq!(FRAME_BYTES, 24);
     assert_eq!(
-        (FRAME_METHOD, FRAME_PC, FRAME_BP, FRAME_SP, FRAME_SYNC),
-        (0, 4, 8, 12, 16)
+        (
+            FRAME_METHOD,
+            FRAME_PC,
+            FRAME_BP,
+            FRAME_SP,
+            FRAME_SYNC,
+            FRAME_NATIVE
+        ),
+        (0, 4, 8, 12, 16, 20)
     );
-    assert_eq!(std::mem::offset_of!(Frame, native), 20);
     let mut bytes = [0xAAu8; 24];
     for (at, v) in [
         (FRAME_METHOD, 7u32),
@@ -130,7 +138,12 @@ fn a_call_record_and_a_cell_have_the_offsets_compiled_code_reads() {
     };
     let word = size_of::<usize>() as i32;
     assert_eq!(
-        (RECORD_ENTRY, RECORD_METHOD, RECORD_MAX_LOCALS, RECORD_FRAME_SLOTS),
+        (
+            RECORD_ENTRY,
+            RECORD_METHOD,
+            RECORD_MAX_LOCALS,
+            RECORD_FRAME_SLOTS
+        ),
         (0, word, word + 4, word + 8)
     );
     assert_eq!((CELL_KEY, CELL_RECORD), (0, 8));

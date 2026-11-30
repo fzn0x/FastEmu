@@ -50,7 +50,7 @@ use super::enter::{
     self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC,
     ENV_FRAMES, ENV_FRAMES_CAP, ENV_FRAMES_LEN, ENV_MAX_FRAMES, ENV_SLOTS, ENV_SLOTS_LEN,
     ENV_STACK_LIMIT, ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED, FRAME_BP,
-    FRAME_BYTES, FRAME_METHOD, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL, RECORD_ENTRY,
+    FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL, RECORD_ENTRY,
     RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
 };
 use crate::class::{InitState, Method, MethodArena, MethodBody, MethodId, RtPool};
@@ -1239,10 +1239,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .b
                     .ins()
                     .iconst(self.ptr, (self.sites + c * CELL_BYTES) as i64);
-                let record = self
-                    .b
-                    .ins()
-                    .load(self.ptr, self.flags, addr, CELL_RECORD);
+                let record = self.b.ins().load(self.ptr, self.flags, addr, CELL_RECORD);
                 let go = self.b.create_block();
                 self.b.ins().brif(record, go, &[], helper, &to_helper);
                 self.b.switch_to_block(go);
@@ -1331,10 +1328,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             (p[0], p[1], p[2])
         };
         let method = self.b.ins().ireduce(types::I32, kept);
-        let record = self
-            .b
-            .ins()
-            .load(self.ptr, self.flags, addr, CELL_RECORD);
+        let record = self.b.ins().load(self.ptr, self.flags, addr, CELL_RECORD);
         let to_known = [BlockArg::Value(method), BlockArg::Value(cell)];
         self.b.ins().brif(record, direct, &[], known, &to_known);
 
@@ -1391,10 +1385,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             .b
             .ins()
             .iconst(self.ptr, (self.sites + cell * CELL_BYTES) as i64);
-        let record = self
-            .b
-            .ins()
-            .load(self.ptr, self.flags, addr, CELL_RECORD);
+        let record = self.b.ins().load(self.ptr, self.flags, addr, CELL_RECORD);
         let go = self.b.create_block();
         self.b.ins().brif(record, go, &[], helper, &[]);
         self.b.switch_to_block(go);
@@ -1528,10 +1519,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             ),
             Callee::Record(r) => {
                 let entry = self.b.ins().load(ptr, self.flags, r, RECORD_ENTRY);
-                let method = self
-                    .b
-                    .ins()
-                    .load(types::I32, self.flags, r, RECORD_METHOD);
+                let method = self.b.ins().load(types::I32, self.flags, r, RECORD_METHOD);
                 let max_locals = self
                     .b
                     .ins()
@@ -1563,10 +1551,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let first = self.b.ins().uextend(ptr, new_bp);
         let end = self.b.ins().iadd(first, frame_slots);
         let slots = self.env_word(ENV_SLOTS_LEN);
-        let short = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, end, slots);
+        let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, slots);
         let bad = self.b.ins().bor(low, full);
         let bad = self.b.ins().bor(bad, short);
         let go = self.b.create_block();
@@ -1593,15 +1578,17 @@ impl<'a, 'b> Lower<'a, 'b> {
         let below = |field: i32| (i64::from(field) - FRAME_BYTES) as i32;
         let pc = self.int(at as i32 + 1);
         self.b.ins().store(self.flags, pc, frame, below(FRAME_PC));
-        self.b.ins().store(self.flags, new_bp, frame, below(FRAME_SP));
+        self.b
+            .ins()
+            .store(self.flags, new_bp, frame, below(FRAME_SP));
         let zero = self.int(0);
         let sp = self.b.ins().iadd(new_bp, max_locals);
-        let none = self.b.ins().iconst(types::I64, 0);
         self.b.ins().store(self.flags, method, frame, FRAME_METHOD);
         self.b.ins().store(self.flags, zero, frame, FRAME_PC);
         self.b.ins().store(self.flags, new_bp, frame, FRAME_BP);
         self.b.ins().store(self.flags, sp, frame, FRAME_SP);
-        self.b.ins().store(self.flags, none, frame, FRAME_SYNC);
+        self.b.ins().store(self.flags, zero, frame, FRAME_SYNC);
+        self.b.ins().store(self.flags, zero, frame, FRAME_NATIVE);
         let pushed = self.b.ins().iadd_imm_s(frames_len, 1);
         self.b.ins().store(self.flags, pushed, env, ENV_FRAMES_LEN);
         self.store_budget();
@@ -1616,7 +1603,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The callee returned, with its result in its first slots: its
         // frame is popped, as a return pops it.
         self.b.switch_to_block(returned);
-        self.b.ins().store(self.flags, frames_len, env, ENV_FRAMES_LEN);
+        self.b
+            .ins()
+            .store(self.flags, frames_len, env, ENV_FRAMES_LEN);
         self.b.ins().jump(join, &[]);
 
         // It left for the interpreter, or threw: the helper finishes it.
