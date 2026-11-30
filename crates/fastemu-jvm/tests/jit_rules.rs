@@ -17,6 +17,13 @@
 //! the interpreter when the thread's stack runs short, and a panic under a
 //! direct callee ends only its machine.
 //!
+//! And where compiled code runs small methods inlined in its own code: a
+//! pause and a stop reach a loop of nothing but inlined calls, exceptions
+//! inside inlined methods have the interpreter's traces, with a frame for
+//! each inlined method, a recursion reaches the frame limit at the same
+//! inlined call, and the collections a loop runs at the `Object.<init>`
+//! of inlined constructors keep and free what the interpreter's do.
+//!
 //! The methods are in `tests/jit_rules_java/Rules.java`, compiled with
 //! `javac --release 8`. The JDK comes from `JAVA_HOME` or the `PATH`.
 //! Without one the tests print why and pass, unless
@@ -178,6 +185,14 @@ fn call(vm: &Vm, name: &str, desc: &str, args: Vec<Value>) -> Result<Value, Vec<
 fn called_directly(stats: &JitStats) {
     if stats.mode != JitMode::Off {
         assert!(stats.direct_calls > 0, "{stats:?}");
+    }
+}
+
+/// Checks that compiled code inlined methods, where the machine compiles
+/// them once hot.
+fn inlined_some(stats: &JitStats) {
+    if stats.mode == JitMode::On {
+        assert!(stats.inlined > 0, "{stats:?}");
     }
 }
 
@@ -362,7 +377,7 @@ fn exceptions_from_compiled_code_have_the_interpreters_traces() {
         return;
     };
     type Args = fn(&mut Ctx<'_>) -> Vec<Value>;
-    let cases: [(&str, &str, Args); 8] = [
+    let cases: [(&str, &str, Args); 11] = [
         ("field", "(LRules;)I", |_| vec![Value::NULL]),
         ("index", "([II)I", |_| vec![Value::NULL, Value::Int(0)]),
         // A plain object, which the cast refuses.
@@ -380,6 +395,16 @@ fn exceptions_from_compiled_code_have_the_interpreters_traces() {
         ("store", "([Ljava/lang/Object;)V", |ctx| {
             let string = ctx.find_class("java/lang/String").unwrap();
             vec![Value::from(ctx.new_object_array(string, 1).unwrap())]
+        }),
+        // Inside methods compiled code inlines, once hot: a null field in
+        // a getter, an index past the end, and a division by zero two
+        // levels down.
+        ("inlineField", "(I)I", |_| vec![Value::Int(1)]),
+        ("inlineIndex", "(II)I", |_| {
+            vec![Value::Int(2), Value::Int(5)]
+        }),
+        ("inlineDivide", "(II)I", |_| {
+            vec![Value::Int(1), Value::Int(0)]
         }),
     ];
     let mut want: Vec<Vec<String>> = Vec::new();
@@ -405,6 +430,104 @@ fn exceptions_from_compiled_code_have_the_interpreters_traces() {
                 assert_eq!(trace, want[i], "{name}, {:?}", jit.mode);
             }
         }
+        inlined_some(&vm.jit_stats());
+    }
+    // The division's trace names the two inlined methods, then their
+    // caller.
+    let divide = &want[10];
+    let at = |name: &str| divide.iter().position(|l| l.contains(name));
+    assert!(
+        matches!(
+            (at("inlineQuotient("), at("inlineQuotientPlus"), at("inlineDivide")),
+            (Some(a), Some(b), Some(c)) if a < b && b < c
+        ),
+        "{divide:?}"
+    );
+}
+
+#[test]
+fn a_loop_of_inlined_calls_pauses_and_stops_at_once() {
+    let Some(classes) = compiled("inline spin") else {
+        return;
+    };
+    let vm = plain(classes, MODES[1]);
+    vm.spawn("spin", |ctx| {
+        ctx.call_static("Rules", "inlineSpin", "()V", &[]).map(drop)
+    })
+    .expect("the thread starts");
+    // Long enough for the loop to compile, with its callees inlined.
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..3 {
+        vm.pause();
+        // The inlined calls and the branch count against the budget, so a
+        // safepoint comes within 4096 of them, some of them inside an
+        // inlined method.
+        assert!(
+            parked_within(&vm, Duration::from_millis(500)).is_some(),
+            "the loop parked"
+        );
+        vm.resume();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    vm.stop();
+    assert!(
+        vm.wait_finished(Some(Duration::from_millis(500))),
+        "the loop stopped"
+    );
+    inlined_some(&vm.jit_stats());
+}
+
+#[test]
+fn a_recursion_overflows_at_an_inlined_call_as_interpreted() {
+    let Some(classes) = compiled("inline overflow") else {
+        return;
+    };
+    let mut runs = Vec::new();
+    for jit in MODES {
+        let vm = plain(classes, jit);
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            run.push(call(&vm, "inlineOverflow", "()I", vec![]));
+        }
+        let thrown = call(&vm, "inlineRecurse", "(I)I", vec![Value::Int(0)]).unwrap_err();
+        inlined_some(&vm.jit_stats());
+        runs.push((jit.mode, run, thrown));
+    }
+    let (_, want, trace) = &runs[0];
+    assert!(matches!(want[0], Ok(Value::Int(d)) if d > 4000), "{want:?}");
+    assert_eq!(trace[0], "java.lang.StackOverflowError");
+    // A throwable keeps 256 frames, all of them `inlineRecurse`, whose
+    // call of the inlined method overflowed.
+    assert_eq!(trace.len(), 257, "{trace:?}");
+    for (mode, run, thrown) in &runs {
+        assert_eq!(run, want, "{mode:?}");
+        assert_eq!(thrown, trace, "{mode:?}");
+    }
+}
+
+#[test]
+fn the_collections_at_inlined_constructors_free_and_keep_what_the_interpreters_do() {
+    let Some(classes) = compiled("inline cells") else {
+        return;
+    };
+    let mut runs = Vec::new();
+    for jit in MODES {
+        let (vm, _) = machine(classes, jit, 256 << 10, VmLimits::default());
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            let got = call(&vm, "inlineCells", "(I)I", vec![Value::Int(200_000)]);
+            run.push((got, counted(vm.heap_stats())));
+        }
+        inlined_some(&vm.jit_stats());
+        runs.push((jit.mode, run));
+    }
+    let (_, want) = &runs[0];
+    // The values 0 to 7 a quarter million times over, and the last cell's.
+    assert_eq!(want[0].0, Ok(Value::Int(200_000 / 8 * 28 + 7)));
+    // 6 MB made on a heap of 256 KiB.
+    assert!(want[0].1[2] >= 10, "{:?}", want[0]);
+    for (mode, run) in &runs {
+        assert_eq!(run, want, "{mode:?}");
     }
 }
 
