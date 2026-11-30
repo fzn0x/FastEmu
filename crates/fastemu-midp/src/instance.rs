@@ -60,7 +60,7 @@ use std::time::Duration;
 
 use fastemu_audio::Group;
 use fastemu_core::{Frame, InputEvent, Instance, InstanceId, InstanceStatus, LogLevel, LogLine};
-use fastemu_jvm::{Activity, Ctx, HeapStats, JResult, Vm, WeakVm};
+use fastemu_jvm::{Activity, Ctx, HeapStats, JResult, JitStats, Vm, WeakVm};
 
 use crate::host::{Control, ControlQueue, HostLink};
 use crate::lcdui;
@@ -514,6 +514,14 @@ impl MidpInstance {
     /// caller's thread frees it. The apps do not call it.
     pub fn heap_stats(&self) -> Option<HeapStats> {
         self.vm.upgrade().map(|vm| vm.heap_stats())
+    }
+
+    /// What the instance's compiler has done so far, or `None` once the
+    /// machine is freed. It takes no lock, and holds the machine while it
+    /// reads, as [`MidpInstance::heap_stats`] does. The apps do not call
+    /// it.
+    pub fn jit_stats(&self) -> Option<JitStats> {
+        self.vm.upgrade().map(|vm| vm.jit_stats())
     }
 
     /// Whether the game's machine is freed: its heap, its classes, its JAR
