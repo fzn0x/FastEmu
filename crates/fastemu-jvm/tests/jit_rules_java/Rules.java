@@ -238,6 +238,26 @@ public class Rules {
         }
         return collectDown(d - 1);
     }
+
+    // Plain objects, one in a hundred kept. The allocation that passes
+    // the heap's threshold asks for a collection, and the interpreter runs
+    // it at the call of the empty `Object.<init>` right after, while the
+    // object of the pass before is still in `last` and the new one on the
+    // stack.
+    static int emptyCalls(int n) {
+        Object[] keep = new Object[n / 100 + 1];
+        Object last = null;
+        int kept = 0;
+        for (int i = 0; i < n; i++) {
+            Object o = new Object();
+            if (i % 100 == 0) {
+                keep[i / 100] = o;
+                kept++;
+            }
+            last = o;
+        }
+        return kept + (last == null ? 0 : 1);
+    }
 }
 
 class Boom {

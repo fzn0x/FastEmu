@@ -48,10 +48,10 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use super::enter::{
     self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC,
-    ENV_FRAMES, ENV_FRAMES_CAP, ENV_FRAMES_LEN, ENV_MAX_FRAMES, ENV_SLOTS, ENV_SLOTS_LEN,
-    ENV_STACK_LIMIT, ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED, FRAME_BP,
-    FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL, RECORD_ENTRY,
-    RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
+    ENV_FRAMES, ENV_FRAMES_CAP, ENV_FRAMES_LEN, ENV_GC_FLAG, ENV_MAX_FRAMES, ENV_SLOTS,
+    ENV_SLOTS_LEN, ENV_STACK_LIMIT, ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED,
+    FRAME_BP, FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL,
+    RECORD_ENTRY, RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
 };
 use crate::class::{InitState, Method, MethodArena, MethodBody, MethodId, RtPool};
 use crate::classfile::Constant;
@@ -1413,31 +1413,40 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// A call of `method`, an empty method such as `Object.<init>`, at
     /// `at`, with `args` slots of arguments, `this` among them when
     /// `receiver`. It does nothing, so the call is only counted in the
-    /// budget, with the safepoint at 0, as the interpreter counts it; a
-    /// `null` receiver goes to the `call` helper, which throws.
+    /// budget, with the safepoint at 0, as the interpreter counts it. Two
+    /// cases go to the `call` helper, which runs the call as the
+    /// interpreter does: a `null` receiver, which it throws for, and a
+    /// heap that asked for a collection, which the interpreter's check
+    /// after an empty method runs at once.
     fn call_empty(&mut self, method: MethodId, at: u32, args: usize, receiver: bool) {
         let len = self.stack.len();
         let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
         if receiver {
             let this = self.peek(len - args, K::Ref);
-            let null = self.b.create_block();
             let on = self.b.create_block();
-            self.b.set_cold_block(null);
-            self.b.ins().brif(this, on, &[], null, &[]);
-            self.b.switch_to_block(null);
-            self.spill();
-            self.store_budget();
-            let id = self.int(method.to_raw() as i32);
-            let cell = self.int(NO_CELL as i32);
-            let back = self.b.create_block();
-            self.call_through(at, len, id, cell, back);
-            self.b.switch_to_block(back);
-            self.reload_after_call();
-            self.b.ins().jump(join, &[]);
+            self.b.ins().brif(this, on, &[], slow, &[]);
             self.b.switch_to_block(on);
         }
+        let flag = self.env_word(ENV_GC_FLAG);
+        let asked = self.b.ins().uload8(types::I32, self.flags, flag, 0);
+        let count = self.b.create_block();
+        self.b.ins().brif(asked, slow, &[], count, &[]);
+        self.b.switch_to_block(count);
         let back = self.count_call(at, len);
         self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(back);
+        self.reload_after_call();
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow);
+        self.spill();
+        self.store_budget();
+        let id = self.int(method.to_raw() as i32);
+        let cell = self.int(NO_CELL as i32);
+        let back = self.b.create_block();
+        self.call_through(at, len, id, cell, back);
         self.b.switch_to_block(back);
         self.reload_after_call();
         self.b.ins().jump(join, &[]);

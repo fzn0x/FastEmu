@@ -1451,9 +1451,11 @@ other receiver is selected as in the interpreter and kept, in the first
 cell while it is empty and else in the second, so a site that sees two
 classes, as the `update` call of `cpu.actors` does, keeps both. A call
 of an empty method, `Object.<init>` above all, checks its receiver and
-counts in the budget, and does nothing else. A native that compiled
-code calls runs from the helper at once, with the same arguments, frame
-and result as from the interpreter's call. So a call of a library
+counts in the budget, and does nothing else, unless the heap has asked
+for a collection: then it goes through the helper, whose check after
+the call collects there, as the interpreter's does. A native that
+compiled code calls runs from the helper at once, with the same
+arguments, frame and result as from the interpreter's call. So a call of a library
 method costs less from compiled code than from the interpreter.
 `JitStats::direct_calls` counts the call sites that went direct.
 

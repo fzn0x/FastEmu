@@ -297,6 +297,34 @@ fn a_collection_two_direct_calls_down_keeps_the_callers_objects() {
 }
 
 #[test]
+fn a_collection_the_heap_asks_for_runs_at_an_empty_call_as_interpreted() {
+    let Some(classes) = compiled("empty calls") else {
+        return;
+    };
+    let mut runs = Vec::new();
+    for jit in MODES {
+        let (vm, _) = machine(classes, jit, 256 << 10, VmLimits::default());
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            let got = call(&vm, "emptyCalls", "(I)I", vec![Value::Int(200_000)]);
+            // The bytes, objects, collections and freed objects the heap
+            // counts: the collections ran where the interpreter's did, and
+            // freed and kept the same objects.
+            let h = vm.heap_stats();
+            let counts = (h.used_bytes, h.live_objects, h.collections, h.freed_objects);
+            run.push((got, counts));
+        }
+        runs.push((jit.mode, run));
+    }
+    let (_, want) = &runs[0];
+    assert_eq!(want[0].0, Ok(Value::Int(2001)));
+    assert!(want[0].1.2 >= 3, "{:?}", want[0]);
+    for (mode, run) in &runs {
+        assert_eq!(run, want, "{mode:?}");
+    }
+}
+
+#[test]
 fn a_compiled_recursion_overflows_at_the_frame_limit_with_the_same_trace() {
     let Some(classes) = compiled("overflow") else {
         return;

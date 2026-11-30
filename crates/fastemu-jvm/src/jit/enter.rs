@@ -92,6 +92,9 @@ pub(crate) struct JitEnv {
     /// through the helpers, which run the callee in the interpreter: the
     /// rule of [`super::has_room`].
     stack_limit: usize,
+    /// The address of the heap's flag that asks for a collection, a byte
+    /// that only a thread holding the VM lock changes.
+    gc_flag: usize,
     /// The `Ctx` of the thread, for the helpers.
     ctx: usize,
     panic: Option<Box<dyn Any + Send>>,
@@ -112,6 +115,7 @@ pub(crate) const ENV_FRAMES_CAP: i32 = offset_of!(JitEnv, frames_cap) as i32;
 pub(crate) const ENV_MAX_FRAMES: i32 = offset_of!(JitEnv, max_frames) as i32;
 pub(crate) const ENV_SLOTS_LEN: i32 = offset_of!(JitEnv, slots_len) as i32;
 pub(crate) const ENV_STACK_LIMIT: i32 = offset_of!(JitEnv, stack_limit) as i32;
+pub(crate) const ENV_GC_FLAG: i32 = offset_of!(JitEnv, gc_flag) as i32;
 
 /// Where compiled code writes the fields of a [`Frame`], and its size.
 pub(crate) const FRAME_BYTES: i64 = size_of::<Frame>() as i64;
@@ -144,6 +148,7 @@ impl JitEnv {
         let (views, views_len) = ctx.state.heap.views_table();
         self.views = views;
         self.views_len = views_len;
+        self.gc_flag = ctx.state.heap.gc_flag();
         let statics = &mut ctx.state.classes.statics;
         self.statics = statics.as_mut_ptr().expose_provenance();
         // Classes count 512 bytes each against the class limit and a
@@ -312,6 +317,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
         max_frames: ctx.shared.config.max_frames,
         slots_len: 0,
         stack_limit: ctx.stack_floor.saturating_add(super::STACK_ROOM),
+        gc_flag: 0,
         ctx: 0,
         panic: None,
     };
