@@ -31,6 +31,15 @@ impl Monitor {
     }
 }
 
+impl crate::vm::VmState {
+    /// [`Ctx::may_skip_monitor`] for thread `tid`, which a native's leaf
+    /// asks without a context.
+    #[inline]
+    pub(crate) fn may_skip_monitor(&self, tid: ThreadId, obj: ObjRef) -> bool {
+        self.monitors.get(&obj).is_none_or(|m| m.owner == Some(tid))
+    }
+}
+
 impl Ctx<'_> {
     /// Enters the monitor of `obj`, waiting while another thread owns it.
     pub fn monitor_enter(&mut self, obj: ObjRef) -> JResult<()> {
@@ -216,10 +225,7 @@ impl Ctx<'_> {
     /// usual, which blocks until it is free.
     #[inline]
     pub(crate) fn may_skip_monitor(&self, obj: ObjRef) -> bool {
-        self.state
-            .monitors
-            .get(&obj)
-            .is_none_or(|m| m.owner == Some(self.tid))
+        self.state.may_skip_monitor(self.tid, obj)
     }
 
     /// Runs `f` holding the monitor of `obj`, as a `synchronized` method

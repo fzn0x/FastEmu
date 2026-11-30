@@ -1319,6 +1319,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.call_empty(method, at, args, receiver);
             return;
         }
+        if matches!(m.body, MethodBody::Native(_, Some(_))) {
+            self.call_leaf(method, at, args, receiver);
+            return;
+        }
         self.spill();
         self.store_budget();
         let len = self.stack.len();
@@ -1570,6 +1574,43 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.reload_after_call();
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
+    }
+
+    /// A call of `method`, a native with a leaf, at `at`, with `args`
+    /// slots of arguments, `this` among them when `receiver`: through the
+    /// `call_leaf` helper, which runs the leaf without a native frame and
+    /// the native's body only when the leaf does not answer. A `null`
+    /// receiver goes to the `call` helper, which throws as the interpreter
+    /// does.
+    fn call_leaf(&mut self, method: MethodId, at: u32, args: usize, receiver: bool) {
+        self.spill();
+        self.store_budget();
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let id = self.int(method.to_raw() as i32);
+        if receiver {
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            let null = self.b.create_block();
+            self.b.set_cold_block(null);
+            self.b.ins().brif(this, on, &[], null, &[]);
+            self.b.switch_to_block(null);
+            let cell = self.int(NO_CELL as i32);
+            self.call_through(at, len, id, cell, join);
+            self.b.switch_to_block(on);
+        }
+        let sig = self.known_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call_leaf as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let call = self.b.ins().call_indirect(sig, f, &[self.env, pc, top, id]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
+        self.b.switch_to_block(join);
+        self.reload_after_call();
     }
 
     /// Counts the call at `at` in the budget, with `len` slots of stack:

@@ -25,6 +25,55 @@ use crate::value::Value;
 /// ([`Value::Void`] for `void` methods) or the exception to throw.
 pub type NativeFn = Arc<dyn Fn(&mut Ctx<'_>, &[Value]) -> JResult<Value> + Send + Sync>;
 
+/// The leaf of a library native: the common case of its work, which runs
+/// without the native's frame (see [`NativeClass::leaf`]).
+///
+/// It gets the arguments as [`NativeFn`] does and answers the result, or
+/// `None` when it cannot: then the native runs, with its frame, and
+/// throws, calls Java or waits as it must. A leaf decides before it
+/// changes anything, so the native finds everything as the leaf found it.
+/// Through [`Leaf`] it reaches the machine's state alone: not the
+/// thread's frames, nothing that waits or calls Java, and no way to
+/// throw.
+pub(crate) type LeafFn = fn(&mut Leaf<'_>, &[Value]) -> Option<Value>;
+
+/// What a native's leaf works with: the machine's state, and the thread
+/// that calls it, for the monitors it may skip.
+pub(crate) struct Leaf<'a> {
+    pub(crate) state: &'a mut crate::vm::VmState,
+    pub(crate) tid: crate::thread::ThreadId,
+}
+
+impl Leaf<'_> {
+    /// Runs `leaf` with `args` for the thread of `ctx`: a native's body
+    /// that shares its leaf's work.
+    #[inline]
+    pub(crate) fn run(ctx: &mut Ctx<'_>, leaf: LeafFn, args: &[Value]) -> Option<Value> {
+        leaf(
+            &mut Leaf {
+                state: &mut ctx.state,
+                tid: ctx.tid,
+            },
+            args,
+        )
+    }
+
+    /// Whether a synchronized body may run on `obj` without its monitor,
+    /// as [`Ctx::may_skip_monitor`] decides for this thread.
+    #[inline]
+    pub(crate) fn may_skip_monitor(&self, obj: crate::value::ObjRef) -> bool {
+        self.state.may_skip_monitor(self.tid, obj)
+    }
+
+    /// Whether the heap lets a native make an object of `bytes` now, as
+    /// [`Ctx::check_alloc`] decides: a leaf makes nothing the heap would
+    /// refuse, and answers `None` for the native to throw.
+    #[inline]
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        !self.state.heap.refuses(bytes)
+    }
+}
+
 /// A field of a [`NativeClass`], as [`NativeClass::fields`] describes it.
 pub struct NativeField {
     pub(crate) name: String,
@@ -83,6 +132,9 @@ pub struct NativeMethod {
     /// The method is `synchronized`, but its body holds the monitor
     /// itself (see [`NativeClass::locking_method`]).
     pub(crate) locks_itself: bool,
+    /// The common case of the body's work, which runs without a frame
+    /// (see [`NativeClass::leaf`]).
+    pub(crate) leaf: Option<LeafFn>,
 }
 
 impl NativeMethod {
@@ -312,6 +364,7 @@ impl NativeClass {
             body: Some(Arc::new(f)),
             empty: false,
             locks_itself: false,
+            leaf: None,
         });
         self
     }
@@ -335,7 +388,41 @@ impl NativeClass {
             body: Some(Arc::new(f)),
             empty: false,
             locks_itself: true,
+            leaf: None,
         });
+        self
+    }
+
+    /// Gives the method added last a leaf: `leaf` runs first, without a
+    /// native frame, from the interpreter and from compiled code alike,
+    /// and the method's body runs only when the leaf answers `None`. For
+    /// the library's hottest natives, whose usual case is a field read, a
+    /// comparison or a copy.
+    ///
+    /// The leaf must give the body's result for every call it answers.
+    /// It runs without the monitor the machine takes around a
+    /// synchronized method, so that method may not have one; a body that
+    /// takes its monitor itself ([`NativeClass::locking_method`]) may, and
+    /// its leaf answers only when [`Leaf::may_skip_monitor`] says so.
+    ///
+    /// # Panics
+    ///
+    /// When the class has no method yet, or the last one has no body or
+    /// is synchronized by the machine.
+    #[must_use]
+    pub(crate) fn leaf(mut self, leaf: LeafFn) -> Self {
+        let m = self.methods.last_mut().expect("a method to give the leaf");
+        assert!(
+            m.body.is_some() && !m.empty,
+            "{}: a leaf needs a body",
+            m.name
+        );
+        assert!(
+            m.locks_itself || m.access & access::SYNCHRONIZED == 0,
+            "{}: a leaf skips the monitor the machine would take",
+            m.name
+        );
+        m.leaf = Some(leaf);
         self
     }
 
@@ -351,6 +438,7 @@ impl NativeClass {
             body: Some(Arc::new(|_, _| Ok(Value::Void))),
             empty: true,
             locks_itself: false,
+            leaf: None,
         });
         self
     }
@@ -373,6 +461,7 @@ impl NativeClass {
             body: None,
             empty: false,
             locks_itself: false,
+            leaf: None,
         });
         self
     }
