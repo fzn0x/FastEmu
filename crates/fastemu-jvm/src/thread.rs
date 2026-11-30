@@ -34,7 +34,10 @@ pub(crate) fn stack_here() -> usize {
 /// first local.
 const STACK_GUARD: usize = 64 * 1024;
 
-/// One activation on a thread's stack.
+/// One activation on a thread's stack. Its layout is C's, since compiled
+/// code pushes and pops frames itself for the calls it makes directly
+/// (`jit/enter.rs`), at the offsets `jit/layout.rs` checks.
+#[repr(C)]
 pub(crate) struct Frame {
     pub(crate) method: MethodId,
     /// For bytecode: the instruction to run next, so `pc - 1` is the one
