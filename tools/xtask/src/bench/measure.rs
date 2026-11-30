@@ -390,7 +390,7 @@ impl<'a> Bench<'a> {
         if self.options.interpreted {
             facts.push((
                 "FastEmu, interpreted".into(),
-                "the kernels again with compiling off, FASTEMU_JIT=0".into(),
+                "the kernels and each game again with compiling off, FASTEMU_JIT=0".into(),
             ));
         }
         facts.push((
@@ -966,6 +966,39 @@ pub fn fps(frames: &[(u64, u64)], window: (u64, u64)) -> Option<f64> {
         .then(|| last.1.saturating_sub(first.1) as f64 * 1000.0 / (last.0 - first.0) as f64)
 }
 
+/// The sides that measure `work`, in order, and the one of FastEmu and
+/// MicroEmulator that goes first: FastEmu when `turn`, the run plus the
+/// work's place, is odd. With `--interpreted`, FastEmu with compiling off
+/// follows FastEmu in the kernels and in each game.
+fn sides(options: &Options, work: &Work, turn: usize) -> (Vec<Side>, Side) {
+    let fastemu_first = turn % 2 == 1;
+    let mut sides = if fastemu_first {
+        vec![Side::FastEmu]
+    } else {
+        Vec::new()
+    };
+    if !options.fastemu_only {
+        sides.push(Side::MicroEmu);
+    }
+    if !fastemu_first {
+        sides.push(Side::FastEmu);
+    }
+    if options.interpreted && matches!(work, Work::Kernels | Work::Game(_)) {
+        let at = sides.iter().position(|&s| s == Side::FastEmu).unwrap_or(0);
+        sides.insert(at + 1, Side::FastEmuInterpreted);
+    }
+    let first_side = sides[0];
+    if !options.fastemu_only {
+        if matches!(work, Work::Scene | Work::Eight) {
+            sides.push(Side::MicroEmuSmallHeap);
+        }
+        if options.me_max_fps.is_some() && matches!(work, Work::Game(_) | Work::Eight) {
+            sides.push(Side::MicroEmuCapped);
+        }
+    }
+    (sides, first_side)
+}
+
 /// Runs every measurement and returns what they found.
 pub fn run(options: &Options, built: &Built, root: &Path) -> Result<Report, String> {
     if options.windows {
@@ -1003,11 +1036,6 @@ pub fn run(options: &Options, built: &Built, root: &Path) -> Result<Report, Stri
         return Ok(report);
     }
     bench.warm_up();
-    let me: Vec<Side> = if options.fastemu_only {
-        Vec::new()
-    } else {
-        vec![Side::MicroEmu]
-    };
     for run in 1..=options.runs {
         let mut works = vec![Work::Kernels, Work::Scene];
         works.extend(bench.games.iter().map(|(g, _)| Work::Game(g.slug.clone())));
@@ -1015,29 +1043,7 @@ pub fn run(options: &Options, built: &Built, root: &Path) -> Result<Report, Stri
             works.push(Work::Eight);
         }
         for (i, work) in works.iter().enumerate() {
-            let fastemu_first = (run + i) % 2 == 1;
-            let mut sides = if fastemu_first {
-                vec![Side::FastEmu]
-            } else {
-                Vec::new()
-            };
-            sides.extend(me.iter().copied());
-            if !fastemu_first {
-                sides.push(Side::FastEmu);
-            }
-            if options.interpreted && *work == Work::Kernels {
-                let at = sides.iter().position(|&s| s == Side::FastEmu).unwrap_or(0);
-                sides.insert(at + 1, Side::FastEmuInterpreted);
-            }
-            let first_side = sides[0];
-            if !options.fastemu_only {
-                if matches!(work, Work::Scene | Work::Eight) {
-                    sides.push(Side::MicroEmuSmallHeap);
-                }
-                if options.me_max_fps.is_some() && matches!(work, Work::Game(_) | Work::Eight) {
-                    sides.push(Side::MicroEmuCapped);
-                }
-            }
+            let (sides, first_side) = sides(options, work, run + i);
             for side in sides {
                 let plan = bench.plan(work, side, run, first_side);
                 let m = bench.measure(plan);
@@ -1116,6 +1122,31 @@ mod tests {
         assert_eq!(fps(&frames, (10_000, 40_000)), Some(30.0));
         assert_eq!(fps(&frames, (41_000, 42_000)), None);
         assert_eq!(fps(&[(10_000, 5)], (0, 50_000)), None);
+    }
+
+    #[test]
+    fn interpreted_runs_follow_fastemu_in_the_kernels_and_each_game() {
+        let parse = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            Options::parse(&args, PathBuf::new()).unwrap()
+        };
+        let game = Work::Game("stick".into());
+        let (fe, fi, me) = (Side::FastEmu, Side::FastEmuInterpreted, Side::MicroEmu);
+        let both = parse("--microemu me --interpreted");
+        assert_eq!(sides(&both, &Work::Kernels, 1), (vec![fe, fi, me], fe));
+        assert_eq!(sides(&both, &game, 2), (vec![me, fe, fi], me));
+        assert_eq!(sides(&both, &game, 3), (vec![fe, fi, me], fe));
+        // The scene and every game at once run compiled only.
+        let small = Side::MicroEmuSmallHeap;
+        assert_eq!(sides(&both, &Work::Scene, 1), (vec![fe, me, small], fe));
+        assert_eq!(sides(&both, &Work::Eight, 2), (vec![me, fe, small], me));
+        let alone = parse("--fastemu-only --interpreted");
+        assert_eq!(sides(&alone, &game, 2), (vec![fe, fi], fe));
+        assert_eq!(sides(&alone, &Work::Eight, 1), (vec![fe], fe));
+        // Without --interpreted, FastEmu runs compiled only.
+        let plain = parse("--microemu me");
+        assert_eq!(sides(&plain, &Work::Kernels, 1), (vec![fe, me], fe));
+        assert_eq!(sides(&plain, &game, 2), (vec![me, fe], me));
     }
 
     #[test]
