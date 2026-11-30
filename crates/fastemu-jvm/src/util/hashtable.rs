@@ -542,4 +542,42 @@ mod tests {
         assert_eq!(more, Value::from(false));
         assert_eq!(next, "java.util.NoSuchElementException: Vector Enumeration");
     }
+
+    /// The table counts the keys with an `equals` of their own as they
+    /// come and go, so lookups know when they may call one.
+    #[test]
+    fn keys_with_their_own_equals_are_counted() {
+        let source = std::sync::Arc::new(MemorySource::new());
+        let vm = Vm::new(VmConfig::default(), source, Vec::new());
+        let counts = vm.attach("test", |ctx| {
+            let ht = ctx.construct(super::HASHTABLE, "()V", &[]).unwrap();
+            let put = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+            let remove = "(Ljava/lang/Object;)Ljava/lang/Object;";
+            // A Date has an equals of its own; a String's and an
+            // Object's run in Rust.
+            let date = ctx.construct("java/util/Date", "()V", &[]).unwrap();
+            let text = ctx.new_string("key").unwrap();
+            let object = ctx.construct("java/lang/Object", "()V", &[]).unwrap();
+            let own =
+                |ctx: &mut crate::Ctx<'_>| ctx.payload::<super::Table>(ht).unwrap().own_equals;
+            let mut counts = Vec::new();
+            for key in [date, text, object, date] {
+                ctx.call_virtual(ht, "put", put, &[key.into(), text.into()])
+                    .unwrap();
+                counts.push(own(ctx));
+            }
+            for key in [text, date, date] {
+                ctx.call_virtual(ht, "remove", remove, &[key.into()])
+                    .unwrap();
+                counts.push(own(ctx));
+            }
+            ctx.call_virtual(ht, "put", put, &[date.into(), text.into()])
+                .unwrap();
+            counts.push(own(ctx));
+            ctx.call_virtual(ht, "clear", "()V", &[]).unwrap();
+            counts.push(own(ctx));
+            counts
+        });
+        assert_eq!(counts, [1, 1, 1, 1, 1, 0, 0, 1, 0]);
+    }
 }

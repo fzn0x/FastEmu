@@ -1,5 +1,62 @@
 // String, StringBuffer and StringBuilder methods, encodings and interning.
 public class Strings {
+    // Every append, with the values at the ends of each type's range, null
+    // arguments and a buffer appended to itself.
+    static void appends() {
+        StringBuffer sb = new StringBuffer();
+        String nullString = null;
+        Object nullObject = null;
+        StringBuffer nullBuffer = null;
+        CharSequence nullSequence = null;
+        sb.append(nullString).append('|').append(nullObject).append('|').append(nullBuffer).append('|')
+            .append(nullSequence).append('|');
+        sb.append(Integer.MIN_VALUE).append(' ').append(Integer.MAX_VALUE).append(' ').append(0).append(' ').append(-7);
+        sb.append(' ').append(Long.MIN_VALUE).append(' ').append(Long.MAX_VALUE).append(' ').append(-1L).append(' ').append(0L);
+        sb.append(' ').append(true).append(false).append(' ').append('x');
+        sb.append(' ').append(1.5f).append(' ').append(-0.0).append(' ').append(Float.NaN).append(' ')
+            .append(Double.NEGATIVE_INFINITY);
+        char[] chars = {'a', 'b', 'c', 'd'};
+        sb.append(' ').append(chars).append(chars, 1, 2).append(chars, 4, 0).append(' ').append((Object) "object");
+        sb.append(' ').append(new StringBuffer("buffer")).append((Object) new StringBuffer("as object"));
+        sb.append(' ').append((CharSequence) "seq").append((CharSequence) new StringBuffer("sb"), 0, 1)
+            .append("text", 1, 3);
+        Object custom = new Object() {
+            public String toString() {
+                return "custom";
+            }
+        };
+        sb.append(' ').append(custom).append((CharSequence) new StringBuilder("builder"));
+        System.out.println(sb + " " + sb.length() + " " + sb.capacity());
+
+        StringBuffer self = new StringBuffer("abcdefghij");
+        self.append(self);
+        System.out.print(self.length() + " " + self.capacity());
+        self.append((Object) self);
+        System.out.print(" " + self.length() + " " + self.capacity());
+        self.append((CharSequence) self);
+        System.out.println(" " + self.length() + " " + self.capacity() + " " + self.substring(30, 50));
+        StringBuilder builder = new StringBuilder();
+        builder.append("x").append(12).append(builder).append(new StringBuilder("y")).append((Object) builder);
+        System.out.println(builder + " " + builder.length());
+
+        StringBuffer fromString = new StringBuffer("start");
+        System.out.println(fromString.capacity() + " " + fromString.append("!") + " " + fromString.indexOf("art") + " "
+            + fromString.indexOf("t", 3) + " " + fromString.lastIndexOf("t"));
+        String[] names = {"append((char[]) null)", "new StringBuffer((String) null)", "insert(0, (char[]) null)"};
+        for (int i = 0; i < names.length; i++) {
+            try {
+                switch (i) {
+                    case 0: new StringBuffer().append((char[]) null); break;
+                    case 1: new StringBuffer((String) null); break;
+                    default: new StringBuffer().insert(0, (char[]) null); break;
+                }
+                System.out.println(names[i] + ": no exception");
+            } catch (RuntimeException e) {
+                System.out.println(names[i] + ": " + e.getClass().getName());
+            }
+        }
+    }
+
     static String codes(String s) {
         StringBuffer sb = new StringBuffer();
         for (int i = 0; i < s.length(); i++) {
@@ -20,6 +77,7 @@ public class Strings {
     }
 
     public static void main(String[] args) throws Exception {
+        appends();
         String s = "Hello, World";
         System.out.println(s.length() + " " + s.charAt(4) + " " + s.indexOf('o') + " " + s.indexOf('o', 5) + " " + s.lastIndexOf('o'));
         System.out.println(s.indexOf("World") + " " + s.indexOf("xyz") + " " + s.lastIndexOf("l") + " " + s.lastIndexOf("l", 5) + " " + s.indexOf("", 3));

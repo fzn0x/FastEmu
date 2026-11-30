@@ -204,9 +204,110 @@ public class Hashtables {
         System.out.println("fixed " + f.rehashes + " " + f.size() + " " + f.get(new Integer(13)) + " " + f);
     }
 
-    public static void main(String[] args) {
+    // A key that shares a bucket with "a" and counts the times the table
+    // calls its equals.
+    static class Twin {
+        static int compared;
+
+        public int hashCode() {
+            return "a".hashCode();
+        }
+
+        public boolean equals(Object o) {
+            compared++;
+            return o == this;
+        }
+
+        public String toString() {
+            return "twin";
+        }
+    }
+
+    // String keys in a table that also holds a key with its own equals,
+    // which each lookup in its bucket calls, until it is removed.
+    static void ownEquals() {
+        Hashtable h = new Hashtable();
+        h.put("a", "string");
+        Twin twin = new Twin();
+        Twin.compared = 0;
+        h.put(twin, "twin");
+        System.out.print(h.get("a") + " " + h.containsKey("a") + " " + h.put("a", "again") + " " + Twin.compared);
+        System.out.print(" " + h.remove(twin) + " " + Twin.compared);
+        Twin.compared = 0;
+        System.out.println(" " + h.get("a") + " " + h.get(twin) + " " + Twin.compared + " " + h.size() + " " + h);
+        h.put(twin, "back");
+        h.clear();
+        Twin.compared = 0;
+        h.put("a", "cleared");
+        System.out.println(h.get("a") + " " + Twin.compared + " " + h);
+    }
+
+    // A game's table that logs the calls of its own put and get.
+    static class Logged extends Hashtable {
+        final StringBuffer log = new StringBuffer();
+
+        public synchronized Object put(Object k, Object v) {
+            log.append("put ").append(k).append(' ');
+            return super.put(k, v);
+        }
+
+        public synchronized Object get(Object k) {
+            log.append("get ").append(k).append(' ');
+            return super.get(k);
+        }
+    }
+
+    static void logged() {
+        Logged t = new Logged();
+        t.put("x", "1");
+        t.put("y", new Integer(2));
+        Object old = t.put("x", "3");
+        System.out.println(old + " " + t.get("x") + " " + t.get("z") + " " + t.size() + " " + t.containsKey("y") + " "
+            + t.log.toString().trim());
+    }
+
+    static volatile boolean held;
+
+    // A table whose monitor another thread holds: this thread's get waits
+    // until that thread lets go, and sees its put.
+    static void lockedByAnotherThread() throws InterruptedException {
+        final Hashtable h = new Hashtable();
+        final Object signal = new Object();
+        h.put("k", "before");
+        held = false;
+        Thread holder = new Thread() {
+            public void run() {
+                synchronized (h) {
+                    synchronized (signal) {
+                        held = true;
+                        signal.notifyAll();
+                    }
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
+                        // The test does not interrupt it.
+                    }
+                    h.put("k", "holder");
+                    h.put(new Integer(1), "one");
+                }
+            }
+        };
+        holder.start();
+        synchronized (signal) {
+            while (!held) {
+                signal.wait();
+            }
+        }
+        System.out.println("held: " + h.get("k") + " " + h.size() + " " + h.get(new Integer(1)));
+        holder.join();
+    }
+
+    public static void main(String[] args) throws InterruptedException {
         tables();
         tableErrors();
         rehashes();
+        ownEquals();
+        logged();
+        lockedByAnotherThread();
     }
 }

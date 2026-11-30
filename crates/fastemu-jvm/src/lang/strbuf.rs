@@ -709,4 +709,47 @@ mod tests {
             assert!(t.starts_with("java.lang.OutOfMemoryError"), "{t}");
         }
     }
+
+    /// An append whose text would grow the buffer past what the heap
+    /// allows throws `OutOfMemoryError` before the text grows, for a
+    /// `String`, a `char[]`, the buffer itself and a number alike.
+    #[test]
+    fn an_append_past_the_heap_throws_before_the_text_grows() {
+        let me = "Ljava/lang/StringBuffer;";
+        for desc in ["Ljava/lang/String;", "[C", me, "I"] {
+            let config = crate::VmConfig {
+                heap_bytes: 1 << 20,
+                ..crate::VmConfig::default()
+            };
+            let source = std::sync::Arc::new(crate::MemorySource::new());
+            let vm = crate::Vm::new(config, source, Vec::new());
+            let (outcome, len) = vm.attach("test", |ctx| {
+                // 300000 characters take 600 KB: a buffer of them fits in
+                // a 1 MiB heap, one grown to twice that does not.
+                let n = 300_000;
+                let text = ctx.new_string_utf16(vec![u16::from(b'a'); n]).unwrap();
+                let sb = ctx.construct("java/lang/StringBuffer", "()V", &[]).unwrap();
+                let append = format!("(Ljava/lang/String;){me}");
+                ctx.call_virtual(sb, "append", &append, &[text.into()])
+                    .unwrap();
+                let arg = match desc {
+                    "Ljava/lang/String;" => text.into(),
+                    "[C" => ctx.new_array(crate::ArrayType::Char, 1).unwrap().into(),
+                    "I" => Value::Int(i32::MIN),
+                    _ => sb.into(),
+                };
+                let append = format!("({desc}){me}");
+                let outcome = match ctx.call_virtual(sb, "append", &append, &[arg]) {
+                    Err(Throw::Exception(e)) => ctx.describe_exception(e),
+                    other => format!("{append} returned {other:?}"),
+                };
+                (outcome, ctx.call_virtual(sb, "length", "()I", &[]).unwrap())
+            });
+            assert!(
+                outcome.starts_with("java.lang.OutOfMemoryError"),
+                "{desc}: {outcome}"
+            );
+            assert_eq!(len, Value::Int(300_000), "{desc}");
+        }
+    }
 }
