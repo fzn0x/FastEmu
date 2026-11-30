@@ -1658,7 +1658,12 @@ ns each, against 23, and `cpu.actors`' million calls of `update`, whose
 two classes of receivers alternate at one site, and half a million of
 `super.update` take 10 ns each with their field work, against 43. Both
 are still well behind HotSpot, which inlines small methods into their
-callers; inlining comes next.
+callers. FastEmu's inlining does not reach them: `fib` calls itself,
+and `update` is 79 bytes of bytecode, past the 35 that inline. In a
+build that inlined up to 100 bytes, never kept, `update` and
+`super.update` ran inside the loop and `cpu.actors` took 10.5 ms (9.7
+to 16.2) against 21.7 (17.4 to 27.3), three runs each alternating on a
+machine that other work loaded heavily.
 
 The kernels that gain least spend their time in code that is the same
 Rust code compiled or not. `cpu.string` and `cpu.collections` call
@@ -1671,10 +1676,17 @@ allocation helpers (#130), against a build of v0.2.0, three runs each
 alternating, pinned to one logical processor, `mem.small` takes 129 to
 135 ms a repetition, the median of two sets, against 148 to 154, 13
 percent less, and `mem.arrays` 26.4 to 28.6 against 27.3 to 31.1, 3 to 8
-percent less. `mem.small`'s constructors are direct calls now (#128),
-and their `Object.<init>` only a count, which on its own took a sixth
-off its time. What is left is the host's allocation and the sweep's
-freeing of each body. Calling natives without a frame is for after this.
+percent less. `mem.small`'s constructor was a direct call (#128), and
+its `Object.<init>` only a count, which on its own took a sixth off its
+time. Now the constructor runs inside the loop, inlined: against a build
+of the direct calls, three runs each alternating, pinned to one logical
+processor, `mem.small` takes 88.1 ms a repetition (86.7 to 88.8)
+against 96.2 (90.7 to 97.5), 8 percent less, and 91.9 against 105.4 in
+builds aligned to 64 bytes on both sides, which the machine's load
+moved more. The other kernels took the same time as with direct calls
+alone, within the machine's noise. What is left is the host's
+allocation and the sweep's freeing of each body. Calling natives
+without a frame is for after this.
 
 The memory kernels move with the machine's load more than the others:
 in six runs of `mem.arrays` alone the same two builds read 36.81 ms
