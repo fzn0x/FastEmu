@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fastemu_core::{Frame, Instance, InstanceStatus, Key, default_profile};
+use fastemu_jvm::JitMode;
 use support::{Running, rgb, scratch, zip};
 
 /// The bytes the process holds now, and the most it held since a test
@@ -345,6 +346,18 @@ fn blank_png(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// The numbers after `prefix` in `line`, which starts with it.
+/// With `FASTEMU_JIT=eager`, as CI runs the tests too, the MIDlet's
+/// methods ran compiled from their first call, so the limits hold for
+/// what compiled code allocates as well. Class initializers, which run
+/// once, stay interpreted.
+fn ran_compiled(run: &Running) {
+    let jit = run.instance.jit_stats().expect("the game's machine");
+    if jit.mode == JitMode::Eager {
+        assert!(jit.compiled > 0, "{jit:?}");
+        assert_eq!(jit.failed, 0, "{jit:?}");
+    }
+}
+
 fn numbers(line: &str, prefix: &str) -> Vec<i64> {
     line[prefix.len()..]
         .split(|c: char| !c.is_ascii_digit() && c != '-')
@@ -385,6 +398,7 @@ fn images_are_refused_before_their_pixels_and_kept_ones_end_at_the_heap() {
     // And the host never held the 64 MiB of the image that was refused, nor
     // the 128 MiB that a size of 2 billion by 2 billion would saturate to.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -435,6 +449,7 @@ fn a_file_that_declares_more_pixels_than_the_heap_holds_is_refused_before_it_is_
     // Two files that declare 128 MiB were read eight times and never
     // decoded, and no GIF frame was decoded at its own size.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -460,6 +475,7 @@ fn an_image_stream_that_never_ends_ends_at_the_heap_or_at_16_mib() {
         empty, "empty IOException the stream gives no data calls 1000",
         "{log}"
     );
+    ran_compiled(&run);
     drop(run);
     // A heap of 16 MiB holds 16 MiB of them, and the stream ends where it
     // always did: 4096 reads fill 16 MiB and the next one is refused.
@@ -472,6 +488,7 @@ fn an_image_stream_that_never_ends_ends_at_the_heap_or_at_16_mib() {
     // The bytes read are held once and are 16 MiB at most; the vector they
     // grow in holds its old and its new block at a doubling.
     assert!(alone.peak_mib() < 40, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -496,6 +513,7 @@ fn a_tiled_layer_the_heap_cannot_hold_is_an_out_of_memory_error_before_its_grid(
     // Neither the 64 MiB grid that was refused nor a hundred of 360000
     // bytes were made.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -513,6 +531,7 @@ fn animated_tiles_stop_at_32767_with_an_out_of_memory_error() {
     );
     // The tiles made before the error work.
     assert!(run.has("animated tile 1 shows 1"), "{log}");
+    ran_compiled(&run);
 }
 
 #[test]
@@ -534,6 +553,7 @@ fn many_sprites_that_keep_one_big_frame_sequence_end_in_out_of_memory() {
     let count = numbers(&copies, "copies ")[0];
     assert!((1..20).contains(&count), "{log}");
     run.wait_log("done");
+    ran_compiled(&run);
 }
 
 #[test]
@@ -553,6 +573,7 @@ fn a_shown_canvas_counts_its_back_buffer_and_canvases_kept_end_in_out_of_memory(
     let count = numbers(&shown, "canvases ")[0];
     assert!((1..10).contains(&count), "{log}");
     run.wait_log("done");
+    ran_compiled(&run);
 }
 
 #[test]
@@ -577,6 +598,7 @@ fn a_game_canvas_buffer_the_heap_cannot_hold_is_refused_before_it_is_made() {
     let used = numbers(&changed, "game canvas free changed ")[0];
     assert!((0..8192).contains(&used), "{log}");
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -610,6 +632,7 @@ fn custom_items_count_their_surfaces_and_screens_not_shown_give_their_buffers_ba
         (SCREEN_BYTES..2 * SCREEN_BYTES).contains(&counted),
         "{counted}; {log}"
     );
+    ran_compiled(&run);
 }
 
 #[test]
@@ -633,6 +656,7 @@ fn siemens_bitmaps_and_tiled_layers_the_heap_cannot_hold_are_refused_before_they
         "{log}"
     );
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -652,6 +676,7 @@ fn siemens_layers_count_their_animated_tiles() {
     assert!(kept.ends_with("then OutOfMemoryError"), "{log}");
     let count = numbers(&kept, "siemens layers ")[0];
     assert!((1..12).contains(&count), "{log}");
+    ran_compiled(&run);
 }
 
 #[test]
@@ -673,6 +698,7 @@ fn siemens_sprites_count_the_frame_sequences_they_keep() {
     let count = numbers(&copies, "siemens copies ")[0];
     assert!((1..20).contains(&count), "{log}");
     run.wait_log("done");
+    ran_compiled(&run);
 }
 
 /// The colour of the focused row of a list, and a column it crosses.
@@ -714,6 +740,7 @@ fn a_screen_that_was_hidden_paints_all_of_its_content_when_it_is_shown_again() {
         same_pixels(&first, &again),
         "the menu looks different; {log}"
     );
+    ran_compiled(&run);
 }
 
 /// The line each of the eight threads of an `AtOnce` MIDlet printed once
@@ -747,6 +774,7 @@ fn threads_that_decode_images_at_once_take_turns() {
     // One decode holds the PNG's rows and the image's pixels, 8 MiB, beside
     // the heap. Eight at once held 66 MiB and more.
     assert!(alone.peak_mib() < 40, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -768,6 +796,7 @@ fn threads_that_read_image_streams_at_once_share_the_heap() {
     }
     // Eight threads held 16 MiB each beside the heap: 128 MiB.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 #[test]
@@ -790,6 +819,7 @@ fn threads_that_read_sound_streams_at_once_share_the_heap() {
     // Their bytes count on the heap, so together they hold about twice
     // the heap at most. Eight threads held 4 MiB each beside it: 32 MiB.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
 }
 
 /// A suite whose one MIDlet is `m.TimerTasks`.
@@ -863,4 +893,5 @@ fn tiny_timer_tasks_that_fill_the_heap_hold_about_fifteen_times_their_count() {
         times < 18.0,
         "{made} tasks counted {counted} bytes but the host held {held}: {times:.1} times"
     );
+    ran_compiled(&run);
 }
