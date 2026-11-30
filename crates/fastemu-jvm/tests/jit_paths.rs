@@ -243,6 +243,19 @@ fn calls_natives_synchronized_methods_and_exceptions_give_the_interpreters_resul
 }
 
 #[test]
+fn inlined_methods_and_their_exceptions_give_the_interpreters_results() {
+    if let Some((hot, eager)) = agrees("Inline") {
+        compiled_some(&hot);
+        compiled_some(&eager);
+        // Once hot, the callers compile with their callees resolved, and
+        // inline them.
+        if hot.mode != JitMode::Off {
+            assert!(hot.inlined > 0, "{hot:?}");
+        }
+    }
+}
+
+#[test]
 fn allocation_casts_throws_monitors_and_constants_give_the_interpreters_results() {
     if let Some((hot, eager)) = agrees("Objects") {
         compiled_some(&hot);
