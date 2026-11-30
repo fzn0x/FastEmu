@@ -2,13 +2,17 @@
 //!
 //! A monitor exists only while some thread owns it or waits on it. Every
 //! blocked thread waits on the VM's one wait queue, which releases the VM
-//! lock, and checks its own condition again when woken.
+//! lock, and checks its own condition again when woken. A thread that
+//! waits to enter wakes only when the monitor is given up, and one in
+//! `wait` only when a `notify` chooses it, it is interrupted or its time
+//! is up.
 
 use std::time::Instant;
 
 use crate::ctx::{Ctx, JResult};
 use crate::thread::{Doing, ThreadId};
 use crate::value::ObjRef;
+use crate::wait::Topic;
 
 #[derive(Debug, Default)]
 pub(crate) struct Monitor {
@@ -45,7 +49,7 @@ impl Ctx<'_> {
                 }
                 Some(_) => {
                     m.entering += 1;
-                    let woke = self.wait_as(None, Doing::Blocked);
+                    let woke = self.wait_on(None, Topic::Monitor(obj), Doing::Blocked);
                     if let Some(m) = self.state.monitors.get_mut(&obj) {
                         m.entering -= 1;
                     }
@@ -75,7 +79,7 @@ impl Ctx<'_> {
                 self.state.monitors.remove(&obj);
             }
             if wake {
-                self.shared.cond.notify_all();
+                self.shared.cond.notify_monitor(obj);
             }
         }
         Ok(())
@@ -116,10 +120,15 @@ impl Ctx<'_> {
             e.notified = false;
         }
         if wake_entering {
-            self.shared.cond.notify_all();
+            self.shared.cond.notify_monitor(obj);
         }
         let mut interrupted = false;
         let mut outcome = Ok(());
+        // Whether the deadline passed, as the wait tells: it reads the
+        // clock to wait at all, so a wake reads none of its own. A
+        // `notify` that comes as the time runs out still counts, as it is
+        // checked first.
+        let mut passed = false;
         loop {
             let entry = self
                 .state
@@ -134,12 +143,15 @@ impl Ctx<'_> {
                 interrupted = true;
                 break;
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if passed {
                 break;
             }
-            if let Err(e) = self.wait_raw(deadline) {
-                outcome = Err(e);
-                break;
+            match self.wait_own(deadline) {
+                Ok(timed_out) => passed = timed_out,
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
             }
         }
         if let Some(m) = self.state.monitors.get_mut(&obj) {
@@ -158,7 +170,7 @@ impl Ctx<'_> {
                 break;
             }
             m.entering += 1;
-            let woke = self.wait_as(None, Doing::Blocked);
+            let woke = self.wait_on(None, Topic::Monitor(obj), Doing::Blocked);
             if let Some(m) = self.state.monitors.get_mut(&obj) {
                 m.entering -= 1;
             }
@@ -187,8 +199,8 @@ impl Ctx<'_> {
             if let Some(e) = self.state.threads.get_mut(&tid) {
                 e.notified = true;
             }
+            self.shared.cond.notify_thread(tid);
         }
-        self.shared.cond.notify_all();
         Ok(())
     }
 

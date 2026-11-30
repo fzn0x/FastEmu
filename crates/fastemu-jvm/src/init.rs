@@ -30,7 +30,11 @@ impl Ctx<'_> {
                 InitState::Running(_) => {
                     // Another thread's initializer is a lock: two threads
                     // that initialize classes that need each other block.
-                    self.wait_as(None, crate::thread::Doing::Blocked)?;
+                    self.wait_on(
+                        None,
+                        crate::wait::Topic::Change,
+                        crate::thread::Doing::Blocked,
+                    )?;
                 }
                 InitState::Failed => {
                     let message = format!(
@@ -51,7 +55,7 @@ impl Ctx<'_> {
         } else {
             InitState::Failed
         };
-        self.shared.cond.notify_all();
+        self.shared.cond.notify_changed();
         result
     }
 

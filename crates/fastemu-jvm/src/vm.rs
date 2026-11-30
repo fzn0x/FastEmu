@@ -23,7 +23,7 @@ use crate::native::NativeClass;
 use crate::source::ClassSource;
 use crate::thread::{self, Starter, ThreadEntry, ThreadId};
 use crate::value::{HandleMap, ObjRef};
-use crate::wait::WaitQueue;
+use crate::wait::{Interest, WaitQueue};
 
 /// Receives what the virtual machine prints: `System.out` and
 /// `System.err` line by line, uncaught exceptions, and warnings such as
@@ -276,7 +276,7 @@ impl VmState {
 /// The parts of a virtual machine every thread shares.
 pub(crate) struct VmShared {
     pub(crate) state: Mutex<VmState>,
-    /// Where blocked threads wait; every change notifies it.
+    /// Where blocked threads wait; a change wakes the ones it concerns.
     pub(crate) cond: WaitQueue,
     pub(crate) stopping: AtomicBool,
     /// The pause flag, and the run time that stops with it.
@@ -627,7 +627,7 @@ impl Vm {
         };
         // A task that found no room is dropped here, with the lock free.
         if rejected.is_none() {
-            self.shared.cond.notify_all();
+            self.shared.cond.notify_changed();
         }
     }
 
@@ -686,7 +686,11 @@ impl Vm {
             if state.live_threads == 0 {
                 return true;
             }
-            if self.shared.cond.wait_released(state, deadline) {
+            if self
+                .shared
+                .cond
+                .wait_released(state, deadline, Interest::HOST)
+            {
                 // The time is up: one more look.
                 return self
                     .shared
