@@ -387,7 +387,9 @@ fn class(name: &str) -> NativeClass {
         .final_class()
         .implements("java/lang/CharSequence")
         .payload::<StrBuf>()
-        .method("<init>", "()V", |_, _| Ok(Value::Void))
+        // The payload is the empty buffer, so the constructor has nothing
+        // to do and runs without a native frame.
+        .empty_method("<init>", "()V")
         .method("<init>", "(I)V", |ctx, a| {
             let capacity = a[1].int();
             if capacity < 0 {
