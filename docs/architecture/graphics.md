@@ -500,10 +500,17 @@ each frame, and what that costs, is the window's part.
 - The notification wakes the window. The window reads every game's
   latest frame and draws itself once. A frame it drew already costs
   nothing: frames are told apart by their serial.
-- Where GPUI draws with wgpu, on Android and Linux, a frame goes to the
-  graphics card at the game's own size, and the card enlarges it with the
-  nearest filter. Elsewhere the processor enlarges it to the size it is
-  shown, since the graphics card would blur it.
+- A frame goes to the graphics card at the game's own size, and the card
+  enlarges it to the size it is shown, keeping each phone pixel sharp.
+  This holds in every renderer GPUI has: wgpu on Android and Linux,
+  DirectX on Windows, Metal on macOS.
+- No renderer makes a buffer for each frame. With wgpu, the frame's
+  pixels are written into staging memory that is mapped again once the
+  graphics card has copied from it, and the frame's own commands copy
+  them into GPUI's image atlas; the frame's quads and sprites go up the
+  same way. DirectX takes the pixels with `UpdateSubresource`, which
+  copies them into the driver's own command memory, and Metal writes them
+  into the texture's memory.
 - On Android, the window draws as soon as a game has a new frame, when
   its last frame is at least 1/60 s old. Only frames that come sooner, as
   in a scroll, wait for the display's next vsync. A game draws 10 to 30
@@ -552,3 +559,53 @@ acquires, submits and presents an image, and wgpu makes and drops a
 staging buffer for each write and polls its fences, and on the emulator
 each of these calls goes to the computer and back. The window also lays
 out and paints its whole view for each frame of a game.
+
+### Staging memory that is reused
+
+Issue [#144](https://github.com/fzn0x/FastEmu/issues/144) took the
+staging buffers out of a frame. wgpu's `write_buffer` and
+`write_texture` make a staging buffer for each call, bind memory to it
+and destroy it once the graphics card is done, and they record into a
+command buffer of the queue's own. GPUI's wgpu renderer now writes a new
+frame's pixels into a `StagingBelt` as the frame is painted, and the
+frame's own commands copy them into the atlas; the frame's quads and
+sprites go up through a second belt. A chunk of a belt is mapped again
+once the graphics card has copied from it, so a steady frame makes no
+buffer. An image larger than a chunk, 2 MiB, gets a buffer of its own,
+and a frame with more than 1 MiB of quads and sprites writes them through
+the queue, as before, so no belt keeps a chunk that large.
+
+Vulkan calls a frame, counted with a proxy of `vulkan-1.dll` that counts
+every call the renderer makes, on GPUI's headless renderer drawing 20
+quads and a new 240 by 320 image each frame, release build, on Windows:
+
+| Calls each frame | Before | After |
+| --- | --- | --- |
+| All Vulkan calls | 40 | 30 |
+| `vkCreateBuffer`, `vkGetBufferMemoryRequirements`, `vkBindBufferMemory`, `vkDestroyBuffer` | 2 each | none |
+| `vkResetCommandPool` | 2 | 1 |
+| `vkCmdPipelineBarrier` | 5 | 4 |
+
+The calls left are the frame's own: four command buffers begun and
+ended, as wgpu splits an encoder at each render pass, the copies, the
+draws, a framebuffer made and destroyed for the pass, one submit and one
+fence read.
+
+On the Android emulator, two simpleperf profiles of Block Fall before and
+two after, 10 s at 2000 samples a second each. Shares of the window's
+thread:
+
+| Where the window's thread spends its time | Before | After |
+| --- | --- | --- |
+| Vulkan calls, through the emulator's pipe to the computer | 46% and 52% | 39% and 42% |
+| Of them, making, binding and destroying staging buffers | 11% and 11% | none |
+| Of them, reading fences | 10% and 11% | 11% and 12% |
+| Copies into the graphics card's memory | 9% and 7% | 8% and 7% |
+| Layout and paint of the window | 11% and 11% | 13% and 12% |
+
+The processor time of whole runs moved less than the emulator's noise,
+since other builds shared the computer: of runs whose frames kept up,
+the medians of Block Fall went from 135 to 121 ms a second, BombMan's
+from 209 to 189, and Stick Fight's stayed near 210. What is left on the
+pipe is the frame's own work: reading fences, acquiring and presenting
+the image, and an image view and a framebuffer for the image each frame.

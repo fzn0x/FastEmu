@@ -135,7 +135,7 @@ FastEmu's fork, <https://github.com/fzn0x/zed-android-port>, of Dylan
 Murzello's port of Zed to Android. The fork changes only how GPUI draws:
 its renderers keep an enlarged image sharp at any size, so game screens
 stay crisp, and its wgpu renderer makes fewer graphics calls in each
-frame.
+frame and sends a frame's new pixels through staging memory it reuses.
 
 The AppImages, `fastemu-<version>-linux-<arch>.AppImage`, start with the
 AppImage type2 runtime, release 20251108, from
