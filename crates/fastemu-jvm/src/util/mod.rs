@@ -14,7 +14,9 @@ mod vector;
 
 use crate::class::ClassId;
 use crate::ctx::{Ctx, JResult};
+use crate::lang::this;
 use crate::native::NativeClass;
+use crate::value::Value;
 
 /// What the collections' natives would otherwise look up by name on
 /// every call: each is found the first time a native needs it and kept
@@ -31,6 +33,20 @@ pub(crate) struct Members {
     enumerator: Option<ClassId>,
     /// What each class is as a key of a `Hashtable`.
     keys: keys::Classes,
+}
+
+/// A public synchronized method whose body neither waits nor calls Java:
+/// it skips the monitor when no thread holds it or waits for it (see
+/// [`Ctx::may_skip_monitor`]).
+fn brief(
+    class: NativeClass,
+    name: &str,
+    desc: &str,
+    f: impl Fn(&mut Ctx<'_>, &[Value]) -> JResult<Value> + Send + Sync + 'static,
+) -> NativeClass {
+    class.locking_method(name, desc, move |ctx, a| {
+        ctx.synchronized(this(a), true, |ctx| f(ctx, a))
+    })
 }
 
 /// The library class `name`, kept in `slot` once found.

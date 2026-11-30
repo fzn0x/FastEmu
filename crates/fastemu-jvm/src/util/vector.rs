@@ -4,9 +4,11 @@
 //! and `elementCount`, which a subclass may read and change, so every
 //! method reads them afresh. The methods Java declares `synchronized`
 //! hold the vector's monitor here too, so a game that locks a vector
-//! while it walks it keeps other threads out.
+//! while it walks it keeps other threads out. Those that neither wait
+//! nor call Java skip a monitor no thread holds or waits for, which no
+//! thread can tell apart (see [`Ctx::may_skip_monitor`]).
 
-use super::{Members, keys, library_class};
+use super::{Members, brief, keys, library_class};
 use crate::class::ClassId;
 use crate::classfile::access::{PROTECTED, PUBLIC, SYNCHRONIZED};
 use crate::ctx::{Ctx, FieldId, JResult, Throw};
@@ -243,19 +245,7 @@ fn last_index_of(ctx: &mut Ctx<'_>, vector: ObjRef, o: Option<ObjRef>, from: i32
 // theirs (Stack.pop calls size, peek and removeElementAt). Each runs a
 // game's override when the vector has one, as on Java, and the library's
 // code in Rust when it has none, holding the monitor the synchronized
-// method would.
-
-/// Runs `f` holding the monitor of `obj`, as a `synchronized` method.
-fn locked<T>(
-    ctx: &mut Ctx<'_>,
-    obj: ObjRef,
-    f: impl FnOnce(&mut Ctx<'_>) -> JResult<T>,
-) -> JResult<T> {
-    ctx.monitor_enter(obj)?;
-    let result = f(ctx);
-    ctx.monitor_exit(obj)?;
-    result
-}
+// method would (brief when that code neither waits nor calls Java).
 
 /// `size()`.
 fn size(ctx: &mut Ctx<'_>, vector: ObjRef) -> JResult<i32> {
@@ -273,7 +263,7 @@ fn element_at_call(ctx: &mut Ctx<'_>, vector: ObjRef, index: i32) -> JResult<Val
     if let Some(e) = ctx.call_if_overridden(vector, VECTOR, "elementAt", desc, &args)? {
         return Ok(e);
     }
-    locked(ctx, vector, |ctx| {
+    ctx.synchronized(vector, true, |ctx| {
         Ok(value(element_at(ctx, vector, index)?))
     })
 }
@@ -287,7 +277,7 @@ fn remove_at_call(ctx: &mut Ctx<'_>, vector: ObjRef, index: i32) -> JResult<()> 
     {
         return Ok(());
     }
-    locked(ctx, vector, |ctx| remove_at(ctx, vector, index))
+    ctx.synchronized(vector, true, |ctx| remove_at(ctx, vector, index))
 }
 
 /// `addElement(e)`.
@@ -299,7 +289,7 @@ fn add_call(ctx: &mut Ctx<'_>, vector: ObjRef, e: Value) -> JResult<()> {
     {
         return Ok(());
     }
-    locked(ctx, vector, |ctx| add(ctx, vector, e.obj()))
+    ctx.synchronized(vector, true, |ctx| add(ctx, vector, e.obj()))
 }
 
 /// `indexOf(o, from)`.
@@ -309,7 +299,7 @@ fn index_from_call(ctx: &mut Ctx<'_>, vector: ObjRef, o: Value, from: i32) -> JR
     if let Some(i) = ctx.call_if_overridden(vector, VECTOR, "indexOf", desc, &args)? {
         return Ok(i.int());
     }
-    locked(ctx, vector, |ctx| index_of(ctx, vector, o.obj(), from))
+    ctx.synchronized(vector, false, |ctx| index_of(ctx, vector, o.obj(), from))
 }
 
 /// `indexOf(o)`, which is `indexOf(o, 0)`.
@@ -328,7 +318,9 @@ fn last_index_from_call(ctx: &mut Ctx<'_>, vector: ObjRef, o: Value, from: i32) 
     if let Some(i) = ctx.call_if_overridden(vector, VECTOR, "lastIndexOf", desc, &args)? {
         return Ok(i.int());
     }
-    locked(ctx, vector, |ctx| last_index_of(ctx, vector, o.obj(), from))
+    ctx.synchronized(vector, false, |ctx| {
+        last_index_of(ctx, vector, o.obj(), from)
+    })
 }
 
 /// `lastIndexOf(o)`, which is `lastIndexOf(o, elementCount - 1)`.
@@ -337,7 +329,7 @@ fn last_index_of_call(ctx: &mut Ctx<'_>, vector: ObjRef, o: Value) -> JResult<i3
     if let Some(i) = ctx.call_if_overridden(vector, VECTOR, "lastIndexOf", desc, &[o])? {
         return Ok(i.int());
     }
-    locked(ctx, vector, |ctx| last_index_of_body(ctx, vector, o))
+    ctx.synchronized(vector, false, |ctx| last_index_of_body(ctx, vector, o))
 }
 
 /// The body of `lastIndexOf(o)`.
@@ -353,7 +345,7 @@ fn peek_call(ctx: &mut Ctx<'_>, stack: ObjRef) -> JResult<Value> {
     if let Some(top) = ctx.call_if_overridden(stack, STACK, "peek", desc, &[])? {
         return Ok(top);
     }
-    locked(ctx, stack, |ctx| peek_body(ctx, stack))
+    ctx.synchronized(stack, false, |ctx| peek_body(ctx, stack))
 }
 
 /// The body of `Stack.peek()`.
@@ -423,17 +415,16 @@ fn elements_class() -> NativeClass {
                 );
             };
             // Java reads the element with the vector locked.
-            ctx.monitor_enter(vector)?;
-            let f = fields(ctx)?;
-            let result = view(ctx, &f, vector).and_then(|v| {
+            let found = ctx.synchronized(vector, true, |ctx| {
+                let f = fields(ctx)?;
+                let v = view(ctx, &f, vector)?;
                 if next < v.count {
                     get(ctx, &v, next).map(Some)
                 } else {
                     Ok(None)
                 }
-            });
-            ctx.monitor_exit(vector)?;
-            match result? {
+            })?;
+            match found {
                 Some(e) => {
                     ctx.payload_mut::<Elements>(this(a))?.next = next + 1;
                     Ok(e.map_or(Value::NULL, Value::from))
@@ -498,7 +489,7 @@ fn vector_class() -> NativeClass {
         ctx.call_static("java/lang/System", "arraycopy", desc, &args)?;
         Ok(Value::Void)
     });
-    let class = sync(class, "trimToSize", "()V", |ctx, a| {
+    let class = brief(class, "trimToSize", "()V", |ctx, a| {
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
         if v.count >= 0 && (v.count as usize) < v.capacity {
@@ -506,7 +497,7 @@ fn vector_class() -> NativeClass {
         }
         Ok(Value::Void)
     });
-    let class = sync(class, "ensureCapacity", "(I)V", |ctx, a| {
+    let class = brief(class, "ensureCapacity", "(I)V", |ctx, a| {
         let min = a[1].int();
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
@@ -515,7 +506,7 @@ fn vector_class() -> NativeClass {
         }
         Ok(Value::Void)
     });
-    let class = sync(class, "setSize", "(I)V", |ctx, a| {
+    let class = brief(class, "setSize", "(I)V", |ctx, a| {
         let size = a[1].int();
         let f = fields(ctx)?;
         let mut v = view(ctx, &f, this(a))?;
@@ -528,15 +519,15 @@ fn vector_class() -> NativeClass {
         set_count(ctx, &f, this(a), size);
         Ok(Value::Void)
     });
-    let class = sync(class, "capacity", "()I", |ctx, a| {
+    let class = brief(class, "capacity", "()I", |ctx, a| {
         let f = fields(ctx)?;
         Ok(Value::Int(view(ctx, &f, this(a))?.capacity as i32))
     });
-    let class = sync(class, "size", "()I", |ctx, a| {
+    let class = brief(class, "size", "()I", |ctx, a| {
         let f = fields(ctx)?;
         Ok(ctx.get_field(this(a), f.count))
     });
-    let class = sync(class, "isEmpty", "()Z", |ctx, a| {
+    let class = brief(class, "isEmpty", "()Z", |ctx, a| {
         let f = fields(ctx)?;
         Ok(Value::from(ctx.get_field(this(a), f.count).int() == 0))
     });
@@ -554,10 +545,10 @@ fn vector_class() -> NativeClass {
             a[2].int(),
         )?))
     });
-    let class = sync(class, "elementAt", "(I)Ljava/lang/Object;", |ctx, a| {
+    let class = brief(class, "elementAt", "(I)Ljava/lang/Object;", |ctx, a| {
         Ok(value(element_at(ctx, this(a), a[1].int())?))
     });
-    let class = sync(class, "firstElement", "()Ljava/lang/Object;", |ctx, a| {
+    let class = brief(class, "firstElement", "()Ljava/lang/Object;", |ctx, a| {
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
         if v.count == 0 {
@@ -565,7 +556,7 @@ fn vector_class() -> NativeClass {
         }
         Ok(value(get(ctx, &v, 0)?))
     });
-    let class = sync(class, "lastElement", "()Ljava/lang/Object;", |ctx, a| {
+    let class = brief(class, "lastElement", "()Ljava/lang/Object;", |ctx, a| {
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
         if v.count == 0 {
@@ -573,7 +564,7 @@ fn vector_class() -> NativeClass {
         }
         Ok(value(get(ctx, &v, v.count.wrapping_sub(1))?))
     });
-    let class = sync(class, "setElementAt", "(Ljava/lang/Object;I)V", |ctx, a| {
+    let class = brief(class, "setElementAt", "(Ljava/lang/Object;I)V", |ctx, a| {
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
         let index = a[2].int();
@@ -584,11 +575,11 @@ fn vector_class() -> NativeClass {
         set(ctx, &v, index, a[1].obj())?;
         Ok(Value::Void)
     });
-    let class = sync(class, "removeElementAt", "(I)V", |ctx, a| {
+    let class = brief(class, "removeElementAt", "(I)V", |ctx, a| {
         remove_at(ctx, this(a), a[1].int())?;
         Ok(Value::Void)
     });
-    let class = sync(
+    let class = brief(
         class,
         "insertElementAt",
         "(Ljava/lang/Object;I)V",
@@ -618,7 +609,7 @@ fn vector_class() -> NativeClass {
             Ok(Value::Void)
         },
     );
-    let class = sync(class, "addElement", "(Ljava/lang/Object;)V", |ctx, a| {
+    let class = brief(class, "addElement", "(Ljava/lang/Object;)V", |ctx, a| {
         add(ctx, this(a), a[1].obj())?;
         Ok(Value::Void)
     });
@@ -630,7 +621,7 @@ fn vector_class() -> NativeClass {
         remove_at_call(ctx, this(a), i)?;
         Ok(Value::from(true))
     });
-    let class = sync(class, "removeAllElements", "()V", |ctx, a| {
+    let class = brief(class, "removeAllElements", "()V", |ctx, a| {
         let f = fields(ctx)?;
         let v = view(ctx, &f, this(a))?;
         for i in 0..v.count {

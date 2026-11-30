@@ -80,6 +80,9 @@ pub struct NativeMethod {
     /// The method does nothing and returns nothing (see
     /// [`NativeClass::empty_method`]).
     pub(crate) empty: bool,
+    /// The method is `synchronized`, but its body holds the monitor
+    /// itself (see [`NativeClass::locking_method`]).
+    pub(crate) locks_itself: bool,
 }
 
 impl NativeMethod {
@@ -308,6 +311,30 @@ impl NativeClass {
             access,
             body: Some(Arc::new(f)),
             empty: false,
+            locks_itself: false,
+        });
+        self
+    }
+
+    /// A public `synchronized` method whose body takes the monitor of
+    /// `this` itself, through [`Ctx::synchronized`], instead of the
+    /// virtual machine taking it around the call. A body that neither
+    /// waits nor calls Java can then skip a monitor no other thread holds
+    /// or waits for. Its flags still say `synchronized`.
+    #[must_use]
+    pub(crate) fn locking_method(
+        mut self,
+        name: &str,
+        desc: &str,
+        f: impl Fn(&mut Ctx<'_>, &[Value]) -> JResult<Value> + Send + Sync + 'static,
+    ) -> Self {
+        self.methods.push(NativeMethod {
+            name: name.to_owned(),
+            desc: desc.to_owned(),
+            access: access::PUBLIC | access::SYNCHRONIZED,
+            body: Some(Arc::new(f)),
+            empty: false,
+            locks_itself: true,
         });
         self
     }
@@ -323,6 +350,7 @@ impl NativeClass {
             access: access::PUBLIC,
             body: Some(Arc::new(|_, _| Ok(Value::Void))),
             empty: true,
+            locks_itself: false,
         });
         self
     }
@@ -344,6 +372,7 @@ impl NativeClass {
             access: access | access::ABSTRACT,
             body: None,
             empty: false,
+            locks_itself: false,
         });
         self
     }

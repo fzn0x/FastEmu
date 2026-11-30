@@ -180,6 +180,26 @@ fn unboxed(state: &VmState, obj: ObjRef, unbox: Unbox, slot: u32) -> Option<Boxe
     })
 }
 
+/// Whether [`hash_code`] of `obj` runs no Java.
+pub(crate) fn hashes_in_rust(ctx: &mut Ctx<'_>, obj: ObjRef) -> bool {
+    match kind(&mut ctx.state, obj) {
+        Kind::String => string::chars(&ctx.state, obj).is_some(),
+        Kind::Box(..) => true,
+        Kind::Other { hash, .. } => hash,
+        Kind::Unknown => false,
+    }
+}
+
+/// Whether [`equals`] with `obj` first runs no Java.
+pub(crate) fn compares_in_rust(ctx: &mut Ctx<'_>, obj: ObjRef) -> bool {
+    match kind(&mut ctx.state, obj) {
+        Kind::String => string::chars(&ctx.state, obj).is_some(),
+        Kind::Box(..) => true,
+        Kind::Other { equals, .. } => equals,
+        Kind::Unknown => false,
+    }
+}
+
 /// `obj.hashCode()`.
 pub(crate) fn hash_code(ctx: &mut Ctx<'_>, obj: ObjRef) -> JResult<i32> {
     match kind(&mut ctx.state, obj) {

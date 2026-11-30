@@ -192,6 +192,47 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Whether a synchronized body that keeps the VM lock throughout may
+    /// run on `obj` without entering its monitor: no thread owns the
+    /// monitor and none waits for it or to enter it, or this thread owns
+    /// it.
+    ///
+    /// The body must neither wait nor call Java, so no other thread runs
+    /// until it is done. Entering and leaving a free monitor around it
+    /// leaves the monitor as it was, and so does counting this thread's
+    /// entry up and down: no thread can see whether it happened. A monitor
+    /// another thread owns, or one that threads wait for, is entered as
+    /// usual, which blocks until it is free.
+    #[inline]
+    pub(crate) fn may_skip_monitor(&self, obj: ObjRef) -> bool {
+        self.state
+            .monitors
+            .get(&obj)
+            .is_none_or(|m| m.owner == Some(self.tid))
+    }
+
+    /// Runs `f` holding the monitor of `obj`, as a `synchronized` method
+    /// or block does. When `brief` says that `f` neither waits nor calls
+    /// Java, and [`Ctx::may_skip_monitor`] allows it, `f` runs without
+    /// entering the monitor.
+    #[inline]
+    pub(crate) fn synchronized<T>(
+        &mut self,
+        obj: ObjRef,
+        brief: bool,
+        f: impl FnOnce(&mut Self) -> JResult<T>,
+    ) -> JResult<T> {
+        if brief && self.may_skip_monitor(obj) {
+            return f(self);
+        }
+        self.monitor_enter(obj)?;
+        let result = f(self);
+        // As the machine leaves a synchronized native's monitor: this
+        // thread owns it, so leaving cannot fail.
+        let _ = self.monitor_exit(obj);
+        result
+    }
+
     /// Whether this thread owns the monitor of `obj`.
     pub fn holds_lock(&self, obj: ObjRef) -> bool {
         self.state
