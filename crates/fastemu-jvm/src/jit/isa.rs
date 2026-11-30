@@ -28,11 +28,30 @@ const SETTINGS: [(&str, &str); 7] = [
     ("log2_min_function_alignment", "6"),
 ];
 
+/// The settings that differ for long methods, which compile about twice
+/// as fast with them: Cranelift's single-pass register allocator, and no
+/// optimization. Their code is about 2.8 times larger and runs loops 2 to
+/// 4 times slower than the default's, still 2 to 6 times faster than the
+/// interpreter, so they are for methods that stayed interpreted before: a
+/// game's drawing and its key handling, which spend their time in calls.
+/// The verifier stays on.
+const FAST: [(&str, &str); 2] = [("regalloc_algorithm", "single_pass"), ("opt_level", "none")];
+
 /// This machine's instruction set with FastEmu's settings, or why
 /// Cranelift cannot compile for it.
 pub(crate) fn host() -> Result<OwnedTargetIsa, String> {
+    build(&[])
+}
+
+/// [`host`] with the settings of [`FAST`].
+pub(crate) fn host_fast() -> Result<OwnedTargetIsa, String> {
+    build(&FAST)
+}
+
+/// This machine's instruction set with [`SETTINGS`], then `more`.
+fn build(more: &[(&str, &str)]) -> Result<OwnedTargetIsa, String> {
     let mut flags = settings::builder();
-    for (name, value) in SETTINGS {
+    for &(name, value) in SETTINGS.iter().chain(more) {
         flags
             .set(name, value)
             .map_err(|e| format!("Cranelift refused the setting {name}={value}: {e}"))?;
@@ -48,6 +67,15 @@ pub(crate) fn host() -> Result<OwnedTargetIsa, String> {
 pub(crate) fn shared() -> Result<&'static OwnedTargetIsa, String> {
     static ISA: std::sync::OnceLock<Result<OwnedTargetIsa, String>> = std::sync::OnceLock::new();
     match ISA.get_or_init(host) {
+        Ok(isa) => Ok(isa),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+/// [`host_fast`], made once for the process.
+pub(crate) fn shared_fast() -> Result<&'static OwnedTargetIsa, String> {
+    static ISA: std::sync::OnceLock<Result<OwnedTargetIsa, String>> = std::sync::OnceLock::new();
+    match ISA.get_or_init(host_fast) {
         Ok(isa) => Ok(isa),
         Err(why) => Err(why.clone()),
     }
@@ -88,8 +116,34 @@ mod tests {
 
     #[test]
     fn cranelift_builds_a_function_for_this_machine() {
-        let isa = host().expect("Cranelift compiles for this machine");
-        let code = add_one(&*isa).expect("the function compiles");
-        assert!(!code.is_empty());
+        for isa in [host(), host_fast()] {
+            let isa = isa.expect("Cranelift compiles for this machine");
+            let code = add_one(&*isa).expect("the function compiles");
+            assert!(!code.is_empty());
+        }
+    }
+
+    #[test]
+    fn long_methods_take_the_single_pass_allocator_and_no_optimization() {
+        use settings::{OptLevel, RegallocAlgorithm};
+
+        let (isa, fast) = (host().unwrap(), host_fast().unwrap());
+        let flags = |isa: &OwnedTargetIsa| {
+            let f = isa.flags();
+            (
+                f.regalloc_algorithm(),
+                f.opt_level(),
+                f.enable_verifier(),
+                f.preserve_frame_pointers(),
+            )
+        };
+        assert_eq!(
+            flags(&isa),
+            (RegallocAlgorithm::Backtracking, OptLevel::Speed, true, true)
+        );
+        assert_eq!(
+            flags(&fast),
+            (RegallocAlgorithm::SinglePass, OptLevel::None, true, true)
+        );
     }
 }

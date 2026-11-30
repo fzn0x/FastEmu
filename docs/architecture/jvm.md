@@ -1242,23 +1242,57 @@ runs compiled from its next call on. A method the check or the compiler
 refuses, or one past the machine's limit of code, stays interpreted and
 is never tried again.
 
-A method of more than 500 instructions stays interpreted too. Cranelift
-takes about 25 microseconds an instruction for game code, and the
-thread that found the method hot waits for it: Stick Fight's main loop,
-3278 instructions, took 145 ms, four frames at 30 a second, and the
-game's 82 methods 0.7 s. A game's longest methods are its main loop, its
-drawing and its key handling, which spend their time in the library's
-natives, so they gain little from compiling. The benchmark's kernels
-are 107 instructions at the most.
+The calls are 10000, as HotSpot's server compiler counts them, since
+compiling takes the game's thread its time. A game's methods that run
+once a frame, or a few times, reached 1000 calls within the first 30
+seconds and compiled while the game played, for little gain each: Stick
+Fight took 35 ms of processor time a second against 30 interpreted. At
+10000 calls they wait minutes, and the game took 30. A method a loop
+calls reaches 10000 within a frame or two, and a loop of its own makes
+its method hot after 8192 branches, so the kernels compile as early as
+before.
 
-The calls are 10000, as HotSpot's server compiler counts them, for the
-same reason. A game's methods that run once a frame, or a few times,
-reached 1000 calls within the first 30 seconds and compiled while the
-game played, for little gain each: Stick Fight took 35 ms of processor
-time a second against 30 interpreted. At 10000 calls they wait minutes,
-and the game took 30. A method a loop calls reaches 10000 within a
-frame or two, and a loop of its own makes its method hot after 8192
-branches, so the kernels compile as early as before.
+**Long methods.** A method of more than 500 instructions compiles with
+Cranelift's single-pass register allocator and no optimization, and a
+shorter one with the default allocator, `backtracking`, and
+`opt_level=speed`. A method of more than 2000 stays interpreted. With
+the default settings Cranelift takes about 25 microseconds an
+instruction for game code, half of it in register allocation, from the
+values live across a game method's many calls, and the thread that
+found the method hot waits for it: Stick Fight's main loop, 3278
+instructions, took 138 ms, four frames at 30 a second. The single-pass
+allocator compiled the game's methods of 501 to 2000 instructions in 11
+microseconds an instruction against 25, and the main loop in 50 ms. Its
+code is 2.8 times larger, 139 bytes an instruction against 50, and runs
+loops 2 to 4 times slower than the default's, but still faster than the
+interpreter. A game's longest methods are its main loop, its drawing
+and its key handling, which spend their time in calls more than in
+loops of their own. The benchmark's kernels are 107 instructions at the
+most.
+
+The limit of 2000 is for memory. With no limit, Stick Fight compiled its
+main loop and its 4219-instruction drawing method too, and peaked at 61
+MiB, 12 percent above v0.2.0's 54, from Cranelift's working memory for
+the main loop and the 0.7 MB of its code. With the limit at 3300, which
+compiles the main loop but not the drawing method, it peaked at 62. At
+2000 it peaks at 57, 5 percent above, and interpreted at 49. Its six or
+seven methods of 501 to 2000 instructions then take 0.1 to 0.2 s of
+processor time to compile, and their code about 1 MB of the machine's 8
+MiB. The game took 33 ms of processor time a second in the bench's
+window, from the 10th to the 40th second, against 37 interpreted and 27
+with v0.2.0, whose compiles are fewer. From the 50th to the 80th second
+it took 27 (24 to 39), against 29 (26 to 39) interpreted and 38 (29 to
+42) with v0.2.0. These are medians and ranges of 3 to 10 runs of `xtask
+bench-run` with the bench's keys, pinned to two logical processors at
+high priority, on a machine that other work loaded.
+
+Two other ways were measured and dropped. Reading live locals again from
+their slots after each helper, so fewer values live across calls, made
+the IR 75 percent larger and compiling 24 percent slower. Keeping one
+Cranelift context in each compiling thread and reusing it, as
+Cranelift's documentation advises, raised Stick Fight's peak by 4 to 20
+MiB, since each thread then holds the buffers of the largest method it
+compiled.
 
 `VmConfig::jit` is a `JitConfig`:
 
@@ -1267,7 +1301,8 @@ branches, so the kernels compile as early as before.
 | `mode` | `FASTEMU_JIT`, else `On` | `Off` compiles nothing, `On` compiles hot methods, `Eager` compiles every method at its first call, for tests |
 | `call_threshold` | 10000 | calls that make a method hot; 0 for none |
 | `loop_threshold` | 2 | times the safepoint budget runs out in a method's frame that make it hot; 0 for none |
-| `max_insns` | 500 | instructions a hot method may have and compile; a longer one stays interpreted |
+| `max_insns` | 2000 | instructions a hot method may have and compile; a longer one stays interpreted |
+| `fast_above` | 500 | instructions above which a method compiles with the single-pass register allocator and no optimization |
 
 `FASTEMU_JIT` is read once per process. `0` or `off` turns compiling
 off and `eager` makes it eager; anything else, or no variable, leaves it
@@ -1470,7 +1505,10 @@ Code Guard, or a Linux with SELinux's `deny_execmem`, gets this.
 Cranelift runs with its verifier on, so IR it would not accept is refused,
 not compiled; with stack probes inline; with frame pointers, so profilers
 on Linux and macOS walk through compiled frames; and with no unwind
-information.
+information. A method of up to `fast_above` instructions compiles with
+`regalloc_algorithm=backtracking` and `opt_level=speed`, a longer one
+with `single_pass` and `none`; the process makes each of the two
+settings once.
 
 **Speed.** The kernels of `tests/kernels.rs`, warm milliseconds a
 repetition on the development machine, the median of three runs of one

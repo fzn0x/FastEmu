@@ -184,11 +184,14 @@ fn agrees(class: &str) -> Option<(JitStats, JitStats)> {
         mode: JitMode::Off,
         ..JitConfig::default()
     };
+    // Once hot, every method compiles with the single-pass allocator that
+    // long methods take; at the first call, with the default.
     let hot = JitConfig {
         mode: JitMode::On,
         call_threshold: 2,
         loop_threshold: 1,
         max_insns: usize::MAX,
+        fast_above: 0,
     };
     let eager = JitConfig {
         mode: JitMode::Eager,

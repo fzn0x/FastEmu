@@ -60,8 +60,8 @@ pub const DRAWING: [&str; 8] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Side {
     FastEmu,
-    /// FastEmu with compiling off, `FASTEMU_JIT=0`: the kernels only, with
-    /// `--interpreted`.
+    /// FastEmu with compiling off, `FASTEMU_JIT=0`: the kernels and each
+    /// game, with `--interpreted`.
     FastEmuInterpreted,
     MicroEmu,
     /// MicroEmulator with `-Xms16m -Xmx128m -XX:+UseSerialGC`.
@@ -1097,10 +1097,81 @@ fn tiers(verdict: &str) -> String {
     verdict.replace("FastEmu", "compiled")
 }
 
-/// The rows of a timed work (scene, game, eight at once): one per side.
+/// Each game on FastEmu compiled against interpreted, the second from
+/// `--interpreted`: the frame rate, the processor time a frame and the
+/// peak working set of each, and their ratios.
+fn game_tier_table(report: &Report, out: &mut String) {
+    let mut table = Table::new(&[
+        "Game",
+        "Compiled fps",
+        "Interpreted fps",
+        "Compiled CPU ms/frame",
+        "Interpreted CPU ms/frame",
+        "CPU a frame",
+        "Compiled peak WS, MiB",
+        "Interpreted peak WS, MiB",
+        "Peak WS",
+    ]);
+    let ratio = |c: Option<Stat>, i: Option<Stat>, pairs: &mut Vec<(f64, f64)>| match (c, i) {
+        (Some(c), Some(i)) => {
+            pairs.push((c.median, i.median));
+            tiers(&verdict_vs(c.median, i.median, Better::Less, "interpreted"))
+        }
+        _ => "n/a".into(),
+    };
+    let (mut cpu, mut mem) = (Vec::new(), Vec::new());
+    for game in &report.games {
+        let work = Work::Game(game.slug.clone());
+        let on = of(report, &work, Side::FastEmu);
+        let off = of(report, &work, Side::FastEmuInterpreted);
+        if off.is_empty() {
+            continue;
+        }
+        let (cc, ci) = (stat_by(&on, cpu_per_frame), stat_by(&off, cpu_per_frame));
+        let (pc, pi) = (stat_by(&on, peak_mib), stat_by(&off, peak_mib));
+        table.row(vec![
+            game.slug.clone(),
+            cell(stat_by(&on, |m| m.fps), 1, true),
+            cell(stat_by(&off, |m| m.fps), 1, true),
+            cell(cc, 2, true),
+            cell(ci, 2, true),
+            ratio(cc, ci, &mut cpu),
+            cell(pc, 1, true),
+            cell(pi, 1, true),
+            ratio(pc, pi, &mut mem),
+        ]);
+    }
+    let _ = write!(
+        out,
+        "Processor time a frame, compiled against interpreted: {}. Peak working set: {}.
+
+",
+        tiers(&verdict_range_vs(&cpu, Better::Less, "interpreted")),
+        tiers(&verdict_range_vs(&mem, Better::Less, "interpreted"))
+    );
+    table.render(out);
+}
+
+/// A measurement's processor time a frame, in ms.
+fn cpu_per_frame(m: &Measurement) -> Option<f64> {
+    match (m.cpu_ms_per_s, m.fps) {
+        (Some(c), Some(f)) if f > 0.0 => Some(c / f),
+        _ => None,
+    }
+}
+
+/// A measurement's peak working set, in MiB.
+fn peak_mib(m: &Measurement) -> Option<f64> {
+    m.memory.map(|x| mib(x.peak_ws as f64))
+}
+
+/// The rows of a timed work (scene, game, eight at once): one per side,
+/// FastEmu interpreted after FastEmu where it ran.
 fn timed_rows(report: &Report, work: &Work, table: &mut Table, label: &str) {
+    let interpreted = !of(report, work, Side::FastEmuInterpreted).is_empty();
     let sides = [Side::FastEmu]
         .into_iter()
+        .chain(interpreted.then_some(Side::FastEmuInterpreted))
         .chain(if report.fastemu_only {
             vec![Side::MicroEmu]
         } else {
@@ -1112,10 +1183,7 @@ fn timed_rows(report: &Report, work: &Work, table: &mut Table, label: &str) {
         let ran = !ms.is_empty();
         let fps = stat_by(&ms, |m| m.fps);
         let cpu = stat_by(&ms, |m| m.cpu_ms_per_s);
-        let per_frame = stat_by(&ms, |m| match (m.cpu_ms_per_s, m.fps) {
-            (Some(c), Some(f)) if f > 0.0 => Some(c / f),
-            _ => None,
-        });
+        let per_frame = stat_by(&ms, cpu_per_frame);
         let sizes: BTreeSet<String> = ms
             .iter()
             .flat_map(|m| m.sizes.iter().flatten())
@@ -1143,11 +1211,7 @@ fn timed_rows(report: &Report, work: &Work, table: &mut Table, label: &str) {
             cell(fps, 1, ran),
             cell(cpu, 1, ran),
             cell(per_frame, 2, ran),
-            cell(
-                stat_by(&ms, |m| m.memory.map(|x| mib(x.peak_ws as f64))),
-                1,
-                ran,
-            ),
+            cell(stat_by(&ms, peak_mib), 1, ran),
             cell(stat_by(&ms, |m| m.memory.map(|x| mib(x.ws as f64))), 1, ran),
             cell(
                 stat_by(&ms, |m| m.memory.map(|x| mib(x.private as f64))),
@@ -1313,6 +1377,20 @@ pub fn markdown(report: &Report) -> String {
             out.push_str("None.\n");
         }
         out.push('\n');
+    }
+    let interpreted_games = report
+        .measurements
+        .iter()
+        .any(|m| m.side == Side::FastEmuInterpreted && matches!(m.work, Work::Game(_)));
+    if interpreted_games {
+        out.push_str(
+            "## Real games, compiled and interpreted
+
+Each game on FastEmu with              compiling on, the default, and with `FASTEMU_JIT=0`, from the same two              samples as above. Processor time is compared a frame, so a side that              draws fewer frames does not look cheaper for it.
+
+",
+        );
+        game_tier_table(report, &mut out);
     }
     if report.measurements.iter().any(|m| m.work == Work::Windowed) {
         out.push_str(
@@ -1640,6 +1718,85 @@ mod tests {
         assert!(
             problems(&report).iter().any(|p| p
                 == "cpu.int: the check differs: {127} on FastEmu, {128} on FastEmu, interpreted"),
+            "{:?}",
+            problems(&report)
+        );
+    }
+
+    #[test]
+    fn compiled_and_interpreted_games_get_rows_and_a_table() {
+        let with_peak = |mut m: Measurement, mib: u64| {
+            m.memory = Some(Memory {
+                peak_ws: mib << 20,
+                ws: mib << 20,
+                private: mib << 20,
+            });
+            m
+        };
+        let compiled = [
+            with_peak(game(Side::FastEmu, 1, 30.0, 24.0, (240, 320), 900), 60),
+            with_peak(game(Side::FastEmu, 2, 30.0, 30.0, (240, 320), 900), 62),
+        ];
+        let plain = Report {
+            games: vec![GameInfo {
+                slug: "g".into(),
+                file: "g.jar".into(),
+            }],
+            fastemu_only: true,
+            measurements: compiled.to_vec(),
+            ..Report::default()
+        };
+        let md = markdown(&plain);
+        assert!(
+            !md.contains("## Real games, compiled and interpreted"),
+            "{md}"
+        );
+        assert!(!md.contains("FastEmu, interpreted"), "{md}");
+
+        // With --interpreted, the game has a row of each and the table
+        // compares them a frame.
+        let mut report = plain.clone();
+        report.measurements.extend([
+            with_peak(
+                game(Side::FastEmuInterpreted, 1, 30.0, 36.0, (240, 320), 900),
+                50,
+            ),
+            with_peak(
+                game(Side::FastEmuInterpreted, 2, 25.0, 30.0, (240, 320), 750),
+                52,
+            ),
+        ]);
+        let md = markdown(&report);
+        assert!(
+            md.contains("| g | FastEmu, interpreted | n/a | 27.5 (25.0 to 30.0) |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("## Real games, compiled and interpreted"),
+            "{md}"
+        );
+        assert!(
+            md.contains(
+                "| g | 30.0 | 27.5 (25.0 to 30.0) | 0.90 (0.80 to 1.00) | 1.20 | \
+                 compiled 1.3x less | 61.0 (60.0 to 62.0) | 51.0 (50.0 to 52.0) | \
+                 interpreted 1.2x less |"
+            ),
+            "{md}"
+        );
+        assert!(
+            md.contains(
+                "Processor time a frame, compiled against interpreted: compiled 1.3x \
+                 less in 1. Peak working set: interpreted 1.2x less in 1."
+            ),
+            "{md}"
+        );
+        // The interpreted rows count in the problems as any others: a game
+        // that shows no frame is one.
+        report.measurements[3].ends[0].as_mut().unwrap().frames = 0;
+        assert!(
+            problems(&report)
+                .iter()
+                .any(|p| p == "game-g on FastEmu, interpreted, run 2: game 0 showed no frame"),
             "{:?}",
             problems(&report)
         );

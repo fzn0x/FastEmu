@@ -51,8 +51,8 @@ pub struct Options {
     pub me_no_headless_awt: bool,
     /// Adds rows of MicroEmulator capped at this frame rate.
     pub me_max_fps: Option<u32>,
-    /// Runs FastEmu's kernels a second time with compiling off,
-    /// `FASTEMU_JIT=0`, to compare compiled and interpreted code.
+    /// Runs FastEmu's kernels and each game a second time with compiling
+    /// off, `FASTEMU_JIT=0`, to compare compiled and interpreted code.
     pub interpreted: bool,
     /// Measures FastEmu's app against J2ME Loader on an Android emulator
     /// instead: `--android`.
@@ -182,7 +182,9 @@ impl Options {
             return Err("--windows needs --app PATH, the desktop app to start".into());
         }
         if options.windows && options.interpreted {
-            return Err("--interpreted runs the kernels, so not --windows".into());
+            return Err(
+                "--interpreted runs the kernels and the games headless, so not --windows".into(),
+            );
         }
         if options.windows && options.build_only {
             return Err("--build-only runs nothing, so not --windows".into());
@@ -323,8 +325,8 @@ mod tests {
         assert!(Options::parse(&args("--fastemu-only --runs 0"), out.clone()).is_err());
         assert!(Options::parse(&args("--fastemu-only --what"), out.clone()).is_err());
         assert!(Options::parse(&args("--fastemu-only --me-max-fps x"), out.clone()).is_err());
-        // --interpreted adds a run of the kernels, so not with the windows
-        // or Android, which run no kernels on FastEmu's VM in this process.
+        // --interpreted adds headless runs of the kernels and the games, so
+        // not with the windows or Android, which measure the apps.
         assert!(
             Options::parse(&args("--microemu me --interpreted"), out.clone())
                 .unwrap()
