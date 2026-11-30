@@ -42,10 +42,12 @@ it as untrusted.
 - **Compiled code.** FastEmu compiles the methods a game runs often to
   machine code. That code is made by FastEmu from the game's bytecode,
   after a type check, and never comes from the game. It reads and writes
-  the game's own frame, and the game's objects only through a view of
-  each that it checks on every access. Calls, allocation, casts, throws
-  and monitors run the interpreter's own code. So the promises above
-  hold for it as for the interpreter.
+  the game's own frame, the frames it pushes for the compiled methods it
+  calls, within the thread's own frames and slots, and the game's
+  objects only through a view of each that it checks on every access.
+  Other calls, allocation, casts, throws and monitors run the
+  interpreter's own code. So the promises above hold for it as for the
+  interpreter.
 
 [Known limits](#known-limits) says where these promises stop.
 
@@ -424,10 +426,13 @@ section says is in scope.
 - The process reserves 256 MiB of address space for compiled code, of
   which only the pages that hold code are memory.
 - Compiled code that calls compiled code recurses on the thread's own
-  stack. It is entered only with 128 KiB of that stack left, and a
-  thread that attaches is taken to have 256 KiB below where it entered;
-  with less, the interpreter runs the method, which takes no more stack
-  for its calls.
+  stack. It is entered only with 128 KiB of that stack left, a direct
+  call from compiled code checks the same before it calls, and a thread
+  that attaches is taken to have 256 KiB below where it entered; with
+  less, the interpreter runs the method, which takes no more stack for
+  its calls. A direct call also checks the frame limit, the room in the
+  thread's vector of frames and its slots first, and leaves anything
+  short to the interpreter's call.
 
 **Class files and suites**
 

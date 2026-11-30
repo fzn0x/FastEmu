@@ -34,7 +34,6 @@
 //! safepoint helper with the stack written back.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::AtomicU64;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
@@ -48,10 +47,13 @@ use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
 use super::enter::{
-    self, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC, ENV_SLOTS, ENV_STATICS, ENV_STATICS_LEN,
-    ENV_VIEWS, ENV_VIEWS_LEN, EXITED, RETURNED,
+    self, CELL_BYTES, CELL_KEY, CELL_RECORD, Cell, ENV_BUDGET, ENV_EXIT_DEPTH, ENV_EXIT_PC,
+    ENV_FRAMES, ENV_FRAMES_CAP, ENV_FRAMES_LEN, ENV_GC_FLAG, ENV_MAX_FRAMES, ENV_SLOTS,
+    ENV_SLOTS_LEN, ENV_STACK_LIMIT, ENV_STATICS, ENV_STATICS_LEN, ENV_VIEWS, ENV_VIEWS_LEN, EXITED,
+    FRAME_BP, FRAME_BYTES, FRAME_METHOD, FRAME_NATIVE, FRAME_PC, FRAME_SP, FRAME_SYNC, NO_CELL,
+    RECORD_ENTRY, RECORD_FRAME_SLOTS, RECORD_MAX_LOCALS, RECORD_METHOD, RETURNED,
 };
-use crate::class::{InitState, MethodArena, MethodId, RtPool};
+use crate::class::{InitState, Method, MethodArena, MethodBody, MethodId, RtPool};
 use crate::classfile::Constant;
 use crate::descriptor::Kind;
 use crate::heap::{BodyKind, KIND_BITS, NO_CLASS, VIEW_BYTES, VIEW_DATA, VIEW_LEN, VIEW_META};
@@ -75,9 +77,12 @@ pub(crate) struct Lowered {
     /// The loop headers the function can be entered at, as instruction
     /// indices, increasing.
     pub(crate) headers: Vec<u32>,
-    /// The cells of the function's virtual and interface call sites, whose
-    /// addresses the code holds.
-    pub(crate) sites: Box<[AtomicU64]>,
+    /// The cells of the function's call sites, whose addresses the code
+    /// holds.
+    pub(crate) sites: Box<[Cell]>,
+    /// The call sites whose target had compiled code when the method
+    /// compiled, which the code calls directly.
+    pub(crate) direct: u64,
 }
 
 /// Why a method did not compile.
@@ -196,6 +201,19 @@ impl Elem {
     }
 }
 
+/// The target of a direct call: known when the caller compiles, with its
+/// record's values, or the address of its record, read from a cell.
+#[derive(Clone, Copy)]
+enum Callee {
+    Known {
+        entry: usize,
+        method: u32,
+        max_locals: u32,
+        frame_slots: u32,
+    },
+    Record(Value),
+}
+
 /// One slot of the operand stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
@@ -257,14 +275,22 @@ pub(crate) fn lower(
     let mut func = Function::with_name_signature(UserFuncName::default(), sig);
     let mut fctx = FunctionBuilderContext::new();
     let b = FunctionBuilder::new(&mut func, &mut fctx);
-    // A cell for each virtual and interface call, made before the code
-    // that holds their addresses.
+    // Two cells for each call, at most what a site takes, made before the
+    // code that holds their addresses.
     let calls = code
         .insns
         .iter()
-        .filter(|i| matches!(i.plain(), Insn::InvokeVirtual(_) | Insn::InvokeInterface(_)))
+        .filter(|i| {
+            matches!(
+                i.plain(),
+                Insn::InvokeVirtual(_)
+                    | Insn::InvokeSpecial(_)
+                    | Insn::InvokeStatic(_)
+                    | Insn::InvokeInterface(_)
+            )
+        })
         .count();
-    let sites: Box<[AtomicU64]> = (0..calls).map(|_| AtomicU64::new(0)).collect();
+    let sites: Box<[Cell]> = (0..2 * calls).map(|_| Cell::new()).collect();
     let mut lower = Lower::new(b, isa, code, kinds, machine);
     lower.sites = sites.as_ptr().expose_provenance();
     lower.prologue(&headers)?;
@@ -272,6 +298,7 @@ pub(crate) fn lower(
     lower.fill_exits();
     lower.b.seal_all_blocks();
     lower.b.finalize(isa.frontend_config());
+    let direct = lower.direct;
 
     let mut ctx = Context::for_function(func);
     let compiled = ctx
@@ -284,7 +311,38 @@ pub(crate) fn lower(
         code: compiled.code_buffer().to_vec(),
         headers,
         sites,
+        direct,
     })
+}
+
+/// The method call `insn` of a method whose class has pool `pool` calls,
+/// when nothing is left to choose: a static method of a class that is
+/// initialized, the method an `invokespecial` selected once, or a final or
+/// private one. A call of another kind of the entry throws
+/// `IncompatibleClassChangeError` on the interpreter's path. What it
+/// reads never changes back, so a target known stays known.
+pub(crate) fn known_target(
+    pool: &RtPool,
+    state: &VmState,
+    methods: &MethodArena,
+    insn: Insn,
+) -> Option<MethodId> {
+    let (I::InvokeStatic(index) | I::InvokeSpecial(index) | I::InvokeVirtual(index)) = insn else {
+        return None;
+    };
+    let Some(Resolved::Method(res)) = pool.cache.get(index as usize)?.get() else {
+        return None;
+    };
+    match insn {
+        I::InvokeStatic(_) if res.is_static => {
+            let m = res.target(methods);
+            let init = state.classes.init.get(m.class.index());
+            (init == Some(&InitState::Done)).then_some(m.id)
+        }
+        I::InvokeSpecial(_) if !res.is_static => res.special.get().copied(),
+        I::InvokeVirtual(_) if !res.is_static && res.direct => Some(res.method),
+        _ => None,
+    }
 }
 
 /// The targets of backward branches and switches, where the interpreter
@@ -386,11 +444,16 @@ struct Lower<'a, 'b> {
     /// its parameter.
     leave: Option<Block>,
     /// The address of the first cell of the call sites, and the next
-    /// site's index.
+    /// cell's index.
     sites: usize,
     next_site: usize,
+    /// The call sites that call a target known to have code directly.
+    direct: u64,
     safepoint: Option<SigRef>,
     known: Option<SigRef>,
+    call: Option<SigRef>,
+    finish: Option<SigRef>,
+    callee: Option<SigRef>,
     frem: Option<SigRef>,
     drem: Option<SigRef>,
 }
@@ -434,8 +497,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             leave: None,
             sites: 0,
             next_site: 0,
+            direct: 0,
             safepoint: None,
             known: None,
+            call: None,
+            finish: None,
+            callee: None,
             frem: None,
             drem: None,
         }
@@ -1119,67 +1186,105 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ok_or(Unfit::Refused)
     }
 
-    /// The method call `insn` of method entry `index` calls, when nothing
-    /// is left to choose: a static method of a class that is initialized,
-    /// the method an `invokespecial` selected once, or a final or private
-    /// one. A call of another kind of the entry throws
-    /// `IncompatibleClassChangeError` on the interpreter's path.
-    fn known_target(&self, insn: Insn, index: u16) -> Option<MethodId> {
-        let Some(Resolved::Method(res)) = self.resolved(index) else {
-            return None;
-        };
-        match insn {
-            I::InvokeStatic(_) if res.is_static => {
-                let m = res.target(self.machine.methods);
-                let init = self.machine.state.classes.init.get(m.class.index());
-                (init == Some(&InitState::Done)).then_some(m.id)
-            }
-            I::InvokeSpecial(_) if !res.is_static => res.special.get().copied(),
-            I::InvokeVirtual(_) if !res.is_static && res.direct => Some(res.method),
-            _ => None,
-        }
-    }
-
-    /// Calls `method` for instruction `at`, through the `call` helper, as
+    /// A call of `method`, a known target, at `at`, with `args` slots of
+    /// arguments, `this` among them when `receiver`. An empty method is
+    /// only counted. A target with compiled code that takes no monitor is
+    /// called directly: at once when it had code when the caller compiled,
+    /// else once the site's cell has its record. Any other call, and a
+    /// direct one whose checks fail, goes through the `call` helper, as
     /// [`Lower::call_helper`] calls `step`.
-    fn call_known(&mut self, method: MethodId, at: u32) {
+    fn call_known(&mut self, method: MethodId, at: u32, args: usize, receiver: bool) {
+        let methods: &MethodArena = self.machine.methods;
+        let m: &Method = methods.method(method);
+        if matches!(m.body, MethodBody::Empty) {
+            self.call_empty(method, at, args, receiver);
+            return;
+        }
         self.spill();
         self.store_budget();
-        let sig = self.known_sig();
-        let helper = self.b.ins().iconst(
-            self.ptr,
-            (enter::call as *const ()).expose_provenance() as i64,
-        );
-        let pc = self.int(at as i32);
-        let top = self.int((self.max_locals as usize + self.stack.len()) as i32);
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let helper = self.b.create_block();
+        // The cell the helper fills, if the call has one.
+        self.b.append_block_param(helper, types::I32);
+        let known = enter::direct_record(m).map(enter::CallRecord::values);
+        let later = matches!(m.body, MethodBody::Bytecode(_)) && !m.is_synchronized();
+        let cell = (known.is_none() && later).then(|| {
+            let c = self.next_site;
+            self.next_site += 1;
+            c
+        });
+        let cell_arg = self.int(cell.map_or(NO_CELL, |c| c as u32) as i32);
+        let to_helper = [BlockArg::Value(cell_arg)];
+        if receiver {
+            // `null` goes to the helper, which counts the call and throws.
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            self.b.ins().brif(this, on, &[], helper, &to_helper);
+            self.b.switch_to_block(on);
+        }
+        match (known, cell) {
+            (Some((entry, id, max_locals, frame_slots)), _) => {
+                self.direct += 1;
+                let callee = Callee::Known {
+                    entry,
+                    method: id,
+                    max_locals,
+                    frame_slots,
+                };
+                self.direct_call(at, args, callee, helper, &to_helper, join);
+            }
+            (None, Some(c)) => {
+                let addr = self
+                    .b
+                    .ins()
+                    .iconst(self.ptr, (self.sites + c * CELL_BYTES) as i64);
+                let record = self.b.ins().load(self.ptr, self.flags, addr, CELL_RECORD);
+                let go = self.b.create_block();
+                self.b.ins().brif(record, go, &[], helper, &to_helper);
+                self.b.switch_to_block(go);
+                self.direct_call(at, args, Callee::Record(record), helper, &to_helper, join);
+            }
+            (None, None) => {
+                self.b.ins().jump(helper, &to_helper);
+            }
+        }
+        self.b.switch_to_block(helper);
+        let cell = self.b.block_params(helper)[0];
         let id = self.int(method.to_raw() as i32);
-        let call = self
-            .b
-            .ins()
-            .call_indirect(sig, helper, &[self.env, pc, top, id]);
-        let status = self.b.inst_results(call)[0];
-        self.after_helper(status);
+        self.call_through(at, len, id, cell, join);
+        self.b.switch_to_block(join);
+        self.reload_after_call();
     }
 
     /// A virtual or interface call at `at` of `args` slots, through the
-    /// site's cell: a receiver whose view is the one the site last called
-    /// on goes to that method through the `call` helper, any other to the
-    /// `call_site` helper, which picks the method and keeps it.
+    /// site's two cells, each for one class of receiver: a receiver whose
+    /// view is a cell's goes to the method the cell keeps for it, directly
+    /// once the cell has the method's record, else through the `call`
+    /// helper; any other receiver to the `call_site` helper, which picks
+    /// the method and keeps it.
     fn call_cached(&mut self, at: u32, args: usize) {
         let site = self.next_site;
-        self.next_site += 1;
+        self.next_site += 2;
         self.spill();
         self.store_budget();
         let len = self.stack.len();
         let receiver = self.peek(len - args, K::Ref);
-        // Both helpers take the same instruction and stack.
-        let pc = self.int(at as i32);
-        let top = self.int((self.max_locals as usize + len) as i32);
-        let sig = self.known_sig();
         let look = self.b.create_block();
-        let fast = self.b.create_block();
+        let second = self.b.create_block();
+        let hit = self.b.create_block();
+        let direct = self.b.create_block();
+        let known = self.b.create_block();
         let slow = self.b.create_block();
         let join = self.b.create_block();
+        // The cell's key, index and address.
+        self.b.append_block_param(hit, types::I64);
+        self.b.append_block_param(hit, types::I32);
+        self.b.append_block_param(hit, self.ptr);
+        // The method and the cell.
+        self.b.append_block_param(known, types::I32);
+        self.b.append_block_param(known, types::I32);
+
         let index = self.b.ins().iadd_imm_s(receiver, -1);
         let count = self
             .b
@@ -1195,35 +1300,363 @@ impl<'a, 'b> Lower<'a, 'b> {
         let view = self.b.ins().iadd(table, offset);
         let meta = self.b.ins().load(types::I32, self.flags, view, VIEW_META);
         let key = self.b.ins().iadd_imm_s(meta, 1);
-        let cell = self
-            .b
-            .ins()
-            .iconst(self.ptr, (self.sites + 8 * site) as i64);
-        let cached = self.b.ins().load(types::I64, self.flags, cell, 0);
-        let high = self.b.ins().ushr_imm_u(cached, 32);
-        let want = self.b.ins().ireduce(types::I32, high);
-        let hit = self.b.ins().icmp(IntCC::Equal, want, key);
-        self.b.ins().brif(hit, fast, &[], slow, &[]);
-
-        for (block, helper) in [
-            (fast, (enter::call as *const ()).expose_provenance()),
-            (slow, (enter::call_site as *const ()).expose_provenance()),
-        ] {
-            self.b.switch_to_block(block);
-            let last = if block == fast {
-                self.b.ins().ireduce(types::I32, cached)
-            } else {
-                self.int(site as i32)
-            };
-            let f = self.b.ins().iconst(self.ptr, helper as i64);
-            let call = self
+        for (n, (block, miss)) in [(look, second), (second, slow)].into_iter().enumerate() {
+            if n > 0 {
+                self.b.switch_to_block(block);
+            }
+            let cell = site + n;
+            let addr = self
                 .b
                 .ins()
-                .call_indirect(sig, f, &[self.env, pc, top, last]);
-            let status = self.b.inst_results(call)[0];
-            self.leave_if(status, join);
+                .iconst(self.ptr, (self.sites + cell * CELL_BYTES) as i64);
+            let kept = self.b.ins().load(types::I64, self.flags, addr, CELL_KEY);
+            let high = self.b.ins().ushr_imm_u(kept, 32);
+            let want = self.b.ins().ireduce(types::I32, high);
+            let same = self.b.ins().icmp(IntCC::Equal, want, key);
+            let index = self.int(cell as i32);
+            let to_hit = [
+                BlockArg::Value(kept),
+                BlockArg::Value(index),
+                BlockArg::Value(addr),
+            ];
+            self.b.ins().brif(same, hit, &to_hit, miss, &[]);
         }
+
+        self.b.switch_to_block(hit);
+        let (kept, cell, addr) = {
+            let p = self.b.block_params(hit);
+            (p[0], p[1], p[2])
+        };
+        let method = self.b.ins().ireduce(types::I32, kept);
+        let record = self.b.ins().load(self.ptr, self.flags, addr, CELL_RECORD);
+        let to_known = [BlockArg::Value(method), BlockArg::Value(cell)];
+        self.b.ins().brif(record, direct, &[], known, &to_known);
+
+        self.b.switch_to_block(direct);
+        self.direct_call(at, args, Callee::Record(record), known, &to_known, join);
+
+        self.b.switch_to_block(known);
+        let (method, cell) = (self.b.block_params(known)[0], self.b.block_params(known)[1]);
+        self.call_through(at, len, method, cell, join);
+
+        self.b.switch_to_block(slow);
+        let sig = self.known_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call_site as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let first = self.int(site as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, f, &[self.env, pc, top, first]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
+
         self.b.switch_to_block(join);
+        self.reload_after_call();
+    }
+
+    /// A static or special call at `at` of `args` slots, `this` among them
+    /// when `receiver`, whose target the caller did not know when it
+    /// compiled: its entry was not resolved, or its class not initialized.
+    /// The `call_step` helper runs it on the interpreter's path, which
+    /// resolves, initializes and selects, and then gives the site's cell
+    /// the target's record once compiled code may call it directly. From
+    /// then on the call is direct.
+    fn call_unknown(&mut self, at: u32, args: usize, receiver: bool) {
+        let cell = self.next_site;
+        self.next_site += 1;
+        self.spill();
+        self.store_budget();
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let helper = self.b.create_block();
+        if receiver {
+            // `null` goes to the helper, which throws.
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            self.b.ins().brif(this, on, &[], helper, &[]);
+            self.b.switch_to_block(on);
+        }
+        let addr = self
+            .b
+            .ins()
+            .iconst(self.ptr, (self.sites + cell * CELL_BYTES) as i64);
+        let record = self.b.ins().load(self.ptr, self.flags, addr, CELL_RECORD);
+        let go = self.b.create_block();
+        self.b.ins().brif(record, go, &[], helper, &[]);
+        self.b.switch_to_block(go);
+        self.direct_call(at, args, Callee::Record(record), helper, &[], join);
+
+        self.b.switch_to_block(helper);
+        let sig = self.known_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call_step as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let index = self.int(cell as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, f, &[self.env, pc, top, index]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
+        self.b.switch_to_block(join);
+        self.reload_after_call();
+    }
+
+    /// A call of `method`, an empty method such as `Object.<init>`, at
+    /// `at`, with `args` slots of arguments, `this` among them when
+    /// `receiver`. It does nothing, so the call is only counted in the
+    /// budget, with the safepoint at 0, as the interpreter counts it. Two
+    /// cases go to the `call` helper, which runs the call as the
+    /// interpreter does: a `null` receiver, which it throws for, and a
+    /// heap that asked for a collection, which the interpreter's check
+    /// after an empty method runs at once.
+    fn call_empty(&mut self, method: MethodId, at: u32, args: usize, receiver: bool) {
+        let len = self.stack.len();
+        let join = self.b.create_block();
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        if receiver {
+            let this = self.peek(len - args, K::Ref);
+            let on = self.b.create_block();
+            self.b.ins().brif(this, on, &[], slow, &[]);
+            self.b.switch_to_block(on);
+        }
+        let flag = self.env_word(ENV_GC_FLAG);
+        let asked = self.b.ins().uload8(types::I32, self.flags, flag, 0);
+        let count = self.b.create_block();
+        self.b.ins().brif(asked, slow, &[], count, &[]);
+        self.b.switch_to_block(count);
+        let back = self.count_call(at, len);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(back);
+        self.reload_after_call();
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(slow);
+        self.spill();
+        self.store_budget();
+        let id = self.int(method.to_raw() as i32);
+        let cell = self.int(NO_CELL as i32);
+        let back = self.b.create_block();
+        self.call_through(at, len, id, cell, back);
+        self.b.switch_to_block(back);
+        self.reload_after_call();
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+    }
+
+    /// Counts the call at `at` in the budget, with `len` slots of stack:
+    /// at 0 the stack is written back and the safepoint helper runs with
+    /// the frame at the call, as the interpreter's invoke has it. The
+    /// translation goes on in the block after the count. Returns the block
+    /// the safepoint goes on in, after which what it may have changed is
+    /// read again.
+    fn count_call(&mut self, at: u32, len: usize) -> Block {
+        let left = self.b.use_var(self.budget);
+        let left = self.b.ins().iadd_imm_s(left, -1);
+        self.b.def_var(self.budget, left);
+        let on = self.b.create_block();
+        let point = self.b.create_block();
+        self.b.set_cold_block(point);
+        self.b.ins().brif(left, on, &[], point, &[]);
+
+        self.b.switch_to_block(point);
+        self.spill();
+        let full = self.int(YIELD_INTERVAL as i32);
+        self.b.def_var(self.budget, full);
+        self.store_budget();
+        let sig = self.safepoint_sig();
+        let helper = self.b.ins().iconst(
+            self.ptr,
+            (enter::safepoint as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32 + 1);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, helper, &[self.env, pc, top]);
+        let status = self.b.inst_results(call)[0];
+        let back = self.b.create_block();
+        self.leave_if(status, back);
+        self.b.switch_to_block(on);
+        back
+    }
+
+    /// A direct call at `at` of `callee`, with `args` slots of arguments on
+    /// the stack, which is written back, and the budget stored. With the
+    /// host's stack below its limit, no room for one more frame in the
+    /// thread's vector or within the frame limit, or the thread's slots
+    /// ending before the callee's frame would, it goes to `slow` with
+    /// `slow_args`, the helper's path, which takes the stack from the
+    /// interpreter, grows the vector or the slots, or throws
+    /// `StackOverflowError` at this call. Otherwise it counts the call in
+    /// the budget, writes the caller's frame at the call, pushes the
+    /// callee's frame as `push_frame` does, and calls the callee's
+    /// function with the same record. Ends in `join`, or in the function's
+    /// return when the call ends it.
+    fn direct_call(
+        &mut self,
+        at: u32,
+        args: usize,
+        callee: Callee,
+        slow: Block,
+        slow_args: &[BlockArg],
+        join: Block,
+    ) {
+        let ptr = self.ptr;
+        let len = self.stack.len();
+        let (entry, method, max_locals, frame_slots) = match callee {
+            Callee::Known {
+                entry,
+                method,
+                max_locals,
+                frame_slots,
+            } => (
+                self.b.ins().iconst(ptr, entry as i64),
+                self.int(method as i32),
+                self.int(max_locals as i32),
+                self.b.ins().iconst(ptr, i64::from(frame_slots)),
+            ),
+            Callee::Record(r) => {
+                let entry = self.b.ins().load(ptr, self.flags, r, RECORD_ENTRY);
+                let method = self.b.ins().load(types::I32, self.flags, r, RECORD_METHOD);
+                let max_locals = self
+                    .b
+                    .ins()
+                    .load(types::I32, self.flags, r, RECORD_MAX_LOCALS);
+                let slots = self
+                    .b
+                    .ins()
+                    .load(types::I32, self.flags, r, RECORD_FRAME_SLOTS);
+                (entry, method, max_locals, self.b.ins().uextend(ptr, slots))
+            }
+        };
+        let env = self.env;
+        let sp = self.b.ins().get_stack_pointer(ptr);
+        let limit = self.env_word(ENV_STACK_LIMIT);
+        let low = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
+        let frames_len = self.env_word(ENV_FRAMES_LEN);
+        let cap = self.env_word(ENV_FRAMES_CAP);
+        let max = self.env_word(ENV_MAX_FRAMES);
+        let room = self.b.ins().umin(cap, max);
+        let full = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, frames_len, room);
+        // The callee's frame starts at its arguments.
+        let new_bp = self
+            .b
+            .ins()
+            .iadd_imm_s(self.bp, i64::from(self.max_locals) + (len - args) as i64);
+        let first = self.b.ins().uextend(ptr, new_bp);
+        let end = self.b.ins().iadd(first, frame_slots);
+        let slots = self.env_word(ENV_SLOTS_LEN);
+        let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, slots);
+        let bad = self.b.ins().bor(low, full);
+        let bad = self.b.ins().bor(bad, short);
+        let go = self.b.create_block();
+        self.b.ins().brif(bad, slow, slow_args, go, &[]);
+
+        self.b.switch_to_block(go);
+        let back = self.count_call(at, len);
+        let push = self.b.create_block();
+        self.b.ins().jump(push, &[]);
+        // A collection there moved no slot, and the frames are as they
+        // were: only the budget is read again. The views are forgotten
+        // after the call.
+        self.b.switch_to_block(back);
+        self.reload_budget();
+        self.b.ins().jump(push, &[]);
+
+        self.b.switch_to_block(push);
+        let frames = self.env_word(ENV_FRAMES);
+        let offset = self.b.ins().imul_imm_u(frames_len, FRAME_BYTES);
+        let frame = self.b.ins().iadd(frames, offset);
+        // The caller's frame, below the callee's: at the call, with its
+        // stack ending where the arguments start, as `exec::call` leaves
+        // it, for a trace and for the interpreter's return.
+        let below = |field: i32| (i64::from(field) - FRAME_BYTES) as i32;
+        let pc = self.int(at as i32 + 1);
+        self.b.ins().store(self.flags, pc, frame, below(FRAME_PC));
+        self.b
+            .ins()
+            .store(self.flags, new_bp, frame, below(FRAME_SP));
+        let zero = self.int(0);
+        let sp = self.b.ins().iadd(new_bp, max_locals);
+        self.b.ins().store(self.flags, method, frame, FRAME_METHOD);
+        self.b.ins().store(self.flags, zero, frame, FRAME_PC);
+        self.b.ins().store(self.flags, new_bp, frame, FRAME_BP);
+        self.b.ins().store(self.flags, sp, frame, FRAME_SP);
+        self.b.ins().store(self.flags, zero, frame, FRAME_SYNC);
+        self.b.ins().store(self.flags, zero, frame, FRAME_NATIVE);
+        let pushed = self.b.ins().iadd_imm_s(frames_len, 1);
+        self.b.ins().store(self.flags, pushed, env, ENV_FRAMES_LEN);
+        self.store_budget();
+        let sig = self.code_sig();
+        let call = self.b.ins().call_indirect(sig, entry, &[env, new_bp, zero]);
+        let status = self.b.inst_results(call)[0];
+        let returned = self.b.create_block();
+        let other = self.b.create_block();
+        self.b.set_cold_block(other);
+        self.b.ins().brif(status, other, &[], returned, &[]);
+
+        // The callee returned, with its result in its first slots: its
+        // frame is popped, as a return pops it.
+        self.b.switch_to_block(returned);
+        self.b
+            .ins()
+            .store(self.flags, frames_len, env, ENV_FRAMES_LEN);
+        self.b.ins().jump(join, &[]);
+
+        // It left for the interpreter, or threw: the helper finishes it.
+        self.b.switch_to_block(other);
+        let sig = self.finish_sig();
+        let f = self.b.ins().iconst(
+            ptr,
+            (enter::finish_call as *const ()).expose_provenance() as i64,
+        );
+        let call = self.b.ins().call_indirect(sig, f, &[env, status]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
+    }
+
+    /// The word of the record at `at`, an address or a count.
+    fn env_word(&mut self, at: i32) -> Value {
+        self.b.ins().load(self.ptr, self.flags, self.env, at)
+    }
+
+    /// Calls the `call` helper for the call at `at`, with `len` slots of
+    /// stack written back, of `method`, filling cell `cell`; then goes to
+    /// `join`, unless the helper's status ends the function.
+    fn call_through(&mut self, at: u32, len: usize, method: Value, cell: Value, join: Block) {
+        let sig = self.call_sig();
+        let f = self.b.ins().iconst(
+            self.ptr,
+            (enter::call as *const ()).expose_provenance() as i64,
+        );
+        let pc = self.int(at as i32);
+        let top = self.int((self.max_locals as usize + len) as i32);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, f, &[self.env, pc, top, method, cell]);
+        let status = self.b.inst_results(call)[0];
+        self.leave_if(status, join);
+    }
+
+    /// Reads again what a call may have changed: the slots' address and
+    /// the budget, and forgets the views, since a collection may have
+    /// freed their objects.
+    fn reload_after_call(&mut self) {
         self.reload_base();
         self.reload_budget();
         self.forget_views();
@@ -1245,6 +1678,50 @@ impl<'a, 'b> Lower<'a, 'b> {
         s
     }
 
+    /// The `call` helper's signature: the record, the instruction, the
+    /// stack's top, the method and the cell.
+    fn call_sig(&mut self) -> SigRef {
+        if let Some(s) = self.call {
+            return s;
+        }
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(self.ptr));
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(types::I32));
+        }
+        sig.returns.push(AbiParam::new(types::I32));
+        let s = self.b.import_signature(sig);
+        self.call = Some(s);
+        s
+    }
+
+    /// `finish_call`'s signature: the record and the callee's status.
+    fn finish_sig(&mut self) -> SigRef {
+        if let Some(s) = self.finish {
+            return s;
+        }
+        let call_conv = self.b.func.signature.call_conv;
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(self.ptr));
+        sig.params.push(AbiParam::new(types::I32));
+        sig.returns.push(AbiParam::new(types::I32));
+        let s = self.b.import_signature(sig);
+        self.finish = Some(s);
+        s
+    }
+
+    /// The signature of every compiled method's function, this one's.
+    fn code_sig(&mut self) -> SigRef {
+        if let Some(s) = self.callee {
+            return s;
+        }
+        let sig = self.b.func.signature.clone();
+        let s = self.b.import_signature(sig);
+        self.callee = Some(s);
+        s
+    }
+
     /// A call of method entry `index` at `at`, `static` or not: through
     /// the interpreter's call path, with the arguments in the slots where
     /// the callee's frame starts, and the result where its return leaves
@@ -1261,12 +1738,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         if args > self.stack.len() {
             return Err(Unfit::Refused);
         }
-        match self.known_target(insn, index) {
-            Some(method) => self.call_known(method, at),
+        let machine = self.machine;
+        match known_target(machine.pool, machine.state, machine.methods, insn) {
+            Some(method) => self.call_known(method, at, args, receiver),
             None if matches!(insn, I::InvokeVirtual(_) | I::InvokeInterface(_)) => {
                 self.call_cached(at, args);
             }
-            None => self.step(at),
+            None => self.call_unknown(at, args, receiver),
         }
         self.drop_slots(args);
         if let Some(k) = K::of_kind(ret) {
@@ -1547,9 +2025,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().br_table(entry, jt);
 
         // The method's start: `this` and the parameters from their slots.
+        // The other locals are `Void`, as `push_frame` leaves them: a
+        // direct call pushes the frame without touching them, and nothing
+        // looks at them before this.
         self.b.switch_to_block(start);
         let initial: Vec<Slot> = self.kinds.initial().to_vec();
         self.load_locals(&initial);
+        for n in initial.len() as u32..self.max_locals {
+            self.write_void(n);
+        }
         let first = self.block(0);
         self.b.ins().jump(first, &[]);
 

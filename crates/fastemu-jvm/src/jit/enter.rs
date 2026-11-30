@@ -20,19 +20,28 @@
 //! - [`PANICKED`]: a helper panicked; the payload is in the record, and
 //!   the panic goes on unwinding once compiled code has returned, so no
 //!   unwinding ever crosses it.
+//!
+//! Compiled code calls a compiled method directly, without a helper, when
+//! it can: it pushes the callee's [`Frame`] itself, in the spare capacity
+//! of the thread's vector of frames, and calls the callee's function with
+//! the same record. The record counts the frames compiled code sees
+//! ([`JitEnv::frames_len`]), and Rust gives the vector that length before
+//! it looks at it, in [`context`] and in [`run`]. So a helper, a
+//! collection, a trace or a panic sees exactly the frames compiled code
+//! pushed, as if the interpreter had pushed them.
 
 use std::any::Any;
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::code::Chunk;
-use crate::class::{MethodBody, MethodId};
+use crate::class::{Method, MethodBody, MethodId, RtPool};
 use crate::ctx::{Ctx, Throw};
 use crate::heap::{KIND_BITS, NO_CLASS};
 use crate::interp::{Fault, Insn, exec};
-use crate::thread::YIELD_INTERVAL;
+use crate::thread::{Frame, YIELD_INTERVAL};
 
 /// The method returned.
 pub(crate) const RETURNED: u32 = 0;
@@ -68,6 +77,24 @@ pub(crate) struct JitEnv {
     /// there are. They grow as classes load, which a helper can do.
     statics: usize,
     statics_len: u32,
+    /// The address of the thread's frame 0, and the frames compiled code
+    /// sees: the vector's, and those its direct calls pushed past them.
+    /// Helpers refresh both, since the vector grows.
+    frames: usize,
+    frames_len: usize,
+    /// The frames the vector holds without growing, and the most a thread
+    /// may have. A direct call needs one below both.
+    frames_cap: usize,
+    max_frames: usize,
+    /// The thread's slots; a direct call needs its callee's frame below.
+    slots_len: usize,
+    /// The address on the host thread's stack below which a call goes
+    /// through the helpers, which run the callee in the interpreter: the
+    /// rule of [`super::has_room`].
+    stack_limit: usize,
+    /// The address of the heap's flag that asks for a collection, a byte
+    /// that only a thread holding the VM lock changes.
+    gc_flag: usize,
     /// The `Ctx` of the thread, for the helpers.
     ctx: usize,
     panic: Option<Box<dyn Any + Send>>,
@@ -82,15 +109,46 @@ pub(crate) const ENV_VIEWS: i32 = offset_of!(JitEnv, views) as i32;
 pub(crate) const ENV_VIEWS_LEN: i32 = offset_of!(JitEnv, views_len) as i32;
 pub(crate) const ENV_STATICS: i32 = offset_of!(JitEnv, statics) as i32;
 pub(crate) const ENV_STATICS_LEN: i32 = offset_of!(JitEnv, statics_len) as i32;
+pub(crate) const ENV_FRAMES: i32 = offset_of!(JitEnv, frames) as i32;
+pub(crate) const ENV_FRAMES_LEN: i32 = offset_of!(JitEnv, frames_len) as i32;
+pub(crate) const ENV_FRAMES_CAP: i32 = offset_of!(JitEnv, frames_cap) as i32;
+pub(crate) const ENV_MAX_FRAMES: i32 = offset_of!(JitEnv, max_frames) as i32;
+pub(crate) const ENV_SLOTS_LEN: i32 = offset_of!(JitEnv, slots_len) as i32;
+pub(crate) const ENV_STACK_LIMIT: i32 = offset_of!(JitEnv, stack_limit) as i32;
+pub(crate) const ENV_GC_FLAG: i32 = offset_of!(JitEnv, gc_flag) as i32;
+
+/// Where compiled code writes the fields of a [`Frame`], and its size.
+pub(crate) const FRAME_BYTES: i64 = size_of::<Frame>() as i64;
+pub(crate) const FRAME_METHOD: i32 = offset_of!(Frame, method) as i32;
+pub(crate) const FRAME_PC: i32 = offset_of!(Frame, pc) as i32;
+pub(crate) const FRAME_BP: i32 = offset_of!(Frame, bp) as i32;
+pub(crate) const FRAME_SP: i32 = offset_of!(Frame, sp) as i32;
+/// `sync`, then `native`, which compiled code clears with a word of 0
+/// each, the second over the padding: `None` and `false` are zeros.
+pub(crate) const FRAME_SYNC: i32 = offset_of!(Frame, sync) as i32;
+pub(crate) const FRAME_NATIVE: i32 = offset_of!(Frame, native) as i32;
+
+// A frame compiled code pushes has no destructor to run when the vector's
+// length drops past it, and its last two words are `sync`, `native` and
+// padding.
+const _: () = assert!(!std::mem::needs_drop::<Frame>());
+const _: () = assert!(FRAME_NATIVE == FRAME_SYNC + 4);
+const _: () = assert!(FRAME_NATIVE as i64 + 4 == FRAME_BYTES);
 
 impl JitEnv {
     /// Reads again the addresses that can change while Java runs: the
-    /// thread's slots, the heap's views and the static values.
+    /// thread's slots and frames, the heap's views and the static values.
     fn refresh(&mut self, ctx: &mut Ctx<'_>) {
-        self.slots = ctx.thread.slots.as_mut_ptr().expose_provenance();
+        let t = &mut *ctx.thread;
+        self.slots = t.slots.as_mut_ptr().expose_provenance();
+        self.slots_len = t.slots.len();
+        self.frames = t.frames.as_mut_ptr().expose_provenance();
+        self.frames_len = t.frames.len();
+        self.frames_cap = t.frames.capacity();
         let (views, views_len) = ctx.state.heap.views_table();
         self.views = views;
         self.views_len = views_len;
+        self.gc_flag = ctx.state.heap.gc_flag();
         let statics = &mut ctx.state.classes.statics;
         self.statics = statics.as_mut_ptr().expose_provenance();
         // Classes count 512 bytes each against the class limit and a
@@ -99,37 +157,106 @@ impl JitEnv {
     }
 }
 
+/// What compiled code reads to call a compiled method directly: the
+/// method's code, its id and the shape of its frame. It never changes, and
+/// it lives at a fixed address, in the method's boxed [`Compiled`], for as
+/// long as the machine.
+#[repr(C)]
+pub(crate) struct CallRecord {
+    /// The address of the method's function.
+    entry: usize,
+    method: u32,
+    /// The method's locals, where its operand stack starts.
+    max_locals: u32,
+    /// The slots from the frame's first that its call reserves, as
+    /// `push_frame` does: the locals, the operand stack and 2.
+    frame_slots: u32,
+}
+
+pub(crate) const RECORD_ENTRY: i32 = offset_of!(CallRecord, entry) as i32;
+pub(crate) const RECORD_METHOD: i32 = offset_of!(CallRecord, method) as i32;
+pub(crate) const RECORD_MAX_LOCALS: i32 = offset_of!(CallRecord, max_locals) as i32;
+pub(crate) const RECORD_FRAME_SLOTS: i32 = offset_of!(CallRecord, frame_slots) as i32;
+
+impl CallRecord {
+    /// The record's values, for a call compiled code makes to a constant
+    /// target: the entry, the method, its locals and its frame's slots.
+    pub(crate) fn values(&self) -> (usize, u32, u32, u32) {
+        (self.entry, self.method, self.max_locals, self.frame_slots)
+    }
+}
+
+/// The record of `m` if compiled code may call it directly: it has
+/// compiled code, which only bytecode has, and it is not synchronized, so
+/// the call takes no monitor.
+pub(crate) fn direct_record(m: &Method) -> Option<&CallRecord> {
+    if m.is_synchronized() {
+        return None;
+    }
+    m.jit.compiled().map(|code| &code.record)
+}
+
+/// A call site's cell, which the code reads at its address. A call of a
+/// known target has one; a virtual or interface call two, for two classes
+/// of receivers.
+#[repr(C)]
+pub(crate) struct Cell {
+    /// At a virtual or interface call: the receiver's view `meta` plus 1 in
+    /// the high half, and the method the call took for it in the low half;
+    /// 0 before the first call. Unused at a call of a known target.
+    key: AtomicU64,
+    /// The address of the method's [`CallRecord`] once compiled code may
+    /// call it directly, else 0.
+    record: AtomicUsize,
+}
+
+impl Cell {
+    pub(crate) fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            record: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub(crate) const CELL_BYTES: usize = size_of::<Cell>();
+pub(crate) const CELL_KEY: i32 = offset_of!(Cell, key) as i32;
+pub(crate) const CELL_RECORD: i32 = offset_of!(Cell, record) as i32;
+/// The cell a helper gets for a call that has none to fill.
+pub(crate) const NO_CELL: u32 = u32::MAX;
+
 /// A compiled method: its code and what running it needs.
 pub(crate) struct Compiled {
     chunk: Chunk<'static>,
     /// The loop headers it can be entered at, as instruction indices,
     /// increasing. Entry `k + 1` is `headers[k]`.
     headers: Box<[u32]>,
-    /// The method's locals, where its operand stack starts.
-    max_locals: u32,
-    /// The slots from the frame's first that the code may touch.
-    slots: u32,
-    /// One cell for each virtual and interface call of the method, which
-    /// the code reads at its address: the receiver's view `meta` plus 1
-    /// in the high half, and the method the call took for it in the low
-    /// half; 0 before the first call. The memory is a box of its own, so
-    /// its address holds while the code lives.
-    sites: Box<[AtomicU64]>,
+    record: CallRecord,
+    /// The cells of the method's call sites, whose addresses the code
+    /// holds. The memory is a box of its own, so the addresses hold while
+    /// the code lives.
+    sites: Box<[Cell]>,
 }
 
 impl Compiled {
     pub(crate) fn new(
         chunk: Chunk<'static>,
         headers: Vec<u32>,
+        method: MethodId,
         max_locals: u16,
         max_stack: u16,
-        sites: Box<[AtomicU64]>,
+        sites: Box<[Cell]>,
     ) -> Self {
+        let record = CallRecord {
+            entry: chunk.entry(),
+            method: method.to_raw(),
+            max_locals: u32::from(max_locals),
+            frame_slots: u32::from(max_locals) + u32::from(max_stack) + 2,
+        };
         Self {
             chunk,
             headers: headers.into_boxed_slice(),
-            max_locals: u32::from(max_locals),
-            slots: u32::from(max_locals) + u32::from(max_stack),
+            record,
             sites,
         }
     }
@@ -160,11 +287,18 @@ pub(crate) enum Outcome {
 pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outcome, Fault> {
     debug_assert!(entry as usize <= code.headers.len(), "an entry of the code");
     let t = &mut *ctx.thread;
-    let bp = t.frames.last().expect("compiled code runs in a frame").bp;
+    let depth = t.frames.len();
+    let frame = t.frames.last().expect("compiled code runs in a frame");
+    debug_assert_eq!(
+        frame.method.to_raw(),
+        code.record.method,
+        "the code's frame"
+    );
+    let bp = frame.bp;
     // `push_frame` reserved the frame's locals and stack. Compiled code
     // reaches no slot past them.
     assert!(
-        bp as usize + code.slots as usize <= t.slots.len(),
+        bp as usize + code.record.frame_slots as usize <= t.slots.len(),
         "a compiled frame has its slots"
     );
     let budget = t.budget;
@@ -177,6 +311,13 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
         views: 0,
         statics: 0,
         statics_len: 0,
+        frames: 0,
+        frames_len: 0,
+        frames_cap: 0,
+        max_frames: ctx.shared.config.max_frames,
+        slots_len: 0,
+        stack_limit: ctx.stack_floor.saturating_add(super::STACK_ROOM),
+        gc_flag: 0,
         ctx: 0,
         panic: None,
     };
@@ -186,22 +327,33 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, code: &Compiled, entry: u32) -> Result<Outc
     // SAFETY: the chunk holds the function Cranelift made for the method
     // of this frame with this signature, in the host's default calling
     // convention, which is C's, and it is executable while `code` lives.
-    // It reads and writes `env` and the frame's `code.slots` slots from
+    // It reads and writes `env` and the frame's `frame_slots` slots from
     // `bp`, which the thread's buffer holds (checked above), and calls
-    // only the helpers of this module. Nothing else touches the buffer or
-    // `ctx` until it returns: the helpers reach `ctx` through `env.ctx`,
-    // derived from the only reference to it, which waits meanwhile.
+    // only the helpers of this module and compiled methods with the same
+    // record. A direct call writes its callee's frame below
+    // `env.frames_cap` of the thread's vector of frames and its slots
+    // below `env.slots_len`, which compiled code checks first. Nothing
+    // else touches the buffers or `ctx` until it returns: the helpers
+    // reach `ctx` through `env.ctx`, derived from the only reference to
+    // it, which waits meanwhile.
     let function = unsafe {
         std::mem::transmute::<*const u8, extern "C" fn(*mut JitEnv, u32, u32) -> u32>(start)
     };
     let status = function(&raw mut env, bp, entry);
+    mirror(ctx, &env);
     ctx.thread.budget = env.budget;
+    // Every direct call the code made has returned into it, or ended in
+    // its caller's helper, which runs the callee to its end.
+    debug_assert!(
+        status == PANICKED || ctx.thread.frames.len() == depth,
+        "compiled code ends in its own frame"
+    );
     match status {
         RETURNED => Ok(Outcome::Returned),
         EXITED => {
             let frame = ctx.thread.frames.last_mut().expect("the frame is on top");
             frame.pc = env.exit_pc;
-            frame.sp = bp + code.max_locals + env.exit_depth;
+            frame.sp = bp + code.record.max_locals + env.exit_depth;
             Ok(Outcome::Exited)
         }
         THROWN => Err(ctx
@@ -233,7 +385,32 @@ unsafe fn context<'a>(env: *mut JitEnv) -> (&'a mut JitEnv, &'a mut Ctx<'a>) {
     // not use until the compiled code returns, so this is the only
     // reference to it for as long as the helper runs.
     let ctx = unsafe { &mut *ctx };
+    mirror(ctx, env);
     (env, ctx)
+}
+
+/// Gives the thread's vector of frames the length compiled code left in
+/// `env`: longer by the frames its direct calls pushed past the vector's
+/// length, or shorter when callees it pushed have returned since Rust
+/// last looked. Rust runs this before it looks at the frames, at a helper
+/// and when the code returns to [`run`].
+fn mirror(ctx: &mut Ctx<'_>, env: &JitEnv) {
+    let frames = &mut ctx.thread.frames;
+    debug_assert_eq!(frames.as_ptr().addr(), env.frames, "the record's frames");
+    assert!(
+        env.frames_len <= frames.capacity(),
+        "compiled code pushes frames within the vector"
+    );
+    // SAFETY: every frame from the vector's length to `env.frames_len` was
+    // written whole by compiled code, which pushes a frame below
+    // `frames_cap`, read from this vector's capacity since the vector last
+    // changed (every helper refreshes the record), writes all of its
+    // fields and only then counts it in `frames_len`. A frame is plain
+    // data with no destructor (asserted with the offsets above), so a
+    // length below the old one leaves nothing to drop, and the bytes
+    // compiled code writes are a valid `Frame`: ids and indices, `None`
+    // as 0 for `sync`, `false` as 0 for `native`.
+    unsafe { frames.set_len(env.frames_len) };
 }
 
 /// Compiled code's safepoint, when its budget runs out on a backward
@@ -327,6 +504,59 @@ fn step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32) -> Result<(), Fault> {
     after_call(ctx, fi, called)
 }
 
+/// Runs call instruction `pc` of the frame on top on the interpreter's
+/// path, as [`step`] does, for a static or special call whose target
+/// compiled code did not know when it compiled. Then call site cell
+/// `cell` of the frame's code takes the target's record, once the call's
+/// entry is resolved and its class initialized, if compiled code may call
+/// the target directly. Returns 0 to go on, or [`THROWN`] or
+/// [`PANICKED`].
+pub(crate) extern "C" fn call_step(env: *mut JitEnv, pc: u32, top: u32, cell: u32) -> u32 {
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        call_step_in(ctx, pc, top, cell)
+    }));
+    finish(env, ctx, outcome)
+}
+
+fn call_step_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, cell: u32) -> Result<(), Fault> {
+    let shared = ctx.shared;
+    let (fi, mut sp) = write_back(ctx, pc, top);
+    count_call(ctx)?;
+    let m = shared.methods.method(ctx.thread.frames[fi].method);
+    let (Some(Ok(code)), Some(pool)) = (m.code(), m.pool()) else {
+        unreachable!("compiled code runs in a frame of decoded bytecode")
+    };
+    let insn = code.insns[pc as usize].plain();
+    let cell = m
+        .jit
+        .compiled()
+        .and_then(|compiled| compiled.sites.get(cell as usize));
+    // Before the call, for a target known already, so that a recursion's
+    // next level calls it directly; and after it, which resolves the entry
+    // and initializes the class.
+    keep_known(ctx, cell, pool, insn);
+    let called = exec::step(ctx, fi, pool, insn, &mut sp);
+    keep_known(ctx, cell, pool, insn);
+    after_call(ctx, fi, called)
+}
+
+/// Lets `cell` call the target of call `insn` directly, if the target is
+/// known now: see [`keep`].
+fn keep_known(ctx: &Ctx<'_>, cell: Option<&Cell>, pool: &RtPool, insn: Insn) {
+    let Some(cell) = cell else {
+        return;
+    };
+    let methods = &ctx.shared.methods;
+    if let Some(target) = super::lower::known_target(pool, &ctx.state, methods, insn) {
+        keep(ctx, cell, 0, methods.method(target));
+    }
+}
+
 /// Writes the frame on top back at instruction `pc` with `top` slots,
 /// as the interpreter has it while it runs the instruction: a trace names
 /// `pc`, and a collection sees the whole stack. Returns the frame's index
@@ -376,25 +606,28 @@ fn after_call(ctx: &mut Ctx<'_>, fi: usize, called: Result<bool, Fault>) -> Resu
 
 /// Calls `method`, which instruction `pc` of the frame on top calls
 /// without a choice: a static method of a class that is initialized, the
-/// method an `invokespecial` selected once, or a final or private one.
+/// method an `invokespecial` selected once, or a final or private one; or
+/// the method a virtual or interface site keeps for the receiver's class.
 /// It runs as the interpreter's call does once it has selected the
-/// method, so the stack is as for `step`. Returns 0 to go on, or
+/// method, so the stack is as for `step`. Then call site cell `cell` of
+/// the frame's code, or none for [`NO_CELL`], takes the method's record
+/// if compiled code may call it directly. Returns 0 to go on, or
 /// [`THROWN`] or [`PANICKED`].
-pub(crate) extern "C" fn call(env: *mut JitEnv, pc: u32, top: u32, method: u32) -> u32 {
+pub(crate) extern "C" fn call(env: *mut JitEnv, pc: u32, top: u32, method: u32, cell: u32) -> u32 {
     // SAFETY: only compiled code calls this, with the record `run` passed
     // it.
     let (env, ctx) = unsafe { context(env) };
     let budget = env.budget;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         ctx.thread.budget = budget;
-        call_in(ctx, pc, top, MethodId::from_raw(method))
+        call_in(ctx, pc, top, MethodId::from_raw(method), cell)
     }));
     finish(env, ctx, outcome)
 }
 
 /// Calls through virtual or interface call site `site` of the frame on
-/// top, at instruction `pc`, when the receiver is not the one the site
-/// last called on: picks the method as the interpreter does, remembers it
+/// top, at instruction `pc`, when neither of its two cells holds the
+/// receiver's class: picks the method as the interpreter does, keeps it
 /// for the receiver's class, and calls it as [`call`] does. Returns 0 to
 /// go on, or [`THROWN`] or [`PANICKED`].
 pub(crate) extern "C" fn call_site(env: *mut JitEnv, pc: u32, top: u32, site: u32) -> u32 {
@@ -420,16 +653,28 @@ fn site_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, site: usize) -> Result<(), Faul
     let insn = code.insns[pc as usize].plain();
     let target = exec::select(ctx, pool, insn, sp)?;
     // The method a call picks depends on the receiver's class alone, and
-    // a class never changes, so the site keeps it for that class. A class
-    // whose id the view does not hold is not kept.
+    // a class never changes, so the site keeps it for that class: in its
+    // first cell while that is empty, else in its second. A class whose
+    // id the view does not hold is not kept.
+    let mut kept = None;
     if let (Some(compiled), Some(receiver)) = (
         m.jit.compiled(),
         ctx.thread.slots[sp - target.arg_slots as usize].obj(),
     ) {
         let meta = ctx.state.heap.view_meta(receiver);
-        if meta >> KIND_BITS != NO_CLASS {
-            let cell = (u64::from(meta + 1) << 32) | u64::from(target.id.to_raw());
-            compiled.sites[site].store(cell, Ordering::Relaxed);
+        if meta >> KIND_BITS != NO_CLASS
+            && let Some(cells) = compiled.sites.get(site..site + 2)
+        {
+            let key = (u64::from(meta + 1) << 32) | u64::from(target.id.to_raw());
+            let cell = if cells[0].key.load(Ordering::Relaxed) == 0 {
+                &cells[0]
+            } else {
+                &cells[1]
+            };
+            cell.record.store(0, Ordering::Relaxed);
+            cell.key.store(key, Ordering::Relaxed);
+            keep(ctx, cell, key, target);
+            kept = Some((cell, key));
         }
     }
     let called = exec::call(ctx, fi, target, &mut sp).and_then(|pushed| {
@@ -438,10 +683,13 @@ fn site_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, site: usize) -> Result<(), Faul
         }
         Ok(pushed)
     });
+    if let Some((cell, key)) = kept {
+        keep(ctx, cell, key, target);
+    }
     after_call(ctx, fi, called)
 }
 
-fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(), Fault> {
+fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId, cell: u32) -> Result<(), Fault> {
     let shared = ctx.shared;
     let (fi, mut sp) = write_back(ctx, pc, top);
     count_call(ctx)?;
@@ -456,13 +704,88 @@ fn call_in(ctx: &mut Ctx<'_>, pc: u32, top: u32, method: MethodId) -> Result<(),
         exec::after_native(ctx, fi, sp)?;
         return Ok(());
     }
+    // The cell, and the receiver's class it is for, read before the call,
+    // which may use the site again for another class. A target with code
+    // is kept at once, so that a recursion's next level calls it directly.
+    let kept = shared
+        .methods
+        .method(ctx.thread.frames[fi].method)
+        .jit
+        .compiled()
+        .and_then(|code| code.sites.get(cell as usize))
+        .map(|c| (c, c.key.load(Ordering::Relaxed)));
+    if let Some((c, key)) = kept {
+        keep(ctx, c, key, m);
+    }
     let called = exec::call(ctx, fi, m, &mut sp).and_then(|pushed| {
         if !pushed {
             exec::after_native(ctx, fi, sp)?;
         }
         Ok(pushed)
     });
+    if let Some((c, key)) = kept {
+        keep(ctx, c, key, m);
+    }
     after_call(ctx, fi, called)
+}
+
+/// Lets call site cell `cell` call `target` directly from its next call
+/// on, when compiled code may: `target` has compiled code, which it may
+/// get at the call itself, so the helpers ask before and after it, and
+/// takes no monitor, and the cell still holds `key`, the receiver's class
+/// the call took `target` for (0 at a call of a known target).
+fn keep(ctx: &Ctx<'_>, cell: &Cell, key: u64, target: &Method) {
+    if cell.key.load(Ordering::Relaxed) != key {
+        return;
+    }
+    let Some(record) = direct_record(target) else {
+        return;
+    };
+    let record = ptr::from_ref(record).expose_provenance();
+    if cell.record.swap(record, Ordering::Relaxed) != record {
+        ctx.shared.jit.count_direct(1);
+    }
+}
+
+/// What follows a direct call from compiled code that did not return:
+/// the callee, the frame on top, left its code for the interpreter
+/// ([`EXITED`]) or threw ([`THROWN`]), and its caller's frame is written
+/// back at the call. As [`after_call`] does for a callee a helper called,
+/// the interpreter runs the callee from where it left, or throws its fault
+/// from it, so the callee's handlers come first, until it returns into
+/// the caller, with its result where the return leaves it. A [`PANICKED`]
+/// goes on up. Returns 0 to go on, or [`THROWN`] or [`PANICKED`].
+pub(crate) extern "C" fn finish_call(env: *mut JitEnv, status: u32) -> u32 {
+    if status == PANICKED {
+        return PANICKED;
+    }
+    // SAFETY: only compiled code calls this, with the record `run` passed
+    // it.
+    let (env, ctx) = unsafe { context(env) };
+    let budget = env.budget;
+    let (exit_pc, exit_depth) = (env.exit_pc, env.exit_depth);
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        ctx.thread.budget = budget;
+        let shared = ctx.shared;
+        let t = &mut *ctx.thread;
+        let fi = t.frames.len() - 2;
+        if status == EXITED {
+            let frame = t.frames.last_mut().expect("the callee's frame");
+            let code = shared
+                .methods
+                .method(frame.method)
+                .jit
+                .compiled()
+                .expect("a direct callee has compiled code");
+            frame.pc = exit_pc;
+            frame.sp = frame.bp + code.record.max_locals + exit_depth;
+            shared.jit.count_exit();
+        } else if t.pending.is_none() {
+            t.pending = Some(Box::new(Fault::Throw(Throw::Stop)));
+        }
+        after_call(ctx, fi, Ok(true))
+    }));
+    finish(env, ctx, outcome)
 }
 
 /// `frem`: Java's remainder of floats is Rust's.

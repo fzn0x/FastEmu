@@ -150,7 +150,7 @@ vm.spawn("main", |ctx| {
 | `clock()` | The machine's run time, a `VmClock` (see [Run time](#run-time)). |
 | `activity()` | What the threads are doing now: an `Activity` with the live threads, those waiting for something to happen (a sleep, `Object.wait`, `Thread.join`, posted work, a pause, or a wait marked with `Ctx::wait_without_lock`), those waiting for a lock (a monitor, or a class another thread initializes), and the posted tasks. `is_idle()` holds when there are threads, every one waits, and no task is posted. For tools that tell a game waiting on a still screen from a stuck one. |
 | `thread_count`, `exit_code`, `heap_stats`, `flush_output` | Status. |
-| `jit_stats()` | What the compiler has done: a `JitStats` with the mode the machine runs in, the methods that became hot by their calls and by their loops, those compiled, refused and failed, the exits to the interpreter, the loops entered from it, the bytes of code held and the time spent compiling. Takes no lock. |
+| `jit_stats()` | What the compiler has done: a `JitStats` with the mode the machine runs in, the methods that became hot by their calls and by their loops, those compiled, refused and failed, the exits to the interpreter, the loops entered from it, the call sites that call compiled code directly, the bytes of code held and the time spent compiling. Takes no lock. |
 | `downgrade()` | A `WeakVm`, which does not keep the machine alive. `WeakVm::upgrade` gives a `Vm` while anything holds the machine; `WeakVm::is_freed` says whether nothing does, without holding it. |
 
 `Vm` methods take the VM lock, so they are for host threads only. Native
@@ -1219,11 +1219,13 @@ method's first locals and for the locals and stack of every frame.
 With the `jit` feature, on by default, a method that runs often compiles
 to machine code with Cranelift 0.137.1. The code runs in the
 interpreter's own frame. It does arithmetic, locals and branches itself,
-and reads and writes fields, statics and array elements in place,
-through checked views of the heap. It makes objects and arrays through
-a helper that does only what the interpreter's allocation does when it
-need not collect. Calls, casts, throws, monitors and any allocation that
-needs more go through the interpreter's own Rust code, called from
+reads and writes fields, statics and array elements in place, through
+checked views of the heap, and calls other compiled methods directly,
+pushing their frames itself. It makes objects and arrays through a
+helper that does only what the interpreter's allocation does when it
+need not collect. Other calls, casts, throws, monitors and any
+allocation that needs more go through the interpreter's own Rust code,
+called from
 compiled code, so they count, limit and throw as they always do. The
 code leaves its method to the interpreter only when a check fails.
 
@@ -1395,28 +1397,73 @@ stored such a value in a field or a static.
 
 **Calls from compiled code.** An invoke writes the stack back, with the
 arguments in the slots where the callee's frame starts, as in the
-interpreter, and calls a helper. The helper counts the call in the
+interpreter. A call of a compiled method then goes straight to its
+code, and compiled code pushes the callee's frame itself, as the
+interpreter's call would: the caller's frame is written at the call,
+with its stack ending where the arguments start, and the callee's
+frame, with its method id, its first slot and its stack after its
+locals, goes on the thread's vector of frames, past the frames Rust has
+counted. The record `env` counts the frames compiled code sees, and
+Rust gives the vector that length before it looks at it, in every
+helper and when compiled code returns. So a trace, the collector and
+the interpreter see the frames the interpreter would have pushed. The
+callee's function runs with the same record, and its start sets its
+locals past the arguments to `Void`, as `push_frame` does. When it
+returns, its frame is popped and its result is where its return leaves
+it; nothing more runs, as after a return in the interpreter. When it
+leaves its code for the interpreter, or throws, a helper finishes it:
+the interpreter runs the callee from where it left, or throws from its
+frame, so its handlers come first, until it returns into the caller.
+
+A direct call first checks what the interpreter's call would: that the
+thread has the stack, as below, that one more frame fits the frame
+limit and the vector's room, and that the thread's slots hold the
+callee's frame. With any of them short, the call goes through the
+helper, which grows the vector or the slots, runs the callee in the
+interpreter, or throws `StackOverflowError` at the same call, with the
+same trace. Then it takes one off the safepoint budget, as every call
+does, with the safepoint at 0. A synchronized method, a native, an
+empty method and a method without code are never called directly.
+
+Any other call goes through a helper, which counts the call in the
 budget, picks the method and calls it as the interpreter does, so
 natives, empty methods and synchronized methods run as they do from
 bytecode, the frame limit throws `StackOverflowError` and a static call
 initializes its class. A callee with compiled code runs in it; one
 without runs in the interpreter until it returns. Its result comes back
-where its return leaves it. A known target is called without being
-selected again: a static method of a class that was initialized when
-the caller compiled, the method an `invokespecial` selected, and a final
-or private method. Every other virtual or interface call site keeps,
-in a cell of the method's code, the receiver's view and the method it
-took for that receiver: a method depends on the receiver's class alone,
-and a class never changes. A receiver whose view is the one the site saw
-goes to that method without a selection, and any other is selected as
-in the interpreter and kept. A native that compiled code calls runs from
-the helper at once, with the same arguments, frame and result as from
-the interpreter's call. So a call of a library method costs less from
-compiled code than from the interpreter.
+where its return leaves it.
+
+A known target is called without being selected again: a static method
+of a class that was initialized when the caller compiled, the method an
+`invokespecial` selected, and a final or private method. If it had
+compiled code when the caller compiled, the call goes to that code as a
+constant. Otherwise the site keeps a cell for the target's call record,
+its entry, method id and frame size, which the helper fills once the
+target has code. A static or special call whose entry was not resolved,
+or whose class was not initialized, when the caller compiled runs on
+the interpreter's path until it is, and then keeps its target in a cell
+the same way. Every virtual or interface call site keeps two cells,
+each with the view of one class of receivers and the method the call
+took for it: a method depends on the receiver's class alone, and a
+class never changes. A receiver whose view is a cell's goes to that
+method without a selection, directly once the method has code. Any
+other receiver is selected as in the interpreter and kept, in the first
+cell while it is empty and else in the second, so a site that sees two
+classes, as the `update` call of `cpu.actors` does, keeps both. A call
+of an empty method, `Object.<init>` above all, checks its receiver and
+counts in the budget, and does nothing else, unless the heap has asked
+for a collection: then it goes through the helper, whose check after
+the call collects there, as the interpreter's does. A native that
+compiled code calls runs from the helper at once, with the same
+arguments, frame and result as from the interpreter's call. So a call of a library
+method costs less from compiled code than from the interpreter.
+`JitStats::direct_calls` counts the call sites that went direct.
 
 Compiled code that calls compiled code recurses on the thread's own
-stack, through the helper and the interpreter's call. So compiled code
-is entered only with 128 KiB of that stack left. A Java thread knows its
+stack: a direct call through a call of the machine code, any other
+through the helper and the interpreter's call. So compiled code is
+entered only with 128 KiB of that stack left, and a direct call checks
+the stack pointer against the same mark first. A Java thread knows its
 stack, 16 MiB; a thread that attaches is taken to have 256 KiB below the
 point where it entered. With less left, the callee runs in the
 interpreter's loop, which takes no more stack for its own calls, so a
@@ -1431,8 +1478,8 @@ compiled frame, and its handlers, those of its callers, or those of a
 callee that threw run as in the interpreter.
 
 **The frame.** Compiled code of a method runs for a frame of it that the
-interpreter pushed: the same slots, the same frame record, the same
-method id. It is one function, `extern "C" fn(env, bp, entry) ->
+interpreter or a direct call pushed: the same slots, the same frame
+record, the same method id. It is one function, `extern "C" fn(env, bp, entry) ->
 status`, where `bp` is the frame's first slot and `entry` 0 for the
 start of the method. It reads and writes the slots in place, as tagged
 `Value`s in the layout [Values and references](#values-and-references)
@@ -1443,15 +1490,15 @@ stack lives in variables, one for each slot and kind, and reaches the
 slots at an exit and before each helper. A return writes the result to the
 frame's first slots, where the interpreter's return leaves it, and the
 call pops the frame as a return does. The record `env` holds the address
-of the slots, the safepoint budget, where an exit goes on, and what the
-helpers need; it is the only state compiled code shares with the
-machine.
+of the slots, the safepoint budget, where an exit goes on, the frames
+and the limits a direct call checks, and what the helpers need; it is
+the only state compiled code shares with the machine.
 
-Calls reach compiled code in two places: the interpreter's call, once
-it has pushed the callee's frame and taken its monitor, and
-`Ctx::invoke`, for natives that call Java. A method that returns
-answers the call as a native does, and one that exits leaves its frame
-for the interpreter to run.
+Calls reach compiled code in three places: the interpreter's call, once
+it has pushed the callee's frame and taken its monitor; `Ctx::invoke`,
+for natives that call Java; and a direct call from compiled code. A
+method that returns answers the call as a native does, and one that
+exits leaves its frame for the interpreter to run.
 
 **Loops and safepoints.** A backward branch in compiled code takes one
 off the thread's budget, as the interpreter's does, and so does a call.
@@ -1512,54 +1559,68 @@ settings once.
 
 **Speed.** The kernels of `tests/kernels.rs`, warm milliseconds a
 repetition on the development machine, the median of three runs of one
-release build alternating, with `FASTEMU_JIT=0` and with the default:
+release build alternating, with `FASTEMU_JIT=0` and with the default,
+each pinned to one logical processor at high priority. The last column
+is v0.2.0's compiled code, built and run the same way, its runs between
+these:
 
-| Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted |
-| --- | ---: | ---: | ---: |
-| `cpu.int` | 252.00 | 14.55 | 0.058 |
-| `cpu.call` | 90.09 | 59.49 | 0.66 |
-| `cpu.sieve` | 110.29 | 11.33 | 0.10 |
-| `cpu.sort` | 122.14 | 18.94 | 0.16 |
-| `cpu.actors` | 145.84 | 65.25 | 0.45 |
-| `cpu.long` | 150.03 | 6.95 | 0.046 |
-| `cpu.float` | 173.92 | 9.23 | 0.053 |
-| `cpu.string` | 110.50 | 100.76 | 0.91 |
-| `cpu.collections` | 121.77 | 110.69 | 0.91 |
-| `mem.small` | 164.62 | 144.86 | 0.88 |
-| `mem.arrays` | 30.27 | 28.01 | 0.93 |
-| `mem.gc` | 2.47 | 2.31 | 0.94 |
+| Kernel | Interpreted, ms | Compiled, ms | Compiled / interpreted | v0.2.0 compiled, ms |
+| --- | ---: | ---: | ---: | ---: |
+| `cpu.int` | 280.21 | 14.64 | 0.052 | 14.40 |
+| `cpu.call` | 96.57 | 17.90 | 0.19 | 62.10 |
+| `cpu.sieve` | 121.98 | 12.14 | 0.10 | 11.95 |
+| `cpu.sort` | 136.05 | 14.07 | 0.10 | 19.79 |
+| `cpu.actors` | 160.71 | 15.59 | 0.097 | 65.12 |
+| `cpu.long` | 155.88 | 6.93 | 0.044 | 6.88 |
+| `cpu.float` | 191.45 | 9.32 | 0.049 | 9.31 |
+| `cpu.string` | 120.13 | 107.25 | 0.89 | 102.67 |
+| `cpu.collections` | 133.94 | 115.24 | 0.86 | 112.78 |
+| `mem.small` | 183.82 | 121.16 | 0.66 | 147.56 |
+| `mem.arrays` | 43.71 | 38.34 | 0.88 | 29.64 |
+| `mem.gc` | 2.96 | 2.73 | 0.92 | 2.57 |
 
 `cpu.int`, `cpu.long` and `cpu.float` are loops of arithmetic on locals.
 Their loop compiles in its first repetition and is entered from the
-interpreter, and they run 17, 22 and 19 times faster. `cpu.sieve` and
+interpreter, and they run 19, 22 and 21 times faster. `cpu.sieve` and
 `cpu.sort` are loops over an array, which compiled code reads and
-writes in place with only the index checked, and run 9.7 and 6.4 times
-faster. `cpu.actors` reads fields and calls small methods, 2.2 times
-faster, and `cpu.call`'s recursion, 1.5 times.
+writes in place with only the index checked, and run 10 times faster;
+the heap sort's calls of `down`, which sifts an element down, go
+direct.
+
+`cpu.call` and `cpu.actors` are calls. Direct calls made them 3.5 and
+4.2 times faster than v0.2.0's compiled code, which called every method
+through the helper: `cpu.call`'s 2.67 million calls of `fib` take 6.7
+ns each, against 23, and `cpu.actors`' million calls of `update`, whose
+two classes of receivers alternate at one site, and half a million of
+`super.update` take 10 ns each with their field work, against 43. Both
+are still well behind HotSpot, which inlines small methods into their
+callers; inlining comes next.
 
 The kernels that gain least spend their time in code that is the same
 Rust code compiled or not. `cpu.string` and `cpu.collections` call
 library natives, `StringBuffer`, `Hashtable` and `Vector`, on every
-pass, and run a tenth faster: compiled code saves the interpreter's
-instructions between the calls and the selection of each method, but
-the natives themselves do the same work. `mem.small`, `mem.arrays` and
-`mem.gc` allocate and collect, and gained 6 to 12 percent with their
-allocation still run by `step`. With the allocation helpers (#130),
-against a build of v0.2.0, three runs each alternating, pinned to one
-logical processor, `mem.small` takes 129 to 135 ms a repetition, the
-median of two sets, against 148 to 154, 13 percent less, and
-`mem.arrays` 26.4 to 28.6 against 27.3 to 31.1, 3 to 8 percent less.
-What is left is the host's allocation and the sweep's freeing of each
-body, and in `mem.small` the call of the constructor. Every call still
-pushes a frame, which is most of what is left of `cpu.call`. Calling
-natives without a frame and fast paths for the library's own classes
-are for after this.
+pass, and gain less from compiling than the other kernels: compiled
+code saves the interpreter's instructions between the calls and the
+selection of each method, but the natives themselves do the same work.
+`mem.small`, `mem.arrays` and `mem.gc` allocate and collect. With the
+allocation helpers (#130), against a build of v0.2.0, three runs each
+alternating, pinned to one logical processor, `mem.small` takes 129 to
+135 ms a repetition, the median of two sets, against 148 to 154, 13
+percent less, and `mem.arrays` 26.4 to 28.6 against 27.3 to 31.1, 3 to 8
+percent less. `mem.small`'s constructors are direct calls now (#128),
+and their `Object.<init>` only a count, which on its own took a sixth
+off its time. What is left is the host's allocation and the sweep's
+freeing of each body. Calling natives without a frame is for after this.
 
-The two columns come from one build, so the layout noise of [Where the
-time goes](#where-the-time-goes) is the same on both sides; the
-interpreted column moves by up to 15 percent from build to build. Every
-method of the kernels that runs compiles, 21 of them, and none leaves
-compiled code at any instruction.
+The memory kernels move with the machine's load more than the others:
+in six runs of `mem.arrays` alone the same two builds read 36.81 ms
+against v0.2.0's 48.92. The two columns of this build come from one
+build, so the layout noise of [Where the time goes](#where-the-time-goes)
+is the same on both sides; the interpreted column moves by up to 15
+percent from build to build. Against v0.2.0's it read from 7 percent
+less to 13 percent more in builds aligned to 64 bytes on both sides.
+Every method of the kernels that runs compiles, and none leaves compiled
+code at any instruction.
 
 ## Where the time goes
 

@@ -255,6 +255,14 @@ impl Heap {
         self.gc_requested
     }
 
+    /// The address of the flag [`Heap::gc_requested`] reads, which
+    /// compiled code reads in place: a byte, 0 or 1. The heap lives in the
+    /// machine's state for as long as the machine, so the address holds.
+    #[cfg(feature = "jit")]
+    pub(crate) fn gc_flag(&self) -> usize {
+        std::ptr::from_ref(&self.gc_requested).expose_provenance()
+    }
+
     /// Whether allocating `bytes` more would pass the heap limit.
     #[inline]
     pub(crate) fn would_exceed(&self, bytes: usize) -> bool {

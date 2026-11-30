@@ -234,6 +234,11 @@ fn calls_natives_synchronized_methods_and_exceptions_give_the_interpreters_resul
     if let Some((hot, eager)) = agrees("Calls") {
         compiled_some(&hot);
         compiled_some(&eager);
+        for stats in [hot, eager] {
+            if stats.mode != JitMode::Off {
+                assert!(stats.direct_calls > 0, "{stats:?}");
+            }
+        }
     }
 }
 
