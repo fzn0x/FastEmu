@@ -364,12 +364,14 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                 ))
             })
             .method("compareTo", "(Ljava/lang/String;)I", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::Int(compare(this_units(ctx, a), &o)))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::Int(compare(this_units(ctx, a), o)))
             })
             .method("compareTo", "(Ljava/lang/Object;)I", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::Int(compare(this_units(ctx, a), &o)))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::Int(compare(this_units(ctx, a), o)))
             })
             .method("toString", "()Ljava/lang/String;", |_, a| Ok(a[0]))
             .method("intern", "()Ljava/lang/String;", |ctx, a| {
@@ -380,33 +382,37 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                 "concat",
                 "(Ljava/lang/String;)Ljava/lang/String;",
                 |ctx, a| {
-                    let o = arg_units(ctx, a[1])?;
-                    if o.is_empty() {
+                    let o = ctx.non_null(a[1])?;
+                    let n = units(ctx, o).len();
+                    if n == 0 {
                         return Ok(a[0]);
                     }
-                    let total = this_units(ctx, a).len().saturating_add(o.len());
+                    let total = this_units(ctx, a).len().saturating_add(n);
                     ctx.check_alloc(string_bytes(total))?;
                     let mut s = Vec::with_capacity(total);
                     s.extend_from_slice(this_units(ctx, a));
-                    s.extend_from_slice(&o);
+                    s.extend_from_slice(units(ctx, o));
                     string_result(ctx, s)
                 },
             )
             .method("startsWith", "(Ljava/lang/String;)Z", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::from(this_units(ctx, a).starts_with(&o)))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::from(this_units(ctx, a).starts_with(o)))
             })
             .method("startsWith", "(Ljava/lang/String;I)Z", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
                 let s = this_units(ctx, a);
                 let off = a[2].int();
                 Ok(Value::from(
-                    off >= 0 && (off as usize) <= s.len() && s[off as usize..].starts_with(&o),
+                    off >= 0 && (off as usize) <= s.len() && s[off as usize..].starts_with(o),
                 ))
             })
             .method("endsWith", "(Ljava/lang/String;)Z", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::from(this_units(ctx, a).ends_with(&o)))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::from(this_units(ctx, a).ends_with(o)))
             })
             .method("indexOf", "(I)I", |ctx, a| {
                 Ok(Value::Int(index_of_char(this_units(ctx, a), a[1].int(), 0)))
@@ -419,12 +425,14 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                 )))
             })
             .method("indexOf", "(Ljava/lang/String;)I", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::Int(index_of(this_units(ctx, a), &o, 0)))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::Int(index_of(this_units(ctx, a), o, 0)))
             })
             .method("indexOf", "(Ljava/lang/String;I)I", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::Int(index_of(this_units(ctx, a), &o, a[2].int())))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::Int(index_of(this_units(ctx, a), o, a[2].int())))
             })
             .method("lastIndexOf", "(I)I", |ctx, a| {
                 let s = this_units(ctx, a);
@@ -442,42 +450,43 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                 )))
             })
             .method("lastIndexOf", "(Ljava/lang/String;)I", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
                 let s = this_units(ctx, a);
-                Ok(Value::Int(last_index_of(s, &o, s.len() as i32)))
+                Ok(Value::Int(last_index_of(s, o, s.len() as i32)))
             })
             .method("lastIndexOf", "(Ljava/lang/String;I)I", |ctx, a| {
-                let o = arg_units(ctx, a[1])?;
-                Ok(Value::Int(last_index_of(
-                    this_units(ctx, a),
-                    &o,
-                    a[2].int(),
-                )))
+                let o = ctx.non_null(a[1])?;
+                let o = units(ctx, o);
+                Ok(Value::Int(last_index_of(this_units(ctx, a), o, a[2].int())))
             })
             .method("contains", "(Ljava/lang/CharSequence;)Z", |ctx, a| {
                 let seq = ctx.non_null(a[1])?;
                 let text = ctx.call_virtual(seq, "toString", "()Ljava/lang/String;", &[])?;
-                let o = arg_units(ctx, text)?;
-                Ok(Value::from(index_of(this_units(ctx, a), &o, 0) >= 0))
+                let o = ctx.non_null(text)?;
+                let o = units(ctx, o);
+                Ok(Value::from(index_of(this_units(ctx, a), o, 0) >= 0))
             })
             .method("regionMatches", "(ILjava/lang/String;II)Z", |ctx, a| {
-                let o = arg_units(ctx, a[2])?;
+                let o = ctx.non_null(a[2])?;
+                let o = units(ctx, o);
                 Ok(Value::from(region_matches(
                     this_units(ctx, a),
                     false,
                     a[1].int(),
-                    &o,
+                    o,
                     a[3].int(),
                     a[4].int(),
                 )))
             })
             .method("regionMatches", "(ZILjava/lang/String;II)Z", |ctx, a| {
-                let o = arg_units(ctx, a[3])?;
+                let o = ctx.non_null(a[3])?;
+                let o = units(ctx, o);
                 Ok(Value::from(region_matches(
                     this_units(ctx, a),
                     a[1].boolean(),
                     a[2].int(),
-                    &o,
+                    o,
                     a[4].int(),
                     a[5].int(),
                 )))
