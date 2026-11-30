@@ -2132,21 +2132,29 @@ What natives and games can rely on:
   arrays of an allocation loop itself, and only those that find a
   collection asked for go to the interpreter's path; `new` of an
   abstract class throws `InstantiationError` compiled too; and a panic
-  in an allocation helper ends only its own game.
+  in an allocation helper ends only its own game. With the compile
+  thread held, a long method answers from the interpreter while its job
+  waits and from compiled code once it is installed, a machine freed
+  with jobs waiting frees them and its methods at once, and a loop
+  pauses and stops while its compile waits and after its code takes
+  over.
 - `tests/jit_agree.rs` writes a Java program from a seed, of methods of
   arithmetic, conversions, compares, loops, switches and divisions that
-  may throw, and runs it on the JDK, interpreted and with every method
-  compiled at its first call. The three outputs must match.
+  may throw, and runs it on the JDK, interpreted, with every method
+  compiled at its first call, and compiled at its second call, waiting
+  for its code or with the code made on the compile thread. The outputs
+  must match.
   `FASTEMU_AGREE_SEED` and `FASTEMU_AGREE_METHODS` make another run.
 - `tests/jit_paths.rs` runs the programs in `tests/jit_java/` on the
-  JDK, interpreted, compiled once hot and compiled at the first call:
+  JDK, interpreted, compiled once hot, compiled at the first call, and
+  compiled once hot on the compile thread while the program goes on:
   fields, statics and arrays of every type, calls of every kind,
   natives, synchronized methods, allocation, casts, throws, monitors,
   and the exceptions their checks throw; and the library's leaves with
   every way back to their natives' bodies (bad indices, `null`, a full
   array, a rehash, a key with its own `equals`, subclasses that override,
   a vector and a table another thread holds), and `Math` on NaN, -0.0
-  and the smallest values. The four outputs must match.
+  and the smallest values. The five outputs must match.
   It also changes methods of the programs and of the kernels at random,
   and runs each one the type check still accepts interpreted and
   compiled; both must print and end the same. `FASTEMU_CRAFTED` runs
