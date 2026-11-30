@@ -1605,10 +1605,17 @@ What is left:
   compiler spills around those calls. A loop of only the simple
   instructions kept them in registers, but entering it cost more than
   it saved on calls, so it was not kept.
-- `cpu.string` and `cpu.collections` spend most of their time in
-  library natives: `Vector`'s natives look up their field ids by class
-  name on each call, and `StringBuffer.append` builds a buffer for each
-  argument.
+- `cpu.string` and `cpu.collections` spent most of their time in
+  library natives: `Vector`'s natives looked up their field ids by class
+  name on each call, and `StringBuffer.append` built a buffer for each
+  argument. [#129](https://github.com/fzn0x/FastEmu/issues/129) looks
+  the library's own members up once, appends in place and skips free
+  monitors (see [The class library](#the-class-library)): against
+  v0.2.0, the median of five runs of each, alternated and pinned to one
+  processor, `cpu.string` took 72.9 against 103.9 ms compiled (0.70)
+  and 78.7 against 109.5 interpreted (0.72), and `cpu.collections` 61.3
+  against 112.5 (0.54) and 69.8 against 127.2 (0.55). What is left of a
+  small native's cost is the call around it, its frame among it.
 - Every call still pushes a frame and every instruction is a dispatch.
   Compiling busy methods to machine code is
   [#78](https://github.com/fzn0x/FastEmu/issues/78).
@@ -1678,6 +1685,37 @@ What natives and games can rely on:
   through their own `hashCode` and `equals`; strings, boxed numbers and
   objects that keep `Object`'s methods are hashed and compared in Rust
   (`src/util/keys.rs`).
+- **The library's own members, looked up once.** What the collections'
+  natives would find by name on every call (`Vector`'s three field ids,
+  `Hashtable$Entry` and the enumeration classes, `Object`'s class and the
+  selectors of `hashCode` and `equals`) is looked up the first time and
+  kept in the machine's `VmState::library` (`util::Members`), since
+  classes never unload. What a class is as a key (a string, a box and
+  the slot of its `value`, or a class that keeps `Object`'s `hashCode`
+  or `equals`) is worked out once per class and kept by class index.
+- **A free monitor skipped.** A synchronized collection native whose
+  body neither waits nor calls Java (`Vector.size`, `elementAt`,
+  `addElement`, `removeElementAt` and the rest that only read and write
+  the vector, `Hashtable.size`, `keys`, `clear`, an enumeration's
+  `nextElement`) takes the monitor itself (`NativeClass::locking_method`,
+  `Ctx::synchronized`), and runs without entering it when no thread owns
+  it or waits for it or to enter it, or this thread owns it
+  (`Ctx::may_skip_monitor`). Such a body keeps the VM lock throughout, so
+  no other thread runs until it is done; entering and leaving the
+  monitor around it would leave it as it was, so no thread can tell.
+  `Hashtable.get`, `put`, `remove` and `containsKey` count as such a body
+  when the key hashes in Rust and the table holds no key with an
+  `equals` of its own (the table counts those as they come and go), and,
+  for `put`, a rehash that may be due is the table's own. A monitor
+  another thread holds, or one threads wait for, is entered as before,
+  and the caller blocks. The methods' flags still say `synchronized`.
+- **`StringBuffer.append`** has one body per argument type, chosen when
+  the class is built, and adds the text straight to the buffer: an
+  `int`'s or `long`'s digits from a buffer on the stack, the characters
+  of a `String`, a buffer (itself included) or a `char[]` from where they
+  live. The capacity is checked against the heap before the text grows,
+  as for every change to a buffer. `String`'s methods that take a string
+  (`indexOf`, `startsWith`, `compareTo`, `concat`, ...) read it in place.
 - **Encodings** (`src/charset`), under the names, aliases and historical
   names Java accepts (`SJIS`, `EUC_JP`, `UnicodeBig`, `ISO8859_2`,
   `Cp1251`, ...), ignoring case, `-`, `_` and `:`:

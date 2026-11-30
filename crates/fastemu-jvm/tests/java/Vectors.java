@@ -242,11 +242,100 @@ public class Vectors {
             + " empty " + t.empty() + " " + t);
     }
 
-    public static void main(String[] args) {
+    static volatile boolean held;
+    static volatile boolean waiting;
+
+    // A vector whose monitor another thread holds: this thread's calls
+    // wait until that thread lets go, so they see what it did inside.
+    static void lockedByAnotherThread() throws InterruptedException {
+        final Vector v = new Vector();
+        final Object signal = new Object();
+        held = false;
+        Thread holder = new Thread() {
+            public void run() {
+                synchronized (v) {
+                    v.addElement("inside");
+                    synchronized (signal) {
+                        held = true;
+                        signal.notifyAll();
+                    }
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException e) {
+                        // The test does not interrupt it.
+                    }
+                    v.removeAllElements();
+                    v.addElement("after");
+                }
+            }
+        };
+        holder.start();
+        synchronized (signal) {
+            while (!held) {
+                signal.wait();
+            }
+        }
+        System.out.println("held: " + v.elementAt(0) + " " + v.size());
+        v.addElement("main");
+        holder.join();
+        System.out.println("held: " + v);
+    }
+
+    // A vector a thread waits on: its monitor is free, so another thread's
+    // calls go ahead; and calls inside this thread's own synchronized block.
+    static void waitedOn() throws InterruptedException {
+        final Vector v = new Vector();
+        waiting = false;
+        Thread waiter = new Thread() {
+            public void run() {
+                synchronized (v) {
+                    waiting = true;
+                    try {
+                        v.wait();
+                    } catch (InterruptedException e) {
+                        // The test does not interrupt it.
+                    }
+                    v.addElement("woken");
+                }
+            }
+        };
+        waiter.start();
+        boolean ready = false;
+        while (!ready) {
+            synchronized (v) {
+                ready = waiting;
+            }
+            if (!ready) {
+                Thread.sleep(5);
+            }
+        }
+        v.addElement("main");
+        synchronized (v) {
+            v.addElement("locked");
+            synchronized (v) {
+                v.insertElementAt("nested", 0);
+            }
+            System.out.println("waited on: " + v.size() + " " + v.elementAt(1) + " " + v.isEmpty() + " " + v.lastElement());
+            v.notifyAll();
+        }
+        waiter.join();
+        Enumeration e = v.elements();
+        StringBuffer seen = new StringBuffer();
+        synchronized (v) {
+            while (e.hasMoreElements()) {
+                seen.append(e.nextElement()).append(' ');
+            }
+        }
+        System.out.println("waited on: " + v + " " + seen);
+    }
+
+    public static void main(String[] args) throws InterruptedException {
         vectors();
         vectorErrors();
         enumerations();
         stacks();
         overrides();
+        lockedByAnotherThread();
+        waitedOn();
     }
 }

@@ -192,11 +192,127 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// Whether a synchronized body that keeps the VM lock throughout may
+    /// run on `obj` without entering its monitor: no thread owns the
+    /// monitor and none waits for it or to enter it, or this thread owns
+    /// it.
+    ///
+    /// The body must neither wait nor call Java, so no other thread runs
+    /// until it is done. Entering and leaving a free monitor around it
+    /// leaves the monitor as it was, and so does counting this thread's
+    /// entry up and down: no thread can see whether it happened. A monitor
+    /// another thread owns, or one that threads wait for, is entered as
+    /// usual, which blocks until it is free.
+    #[inline]
+    pub(crate) fn may_skip_monitor(&self, obj: ObjRef) -> bool {
+        self.state
+            .monitors
+            .get(&obj)
+            .is_none_or(|m| m.owner == Some(self.tid))
+    }
+
+    /// Runs `f` holding the monitor of `obj`, as a `synchronized` method
+    /// or block does. When `brief` says that `f` neither waits nor calls
+    /// Java, and [`Ctx::may_skip_monitor`] allows it, `f` runs without
+    /// entering the monitor.
+    #[inline]
+    pub(crate) fn synchronized<T>(
+        &mut self,
+        obj: ObjRef,
+        brief: bool,
+        f: impl FnOnce(&mut Self) -> JResult<T>,
+    ) -> JResult<T> {
+        if brief && self.may_skip_monitor(obj) {
+            return f(self);
+        }
+        self.monitor_enter(obj)?;
+        let result = f(self);
+        // As the machine leaves a synchronized native's monitor: this
+        // thread owns it, so leaving cannot fail.
+        let _ = self.monitor_exit(obj);
+        result
+    }
+
     /// Whether this thread owns the monitor of `obj`.
     pub fn holds_lock(&self, obj: ObjRef) -> bool {
         self.state
             .monitors
             .get(&obj)
             .is_some_and(|m| m.owner == Some(self.tid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Monitor;
+    use crate::thread::ThreadId;
+    use crate::{MemorySource, Value, Vm, VmConfig};
+
+    /// Which monitors a brief body may skip: a free one and one this
+    /// thread owns, never one another thread owns or that threads wait
+    /// for or wait to enter.
+    #[test]
+    fn only_a_free_monitor_or_this_threads_own_is_skipped() {
+        let vm = Vm::new(
+            VmConfig::default(),
+            std::sync::Arc::new(MemorySource::new()),
+            Vec::new(),
+        );
+        let skips = vm.attach("test", |ctx| {
+            let obj = ctx.construct("java/lang/Object", "()V", &[]).unwrap();
+            let other = Some(ThreadId(u32::MAX));
+            let mut skips = vec![ctx.may_skip_monitor(obj)];
+            ctx.monitor_enter(obj).unwrap();
+            skips.push(ctx.may_skip_monitor(obj));
+            ctx.monitor_exit(obj).unwrap();
+            let held = [
+                Monitor {
+                    owner: other,
+                    count: 1,
+                    ..Monitor::default()
+                },
+                Monitor {
+                    waiters: vec![ThreadId(u32::MAX)],
+                    ..Monitor::default()
+                },
+                Monitor {
+                    entering: 1,
+                    ..Monitor::default()
+                },
+            ];
+            for m in held {
+                ctx.state.monitors.insert(obj, m);
+                skips.push(ctx.may_skip_monitor(obj));
+            }
+            ctx.state.monitors.remove(&obj);
+            skips
+        });
+        assert_eq!(skips, [true, true, false, false, false]);
+    }
+
+    /// A brief native on a free monitor leaves no monitor behind, and one
+    /// inside this thread's own synchronized block leaves its count as it
+    /// was.
+    #[test]
+    fn a_brief_native_leaves_the_monitor_as_it_found_it() {
+        let vm = Vm::new(
+            VmConfig::default(),
+            std::sync::Arc::new(MemorySource::new()),
+            Vec::new(),
+        );
+        let seen = vm.attach("test", |ctx| {
+            let v = ctx.construct("java/util/Vector", "()V", &[]).unwrap();
+            let add = "(Ljava/lang/Object;)V";
+            ctx.call_virtual(v, "addElement", add, &[v.into()]).unwrap();
+            let free = ctx.state.monitors.contains_key(&v);
+            ctx.monitor_enter(v).unwrap();
+            ctx.call_virtual(v, "addElement", add, &[Value::NULL])
+                .unwrap();
+            let size = ctx.call_virtual(v, "size", "()I", &[]).unwrap();
+            let count = ctx.state.monitors.get(&v).map(|m| m.count);
+            ctx.monitor_exit(v).unwrap();
+            (free, size, count, ctx.state.monitors.contains_key(&v))
+        });
+        assert_eq!(seen, (false, Value::Int(2), Some(1), false));
     }
 }

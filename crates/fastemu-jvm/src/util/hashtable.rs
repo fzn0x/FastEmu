@@ -9,10 +9,14 @@
 //!
 //! Keys are hashed and compared through their own `hashCode` and
 //! `equals` (see [`super::keys`] for the fast paths). Every public method
-//! holds the table's monitor, as Java's `synchronized` ones do.
+//! holds the table's monitor, as Java's `synchronized` ones do. A method
+//! that neither waits nor calls Java skips a monitor no thread holds or
+//! waits for (see [`Ctx::may_skip_monitor`]); one that looks a key up
+//! does so when the key hashes in Rust and no key in the table has an
+//! `equals` of its own.
 
-use super::keys;
 use super::vector::element_text;
+use super::{Members, brief, keys, library_class};
 use crate::classfile::access::{PROTECTED, PUBLIC, SYNCHRONIZED};
 use crate::ctx::{Ctx, JResult};
 use crate::heap::{Payload, Tracer};
@@ -35,6 +39,9 @@ struct Table {
     buckets: Option<ObjRef>,
     count: i32,
     threshold: i32,
+    /// The entries whose key has an `equals` of its own, which a lookup
+    /// may call.
+    own_equals: u32,
 }
 
 impl Payload for Table {
@@ -50,6 +57,9 @@ struct Entry {
     key: Option<ObjRef>,
     value: Option<ObjRef>,
     next: Option<ObjRef>,
+    /// Whether the key has an `equals` of its own (see
+    /// [`Table::own_equals`]).
+    own_equals: bool,
 }
 
 impl Payload for Entry {
@@ -123,7 +133,7 @@ fn next(ctx: &mut Ctx<'_>, e: ObjRef) -> JResult<Option<ObjRef>> {
 }
 
 fn new_buckets(ctx: &mut Ctx<'_>, capacity: usize) -> JResult<ObjRef> {
-    let object = ctx.find_class("java/lang/Object")?;
+    let object = ctx.state.wk.object;
     ctx.new_object_array(object, capacity as i32)
 }
 
@@ -216,9 +226,10 @@ fn put(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value, value: Value) -> JResult<Value
     }
     let (arr, len) = buckets(ctx, ht)?;
     let index = bucket_of(hash, len);
-    let class = ctx.find_class(ENTRY)?;
+    let class = library_class(ctx, |m: &mut Members| &mut m.entry, ENTRY)?;
     let e = ctx.new_object(class)?;
     let head = ctx.array::<Option<ObjRef>>(arr)?[index];
+    let own_equals = !keys::compares_in_rust(ctx, key);
     ctx.set_payload(
         e,
         Entry {
@@ -226,10 +237,13 @@ fn put(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value, value: Value) -> JResult<Value
             key: Some(key),
             value: Some(value),
             next: head,
+            own_equals,
         },
     );
     ctx.array_mut::<Option<ObjRef>>(arr)?[index] = Some(e);
-    table(ctx, ht)?.count += 1;
+    let t = table(ctx, ht)?;
+    t.count += 1;
+    t.own_equals += u32::from(own_equals);
     Ok(Value::NULL)
 }
 
@@ -251,7 +265,10 @@ fn remove(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value) -> JResult<Value> {
     let Some((prev, e, index)) = find(ctx, ht, key, hash)? else {
         return Ok(Value::NULL);
     };
-    let after = entry(ctx, e)?.next;
+    let (after, own_equals) = {
+        let d = entry(ctx, e)?;
+        (d.next, d.own_equals)
+    };
     match prev {
         Some(p) => ctx.payload_mut::<Entry>(p)?.next = after,
         None => {
@@ -259,7 +276,9 @@ fn remove(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value) -> JResult<Value> {
             ctx.array_mut::<Option<ObjRef>>(arr)?[index] = after;
         }
     }
-    table(ctx, ht)?.count -= 1;
+    let t = table(ctx, ht)?;
+    t.count -= 1;
+    t.own_equals -= u32::from(own_equals);
     // The entry keeps its next link, so an enumeration standing on it
     // goes on to the rest of the bucket, as in Java.
     let old = ctx.payload_mut::<Entry>(e)?.value.take();
@@ -282,7 +301,7 @@ fn entries(ctx: &mut Ctx<'_>, ht: ObjRef) -> JResult<Vec<ObjRef>> {
 
 fn enumerate(ctx: &mut Ctx<'_>, ht: ObjRef, keys: bool) -> JResult<Value> {
     let (arr, len) = buckets(ctx, ht)?;
-    let class = ctx.find_class(ENUMERATOR)?;
+    let class = library_class(ctx, |m: &mut Members| &mut m.enumerator, ENUMERATOR)?;
     let cursor = ctx.new_object(class)?;
     ctx.set_payload(
         cursor,
@@ -350,6 +369,38 @@ fn sync(
     class.method_with(name, desc, PUBLIC | SYNCHRONIZED, f)
 }
 
+/// Whether looking `key` up in `ht` runs no Java, so a method that only
+/// does that may skip a free monitor: the key hashes in Rust, and every
+/// key it may be compared with uses an `equals` in Rust. For `put`, a
+/// rehash that may be due must be the table's own.
+fn lookup_in_rust(ctx: &mut Ctx<'_>, ht: ObjRef, key: Value, puts: bool) -> JResult<bool> {
+    let Some(key) = key.obj() else {
+        return Ok(false);
+    };
+    let t = table(ctx, ht)?;
+    let (own_equals, due) = (t.own_equals, t.count >= t.threshold);
+    if own_equals != 0 || !keys::hashes_in_rust(ctx, key) {
+        return Ok(false);
+    }
+    Ok(!(puts && due && ctx.is_overridden(ht, HASHTABLE, "rehash", "()V")))
+}
+
+/// A public synchronized method that looks its key, `a[1]`, up: it skips
+/// a free monitor when [`lookup_in_rust`] says the lookup runs no Java.
+fn keyed(
+    class: NativeClass,
+    name: &str,
+    desc: &str,
+    puts: bool,
+    f: impl Fn(&mut Ctx<'_>, &[Value]) -> JResult<Value> + Send + Sync + 'static,
+) -> NativeClass {
+    class.locking_method(name, desc, move |ctx, a| {
+        let ht = this(a);
+        let brief = lookup_in_rust(ctx, ht, a[1], puts)?;
+        ctx.synchronized(ht, brief, |ctx| f(ctx, a))
+    })
+}
+
 fn hashtable_class() -> NativeClass {
     let class = NativeClass::new(HASHTABLE)
         .payload::<Table>()
@@ -359,16 +410,16 @@ fn hashtable_class() -> NativeClass {
             rehash(ctx, this(a))?;
             Ok(Value::Void)
         });
-    let class = sync(class, "size", "()I", |ctx, a| {
+    let class = brief(class, "size", "()I", |ctx, a| {
         Ok(Value::Int(table(ctx, this(a))?.count))
     });
-    let class = sync(class, "isEmpty", "()Z", |ctx, a| {
+    let class = brief(class, "isEmpty", "()Z", |ctx, a| {
         Ok(Value::from(table(ctx, this(a))?.count == 0))
     });
-    let class = sync(class, "keys", "()Ljava/util/Enumeration;", |ctx, a| {
+    let class = brief(class, "keys", "()Ljava/util/Enumeration;", |ctx, a| {
         enumerate(ctx, this(a), true)
     });
-    let class = sync(class, "elements", "()Ljava/util/Enumeration;", |ctx, a| {
+    let class = brief(class, "elements", "()Ljava/util/Enumeration;", |ctx, a| {
         enumerate(ctx, this(a), false)
     });
     let class = sync(class, "contains", "(Ljava/lang/Object;)Z", |ctx, a| {
@@ -384,33 +435,44 @@ fn hashtable_class() -> NativeClass {
         }
         Ok(Value::from(false))
     });
-    let class = sync(class, "containsKey", "(Ljava/lang/Object;)Z", |ctx, a| {
-        let key = ctx.non_null(a[1])?;
-        let hash = keys::hash_code(ctx, key)?;
-        Ok(Value::from(find(ctx, this(a), key, hash)?.is_some()))
-    });
-    let class = sync(
+    let class = keyed(
+        class,
+        "containsKey",
+        "(Ljava/lang/Object;)Z",
+        false,
+        |ctx, a| {
+            let key = ctx.non_null(a[1])?;
+            let hash = keys::hash_code(ctx, key)?;
+            Ok(Value::from(find(ctx, this(a), key, hash)?.is_some()))
+        },
+    );
+    let class = keyed(
         class,
         "get",
         "(Ljava/lang/Object;)Ljava/lang/Object;",
+        false,
         |ctx, a| Ok(get(ctx, this(a), a[1])?.map_or(Value::NULL, Value::from)),
     );
-    let class = sync(
+    let class = keyed(
         class,
         "put",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        true,
         |ctx, a| put(ctx, this(a), a[1], a[2]),
     );
-    let class = sync(
+    let class = keyed(
         class,
         "remove",
         "(Ljava/lang/Object;)Ljava/lang/Object;",
+        false,
         |ctx, a| remove(ctx, this(a), a[1]),
     );
-    let class = sync(class, "clear", "()V", |ctx, a| {
+    let class = brief(class, "clear", "()V", |ctx, a| {
         let (arr, _) = buckets(ctx, this(a))?;
         ctx.array_mut::<Option<ObjRef>>(arr)?.fill(None);
-        table(ctx, this(a))?.count = 0;
+        let t = table(ctx, this(a))?;
+        t.count = 0;
+        t.own_equals = 0;
         Ok(Value::Void)
     });
     sync(class, "toString", "()Ljava/lang/String;", |ctx, a| {
@@ -479,5 +541,43 @@ mod tests {
         assert!(got);
         assert_eq!(more, Value::from(false));
         assert_eq!(next, "java.util.NoSuchElementException: Vector Enumeration");
+    }
+
+    /// The table counts the keys with an `equals` of their own as they
+    /// come and go, so lookups know when they may call one.
+    #[test]
+    fn keys_with_their_own_equals_are_counted() {
+        let source = std::sync::Arc::new(MemorySource::new());
+        let vm = Vm::new(VmConfig::default(), source, Vec::new());
+        let counts = vm.attach("test", |ctx| {
+            let ht = ctx.construct(super::HASHTABLE, "()V", &[]).unwrap();
+            let put = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+            let remove = "(Ljava/lang/Object;)Ljava/lang/Object;";
+            // A Date has an equals of its own; a String's and an
+            // Object's run in Rust.
+            let date = ctx.construct("java/util/Date", "()V", &[]).unwrap();
+            let text = ctx.new_string("key").unwrap();
+            let object = ctx.construct("java/lang/Object", "()V", &[]).unwrap();
+            let own =
+                |ctx: &mut crate::Ctx<'_>| ctx.payload::<super::Table>(ht).unwrap().own_equals;
+            let mut counts = Vec::new();
+            for key in [date, text, object, date] {
+                ctx.call_virtual(ht, "put", put, &[key.into(), text.into()])
+                    .unwrap();
+                counts.push(own(ctx));
+            }
+            for key in [text, date, date] {
+                ctx.call_virtual(ht, "remove", remove, &[key.into()])
+                    .unwrap();
+                counts.push(own(ctx));
+            }
+            ctx.call_virtual(ht, "put", put, &[date.into(), text.into()])
+                .unwrap();
+            counts.push(own(ctx));
+            ctx.call_virtual(ht, "clear", "()V", &[]).unwrap();
+            counts.push(own(ctx));
+            counts
+        });
+        assert_eq!(counts, [1, 1, 1, 1, 1, 0, 0, 1, 0]);
     }
 }

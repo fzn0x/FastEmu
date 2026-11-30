@@ -1,14 +1,21 @@
 //! `java.lang.StringBuffer` and `java.lang.StringBuilder`, one Rust
 //! implementation for both. `javac` turns string concatenation into
 //! `StringBuilder` calls (`StringBuffer` before Java 5).
+//!
+//! `append` has one body per type of its argument, chosen when the class
+//! is built, and adds the text straight to the buffer: the digits of a
+//! number from a buffer on the stack, the characters of a `String`, a
+//! buffer or a `char[]` from where they live.
+
+use std::ops::Range;
 
 use super::float_fmt::{double_to_string, float_to_string};
 use super::string::JString;
 use super::{check_range, this, throw};
 use crate::ctx::{Ctx, JResult, Throw};
-use crate::heap::Payload;
+use crate::heap::{Body, HeapObject, Payload};
 use crate::native::NativeClass;
-use crate::value::Value;
+use crate::value::{ObjRef, Value};
 
 /// The contents of a string buffer.
 pub(crate) struct StrBuf {
@@ -67,10 +74,44 @@ fn len(ctx: &Ctx<'_>, a: &[Value]) -> JResult<usize> {
     Ok(text(ctx, a)?.chars.len())
 }
 
+/// The buffer of `obj`, a `StringBuffer` or `StringBuilder`.
+fn buffer<'a>(ctx: &'a mut Ctx<'_>, obj: ObjRef) -> &'a mut StrBuf {
+    ctx.state
+        .heap
+        .get_mut(obj)
+        .payload_mut::<StrBuf>()
+        .expect("a string buffer has a StrBuf payload")
+}
+
+/// Checks, before the buffer of `obj` takes `grow` more characters, that
+/// the heap can hold the capacity it will grow to; returns the capacity
+/// it has now, for [`counted`].
+fn make_room(ctx: &mut Ctx<'_>, obj: ObjRef, grow: usize) -> JResult<usize> {
+    let sb = buffer(ctx, obj);
+    let before = sb.capacity;
+    let needed = sb.chars.len().saturating_add(grow);
+    if needed > before {
+        let capacity = sb.grown(needed);
+        ctx.check_alloc(StrBuf::bytes(capacity))?;
+    }
+    Ok(before)
+}
+
+/// After the text of `obj` changed: the capacity it needs now, and the
+/// heap told when that differs from `before`.
+fn counted(ctx: &mut Ctx<'_>, obj: ObjRef, before: usize) {
+    let sb = buffer(ctx, obj);
+    sb.ensure(sb.chars.len());
+    if sb.capacity != before {
+        ctx.recount(obj);
+    }
+}
+
 /// Changes the text of the buffer `a[0]` with `f`, which adds at most
 /// `grow` characters, and counts the buffer's new size against the heap.
-/// Every method that changes a buffer goes through here, so none can
-/// forget to count.
+/// Every method that changes a buffer goes through here or through
+/// [`make_room`] and [`counted`] as this does, so none can forget to
+/// count.
 ///
 /// When the text will outgrow the buffer's capacity, the new capacity is
 /// checked against the heap before `f` makes the host grow the text, and
@@ -83,20 +124,149 @@ fn edit<R>(
     f: impl FnOnce(&mut Vec<u16>) -> R,
 ) -> JResult<R> {
     let obj = this(a);
-    let mut sb = ctx.payload_mut::<StrBuf>(obj)?;
-    let needed = sb.chars.len().saturating_add(grow);
-    if needed > sb.capacity {
-        let capacity = sb.grown(needed);
-        ctx.check_alloc(StrBuf::bytes(capacity))?;
-        sb = ctx.payload_mut::<StrBuf>(obj)?;
-    }
-    let before = sb.capacity;
-    let result = f(&mut sb.chars);
-    sb.ensure(sb.chars.len());
-    if sb.capacity != before {
-        ctx.recount(obj);
-    }
+    let before = make_room(ctx, obj, grow)?;
+    let result = f(&mut buffer(ctx, obj).chars);
+    counted(ctx, obj, before);
     Ok(result)
+}
+
+/// Adds `chars` to the buffer `a[0]`.
+fn append_slice(ctx: &mut Ctx<'_>, a: &[Value], chars: &[u16]) -> JResult<Value> {
+    edit(ctx, a, chars.len(), |text| text.extend_from_slice(chars))?;
+    Ok(a[0])
+}
+
+/// The text of a `String` or a string buffer, where it lives.
+fn text_in(obj: &HeapObject) -> Option<&[u16]> {
+    if let Some(s) = obj.payload::<JString>() {
+        return Some(&s.chars);
+    }
+    obj.payload::<StrBuf>().map(|b| &b.chars[..])
+}
+
+/// The characters of `obj` that `append` and `insert` copy without
+/// calling Java: a `String`'s, a string buffer's, or a `char[]`'s when
+/// `array` allows one.
+fn chars_in(obj: &HeapObject, array: bool) -> Option<&[u16]> {
+    match &obj.body {
+        Body::Chars(chars) if array => Some(chars),
+        _ => text_in(obj),
+    }
+}
+
+/// Adds `range` of the characters of `src` (see [`chars_in`]) to the
+/// buffer `obj`, copied straight from `src`.
+fn append_from(
+    ctx: &mut Ctx<'_>,
+    obj: ObjRef,
+    src: ObjRef,
+    array: bool,
+    range: Range<usize>,
+) -> JResult<()> {
+    let before = make_room(ctx, obj, range.len())?;
+    if src == obj {
+        buffer(ctx, obj).chars.extend_from_within(range);
+    } else {
+        let (to, from) = ctx.state.heap.pair_mut(obj, src);
+        let from = chars_in(from, array).expect("the caller checked what src holds");
+        to.payload_mut::<StrBuf>()
+            .expect("a string buffer has a StrBuf payload")
+            .chars
+            .extend_from_slice(&from[range]);
+    }
+    counted(ctx, obj, before);
+    Ok(())
+}
+
+/// How many characters `src` holds that [`append_from`] can copy, or
+/// `None` when it holds none it can (another object, whose `toString`
+/// gives its text).
+fn copyable(ctx: &Ctx<'_>, src: ObjRef, array: bool) -> Option<usize> {
+    chars_in(ctx.state.heap.get(src), array).map(<[u16]>::len)
+}
+
+const NULL: [u16; 4] = [b'n' as u16, b'u' as u16, b'l' as u16, b'l' as u16];
+const TRUE: [u16; 4] = [b't' as u16, b'r' as u16, b'u' as u16, b'e' as u16];
+const FALSE: [u16; 5] = [
+    b'f' as u16,
+    b'a' as u16,
+    b'l' as u16,
+    b's' as u16,
+    b'e' as u16,
+];
+
+/// The decimal digits of `v`, as `Long.toString` writes them, at the end
+/// of `digits`; returns where they start.
+fn decimal(v: i64, digits: &mut [u16; 20]) -> usize {
+    let mut n = v.unsigned_abs();
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = u16::from(b'0') + (n % 10) as u16;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        i -= 1;
+        digits[i] = u16::from(b'-');
+    }
+    i
+}
+
+/// `append(String)`.
+fn append_string(ctx: &mut Ctx<'_>, a: &[Value]) -> JResult<Value> {
+    let Some(s) = a[1].obj() else {
+        return append_slice(ctx, a, &NULL);
+    };
+    let n = ctx.string_utf16(s)?.len();
+    append_from(ctx, this(a), s, false, 0..n)?;
+    Ok(a[0])
+}
+
+/// `append(Object)`, and `append(StringBuffer)` and `append(CharSequence)`
+/// with them: `"null"`, the text of a string or buffer, or the object's
+/// `toString()`.
+fn append_object(ctx: &mut Ctx<'_>, a: &[Value]) -> JResult<Value> {
+    let Some(obj) = a[1].obj() else {
+        return append_slice(ctx, a, &NULL);
+    };
+    if let Some(n) = copyable(ctx, obj, false) {
+        append_from(ctx, this(a), obj, false, 0..n)?;
+        return Ok(a[0]);
+    }
+    let s = ctx.call_virtual(obj, "toString", "()Ljava/lang/String;", &[])?;
+    let Some(s) = s.obj() else {
+        return append_slice(ctx, a, &NULL);
+    };
+    let n = ctx.string_utf16(s)?.len();
+    append_from(ctx, this(a), s, false, 0..n)?;
+    Ok(a[0])
+}
+
+/// `append(char[])`.
+fn append_chars(ctx: &mut Ctx<'_>, a: &[Value]) -> JResult<Value> {
+    let arr = ctx.non_null(a[1])?;
+    let n = ctx.array_len(arr)?;
+    append_from(ctx, this(a), arr, true, 0..n)?;
+    Ok(a[0])
+}
+
+/// `append(int)` and `append(long)`.
+fn append_decimal(ctx: &mut Ctx<'_>, a: &[Value], v: i64) -> JResult<Value> {
+    let mut digits = [0; 20];
+    let start = decimal(v, &mut digits);
+    append_slice(ctx, a, &digits[start..])
+}
+
+/// `append(float)` and `append(double)`. A text's UTF-16 length is at
+/// most its UTF-8 length, so that bounds what it adds.
+fn append_text(ctx: &mut Ctx<'_>, a: &[Value], text: &str) -> JResult<Value> {
+    edit(ctx, a, text.len(), |chars| {
+        chars.extend(text.encode_utf16());
+    })?;
+    Ok(a[0])
 }
 
 /// Sets the capacity of the buffer `a[0]` to `capacity` characters, after
@@ -117,6 +287,16 @@ fn init_text(ctx: &mut Ctx<'_>, a: &[Value], chars: &[u16]) -> JResult<Value> {
     Ok(Value::Void)
 }
 
+/// `new StringBuffer(String)`: the buffer starts holding the string's
+/// characters, copied straight from it, with 16 characters of room.
+fn init_string(ctx: &mut Ctx<'_>, a: &[Value]) -> JResult<Value> {
+    let s = ctx.non_null(a[1])?;
+    let n = ctx.string_utf16(s)?.len();
+    set_capacity(ctx, a, n.saturating_add(16))?;
+    append_from(ctx, this(a), s, false, 0..n)?;
+    Ok(Value::Void)
+}
+
 fn index_error(ctx: &mut Ctx<'_>, message: String) -> Throw {
     ctx.new_exception("java/lang/StringIndexOutOfBoundsException", Some(&message))
 }
@@ -125,53 +305,66 @@ fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The text `append(Object)` and `insert(int, Object)` add: `"null"` or
-/// the object's `toString()`.
+/// The text `insert(int, Object)` and the `CharSequence` methods add:
+/// `"null"` or the object's `toString()`.
 fn object_text(ctx: &mut Ctx<'_>, v: Value) -> JResult<Vec<u16>> {
     let Some(obj) = v.obj() else {
-        return Ok(utf16("null"));
+        return Ok(NULL.to_vec());
     };
-    if let Some(s) = ctx.try_payload::<JString>(obj) {
-        return Ok(s.chars.to_vec());
-    }
-    if let Some(b) = ctx.try_payload::<StrBuf>(obj) {
-        return Ok(b.chars.clone());
+    if let Some(text) = text_in(ctx.state.heap.get(obj)) {
+        return Ok(text.to_vec());
     }
     let s = ctx.call_virtual(obj, "toString", "()Ljava/lang/String;", &[])?;
     match s.obj() {
         Some(s) => Ok(ctx.string_utf16(s)?.to_vec()),
-        None => Ok(utf16("null")),
+        None => Ok(NULL.to_vec()),
     }
 }
 
-/// The text of the value argument of an `append` or `insert`.
-fn text_of(ctx: &mut Ctx<'_>, desc: &str, v: Value) -> JResult<Vec<u16>> {
-    Ok(match desc {
-        "Z" => utf16(if v.boolean() { "true" } else { "false" }),
-        "C" => vec![v.char()],
-        "I" => utf16(&v.int().to_string()),
-        "J" => utf16(&v.long().to_string()),
-        "F" => utf16(&float_to_string(v.float())),
-        "D" => utf16(&double_to_string(v.double())),
-        "[C" => {
+/// The type of the value argument of an `append` or `insert`, from its
+/// descriptor.
+#[derive(Clone, Copy)]
+enum Arg {
+    Boolean,
+    Char,
+    Int,
+    Long,
+    Float,
+    Double,
+    Chars,
+    /// A `String`, `Object`, `StringBuffer` or `CharSequence`.
+    Object,
+}
+
+/// The text of the value argument of an `insert`.
+fn text_of(ctx: &mut Ctx<'_>, arg: Arg, v: Value) -> JResult<Vec<u16>> {
+    Ok(match arg {
+        Arg::Boolean => utf16(if v.boolean() { "true" } else { "false" }),
+        Arg::Char => vec![v.char()],
+        Arg::Int => utf16(&v.int().to_string()),
+        Arg::Long => utf16(&v.long().to_string()),
+        Arg::Float => utf16(&float_to_string(v.float())),
+        Arg::Double => utf16(&double_to_string(v.double())),
+        Arg::Chars => {
             let arr = ctx.non_null(v)?;
             ctx.array::<u16>(arr)?.to_vec()
         }
-        _ => object_text(ctx, v)?,
+        Arg::Object => object_text(ctx, v)?,
     })
 }
 
-const VALUE_DESCS: [&str; 10] = [
-    "Ljava/lang/String;",
-    "Ljava/lang/Object;",
-    "Ljava/lang/StringBuffer;",
-    "Ljava/lang/CharSequence;",
-    "Z",
-    "C",
-    "I",
-    "J",
-    "F",
-    "D",
+const VALUE_DESCS: [(&str, Arg); 11] = [
+    ("Ljava/lang/String;", Arg::Object),
+    ("Ljava/lang/Object;", Arg::Object),
+    ("Ljava/lang/StringBuffer;", Arg::Object),
+    ("Ljava/lang/CharSequence;", Arg::Object),
+    ("Z", Arg::Boolean),
+    ("C", Arg::Char),
+    ("I", Arg::Int),
+    ("J", Arg::Long),
+    ("F", Arg::Float),
+    ("D", Arg::Double),
+    ("[C", Arg::Chars),
 ];
 
 fn reverse(chars: &mut [u16]) {
@@ -194,7 +387,9 @@ fn class(name: &str) -> NativeClass {
         .final_class()
         .implements("java/lang/CharSequence")
         .payload::<StrBuf>()
-        .method("<init>", "()V", |_, _| Ok(Value::Void))
+        // The payload is the empty buffer, so the constructor has nothing
+        // to do and runs without a native frame.
+        .empty_method("<init>", "()V")
         .method("<init>", "(I)V", |ctx, a| {
             let capacity = a[1].int();
             if capacity < 0 {
@@ -207,11 +402,7 @@ fn class(name: &str) -> NativeClass {
             set_capacity(ctx, a, capacity as usize)?;
             Ok(Value::Void)
         })
-        .method("<init>", "(Ljava/lang/String;)V", |ctx, a| {
-            let s = ctx.non_null(a[1])?;
-            let chars = ctx.string_utf16(s)?.to_vec();
-            init_text(ctx, a, &chars)
-        })
+        .method("<init>", "(Ljava/lang/String;)V", init_string)
         .method("<init>", "(Ljava/lang/CharSequence;)V", |ctx, a| {
             ctx.non_null(a[1])?;
             let chars = object_text(ctx, a[1])?;
@@ -290,29 +481,26 @@ fn class(name: &str) -> NativeClass {
         })
         .method("indexOf", "(Ljava/lang/String;)I", |ctx, a| {
             let s = ctx.non_null(a[1])?;
-            let target = ctx.string_utf16(s)?.to_vec();
             Ok(Value::Int(super::string::index_of(
                 &text(ctx, a)?.chars,
-                &target,
+                ctx.string_utf16(s)?,
                 0,
             )))
         })
         .method("indexOf", "(Ljava/lang/String;I)I", |ctx, a| {
             let s = ctx.non_null(a[1])?;
-            let target = ctx.string_utf16(s)?.to_vec();
             Ok(Value::Int(super::string::index_of(
                 &text(ctx, a)?.chars,
-                &target,
+                ctx.string_utf16(s)?,
                 a[2].int(),
             )))
         })
         .method("lastIndexOf", "(Ljava/lang/String;)I", |ctx, a| {
             let s = ctx.non_null(a[1])?;
-            let target = ctx.string_utf16(s)?.to_vec();
             let b = &text(ctx, a)?.chars;
             Ok(Value::Int(super::string::last_index_of(
                 b,
-                &target,
+                ctx.string_utf16(s)?,
                 b.len() as i32,
             )))
         })
@@ -387,8 +575,7 @@ fn class(name: &str) -> NativeClass {
                 a[3].int(),
                 size,
             )?;
-            let part = ctx.array::<u16>(arr)?[off..off + n].to_vec();
-            edit(ctx, a, part.len(), |text| text.extend_from_slice(&part))?;
+            append_from(ctx, this(a), arr, true, off..off + n)?;
             Ok(a[0])
         })
         .method(
@@ -419,18 +606,35 @@ fn class(name: &str) -> NativeClass {
             let part = ctx.array::<u16>(arr)?[off..off + n].to_vec();
             insert_at(ctx, a, a[1].int(), part)
         });
-    for desc in VALUE_DESCS.iter().copied().chain(["[C"]) {
-        let append_desc = format!("({desc}){me}");
-        let insert_desc = format!("(I{desc}){me}");
-        let d = desc.to_owned();
-        class = class.method("append", &append_desc, move |ctx, a| {
-            let part = text_of(ctx, &d, a[1])?;
-            edit(ctx, a, part.len(), |text| text.extend_from_slice(&part))?;
-            Ok(a[0])
+    let append = |desc: &str| format!("({desc}){me}");
+    class = class
+        .method("append", &append("Ljava/lang/String;"), append_string)
+        .method("append", &append("Ljava/lang/Object;"), append_object)
+        .method("append", &append("Ljava/lang/StringBuffer;"), append_object)
+        .method("append", &append("Ljava/lang/CharSequence;"), append_object)
+        .method("append", &append("[C"), append_chars)
+        .method("append", &append("Z"), |ctx, a| {
+            let text: &[u16] = if a[1].boolean() { &TRUE } else { &FALSE };
+            append_slice(ctx, a, text)
+        })
+        .method("append", &append("C"), |ctx, a| {
+            append_slice(ctx, a, &[a[1].char()])
+        })
+        .method("append", &append("I"), |ctx, a| {
+            append_decimal(ctx, a, i64::from(a[1].int()))
+        })
+        .method("append", &append("J"), |ctx, a| {
+            append_decimal(ctx, a, a[1].long())
+        })
+        .method("append", &append("F"), |ctx, a| {
+            append_text(ctx, a, &float_to_string(a[1].float()))
+        })
+        .method("append", &append("D"), |ctx, a| {
+            append_text(ctx, a, &double_to_string(a[1].double()))
         });
-        let d = desc.to_owned();
-        class = class.method("insert", &insert_desc, move |ctx, a| {
-            let text = text_of(ctx, &d, a[2])?;
+    for (desc, arg) in VALUE_DESCS {
+        class = class.method("insert", &format!("(I{desc}){me}"), move |ctx, a| {
+            let text = text_of(ctx, arg, a[2])?;
             insert_at(ctx, a, a[1].int(), text)
         });
     }
@@ -505,6 +709,49 @@ mod tests {
         });
         for t in thrown {
             assert!(t.starts_with("java.lang.OutOfMemoryError"), "{t}");
+        }
+    }
+
+    /// An append whose text would grow the buffer past what the heap
+    /// allows throws `OutOfMemoryError` before the text grows, for a
+    /// `String`, a `char[]`, the buffer itself and a number alike.
+    #[test]
+    fn an_append_past_the_heap_throws_before_the_text_grows() {
+        let me = "Ljava/lang/StringBuffer;";
+        for desc in ["Ljava/lang/String;", "[C", me, "I"] {
+            let config = crate::VmConfig {
+                heap_bytes: 1 << 20,
+                ..crate::VmConfig::default()
+            };
+            let source = std::sync::Arc::new(crate::MemorySource::new());
+            let vm = crate::Vm::new(config, source, Vec::new());
+            let (outcome, len) = vm.attach("test", |ctx| {
+                // 300000 characters take 600 KB: a buffer of them fits in
+                // a 1 MiB heap, one grown to twice that does not.
+                let n = 300_000;
+                let text = ctx.new_string_utf16(vec![u16::from(b'a'); n]).unwrap();
+                let sb = ctx.construct("java/lang/StringBuffer", "()V", &[]).unwrap();
+                let append = format!("(Ljava/lang/String;){me}");
+                ctx.call_virtual(sb, "append", &append, &[text.into()])
+                    .unwrap();
+                let arg = match desc {
+                    "Ljava/lang/String;" => text.into(),
+                    "[C" => ctx.new_array(crate::ArrayType::Char, 1).unwrap().into(),
+                    "I" => Value::Int(i32::MIN),
+                    _ => sb.into(),
+                };
+                let append = format!("({desc}){me}");
+                let outcome = match ctx.call_virtual(sb, "append", &append, &[arg]) {
+                    Err(Throw::Exception(e)) => ctx.describe_exception(e),
+                    other => format!("{append} returned {other:?}"),
+                };
+                (outcome, ctx.call_virtual(sb, "length", "()I", &[]).unwrap())
+            });
+            assert!(
+                outcome.starts_with("java.lang.OutOfMemoryError"),
+                "{desc}: {outcome}"
+            );
+            assert_eq!(len, Value::Int(300_000), "{desc}");
         }
     }
 }

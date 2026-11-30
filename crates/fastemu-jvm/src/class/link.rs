@@ -81,7 +81,13 @@ pub(super) fn from_native(native: NativeClass) -> Result<ClassDef, LoadError> {
         .map(|m| MethodDef {
             name: m.name.into(),
             desc: m.desc.into(),
-            access: m.access,
+            // The machine takes a synchronized method's monitor around the
+            // call unless the body takes it itself.
+            access: if m.locks_itself {
+                m.access & !access::SYNCHRONIZED
+            } else {
+                m.access
+            },
             src: match m.body {
                 _ if m.empty => MethodSrc::Empty,
                 Some(f) => MethodSrc::Native(f),
