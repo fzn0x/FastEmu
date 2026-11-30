@@ -332,7 +332,12 @@ enum Moved {
 
 /// What the translation reads from the machine. The compiling thread
 /// holds the VM lock, and what it reads here never changes back: a
-/// resolved entry stays resolved, an initialized class initialized.
+/// resolved entry stays resolved, an initialized class initialized, a
+/// method's code compiled. That holds for the methods it inlines too, and
+/// a virtual call inlines only for the classes initialized now, guarded
+/// by their ids, so a class initialized later goes on to the call. So the
+/// code stays right however long its machine code takes on the compile
+/// thread.
 pub(crate) struct Machine<'a> {
     /// The method that compiles, which never inlines itself.
     pub(crate) method: MethodId,

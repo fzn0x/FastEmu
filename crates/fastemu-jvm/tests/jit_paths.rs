@@ -193,6 +193,7 @@ fn agrees(class: &str) -> Option<(JitStats, JitStats)> {
         loop_threshold: 1,
         max_insns: usize::MAX,
         fast_above: 0,
+        background: false,
     };
     let eager = JitConfig {
         mode: JitMode::Eager,
@@ -663,6 +664,7 @@ fn crafted(seed: u64, rounds: usize) {
         let warm = JitConfig {
             call_threshold: 2,
             loop_threshold: 1,
+            background: false,
             ..mode(JitMode::On)
         };
         let interpreted = run_crafted(&set, class, m, &args, mode(JitMode::Off));

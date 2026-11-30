@@ -12,9 +12,13 @@
 //! frame ran, which samples its loops: each time is 4096 backward
 //! branches or calls. The counts take no locked instruction, since every
 //! Java thread holds the VM lock. A hot method that passes the type check
-//! compiles at once, on the thread that found it hot, with the lock held.
-//! Its code runs from its next call on, and the interpreter enters a
-//! loop of it when the budget runs out on the loop's backward branch.
+//! has its IR built at once, on the thread that found it hot, with the
+//! lock held, since that reads the machine. Cranelift then makes its
+//! machine code on the process's compile thread (`worker`) while the game
+//! goes on, or on the same thread, which waits, in [`JitMode::Eager`] and
+//! with `FASTEMU_JIT_STRICT=1`. The code runs from the method's next call
+//! once it is installed, and the interpreter enters a loop of it when the
+//! budget runs out on the loop's backward branch.
 
 use std::sync::OnceLock;
 #[cfg(feature = "jit")]
@@ -52,6 +56,8 @@ mod isa;
 mod lower;
 #[cfg(all(test, feature = "jit"))]
 mod tests_compiled;
+#[cfg(feature = "jit")]
+mod worker;
 
 #[cfg(feature = "jit")]
 use enter::Outcome;
@@ -128,6 +134,13 @@ pub struct JitConfig {
     /// methods, its main loop and its drawing, spend their time in the
     /// library, not in their own loops.
     pub fast_above: usize,
+    /// Whether a hot method's machine code is made on the process's compile
+    /// thread while the game goes on, as a player runs it: the game's
+    /// thread only checks the method and builds its IR, a tenth of the
+    /// work. When false, the thread that found the method hot makes the
+    /// code and waits for it, as [`JitMode::Eager`] and
+    /// `FASTEMU_JIT_STRICT=1` always do, so a test sees the code at once.
+    pub background: bool,
 }
 
 impl Default for JitConfig {
@@ -138,6 +151,7 @@ impl Default for JitConfig {
             loop_threshold: 2,
             max_insns: 2000,
             fast_above: 500,
+            background: true,
         }
     }
 }
@@ -185,9 +199,13 @@ pub struct JitStats {
     /// Calls of compiled code that run their target in place: each copy
     /// of a method that compiled code holds inlined at a call site.
     pub inlined: u64,
+    /// Hot methods whose machine code the compile thread has yet to make
+    /// and install.
+    pub compiles_waiting: u64,
     /// Bytes of compiled code the machine holds, in whole pages.
     pub code_bytes: u64,
-    /// Time spent compiling, in microseconds.
+    /// Time spent compiling, in microseconds: on the game's threads and on
+    /// the compile thread.
     pub compile_micros: u64,
 }
 
@@ -247,6 +265,15 @@ impl JitSlot {
         count_down(&self.loops)
     }
 
+    /// Makes the method cold again, with `counts` left as a new method
+    /// has them. The caller holds the VM lock, as for the counts.
+    #[cfg(feature = "jit")]
+    fn cool(&self, counts: Counts) {
+        self.calls.store(counts.calls, Ordering::Relaxed);
+        self.loops.store(counts.loops, Ordering::Relaxed);
+        self.state.store(COLD, Ordering::Relaxed);
+    }
+
     /// The method's compiled code, if it has some.
     #[inline]
     pub(crate) fn compiled(&self) -> Option<&Compiled> {
@@ -278,6 +305,9 @@ struct Compiler {
     max_code_bytes: usize,
     max_insns: usize,
     fast_above: usize,
+    /// Whether the compile thread makes the machine code; see
+    /// [`JitConfig::background`].
+    background: bool,
     /// Whether the machine said it holds as much code as it may, or that a
     /// method failed to compile, each logged once.
     said_full: AtomicBool,
@@ -301,6 +331,9 @@ pub(crate) struct Machine {
     loops_entered: AtomicU64,
     direct_calls: AtomicU64,
     inlined: AtomicU64,
+    /// Jobs of the machine queued for the compile thread or compiling
+    /// there.
+    waiting: AtomicU64,
     compile_nanos: AtomicU64,
 }
 
@@ -346,6 +379,7 @@ impl Machine {
             loops_entered: AtomicU64::new(0),
             direct_calls: AtomicU64::new(0),
             inlined: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
             compile_nanos: AtomicU64::new(0),
         };
         (machine, refused)
@@ -381,6 +415,9 @@ impl Machine {
     }
 
     pub(crate) fn stats(&self) -> JitStats {
+        // Read first: what the compile thread counted for a job before it
+        // let the job go is seen with it.
+        let compiles_waiting = self.waiting.load(Ordering::Acquire);
         let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
         JitStats {
             mode: self.mode,
@@ -393,6 +430,7 @@ impl Machine {
             loops_entered: get(&self.loops_entered),
             direct_calls: get(&self.direct_calls),
             inlined: get(&self.inlined),
+            compiles_waiting,
             code_bytes: self.code_bytes.load(Ordering::Relaxed) as u64,
             compile_micros: get(&self.compile_nanos) / 1000,
         }
@@ -416,6 +454,17 @@ impl Machine {
     }
 }
 
+/// A machine freed with jobs in the compile thread's queue takes them out,
+/// which frees their IR and methods at once.
+#[cfg(feature = "jit")]
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if self.compiler.as_ref().is_some_and(|c| c.background) {
+            worker::forget_freed();
+        }
+    }
+}
+
 /// Cranelift and the memory for a machine asked for `mode`, or why there
 /// are none when the system refused them.
 #[cfg(feature = "jit")]
@@ -433,6 +482,7 @@ fn start(config: &JitConfig, max_code_bytes: usize) -> Result<Option<Compiler>, 
         max_code_bytes,
         max_insns: config.max_insns,
         fast_above: config.fast_above,
+        background: config.background && config.mode == JitMode::On && !strict(),
         said_full: AtomicBool::new(false),
         said_failed: AtomicBool::new(false),
     }))
@@ -446,10 +496,11 @@ pub(crate) fn hot(ctx: &Ctx<'_>, m: &Method, heat: Heat) {
     }
 }
 
-/// Compiles `m`, which just became hot, and installs its code. The
-/// thread holds the VM lock, so what the code takes from the machine, the
-/// resolved entries of the pool and the classes initialized, stays as it
-/// is read.
+/// Compiles `m`, which just became hot. The thread holds the VM lock, so
+/// what the code takes from the machine, the resolved entries of the pool
+/// and the classes initialized, stays as it is read. It builds the IR
+/// here; Cranelift makes the machine code on the compile thread, which
+/// installs it, or here when the machine waits for its code.
 #[cfg(feature = "jit")]
 fn compile(ctx: &Ctx<'_>, m: &Method) {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -462,11 +513,35 @@ fn compile(ctx: &Ctx<'_>, m: &Method) {
     let start = std::time::Instant::now();
     let built = catch_unwind(AssertUnwindSafe(|| build(compiler, m, ctx)));
     jit.spent(start);
-    let (built, isa) = match built {
+    let (mut built, isa) = match built {
         Ok(Ok(built)) => built,
         Ok(Err(unfit)) => return finish(shared, m, Ok(Err(unfit))),
         Err(panic) => return finish(shared, m, Err(panic)),
     };
+    if compiler.background {
+        let job = Box::new(worker::Job {
+            built,
+            isa,
+            method: std::sync::Arc::clone(shared.methods.get(m.id)),
+            machine: shared.this.clone(),
+        });
+        jit.waiting.fetch_add(1, Ordering::Relaxed);
+        let refused = match worker::submit(job) {
+            Ok(()) => return,
+            Err(refused) => refused,
+        };
+        jit.waiting.fetch_sub(1, Ordering::Release);
+        match refused {
+            // It becomes hot again later, as HotSpot leaves a method
+            // interpreted while its compile queue is full.
+            worker::Refused::Full(job) => {
+                drop(job);
+                m.jit.cool(jit.counts);
+                return;
+            }
+            worker::Refused::NoThread(job) => built = job.built,
+        }
+    }
     let start = std::time::Instant::now();
     let lowered = catch_unwind(AssertUnwindSafe(|| built.codegen(&**isa)));
     jit.spent(start);
@@ -515,7 +590,8 @@ fn build(
 }
 
 /// Installs the code of `m`, which Cranelift made as `lowered`, or counts
-/// why it has none.
+/// why it has none: on the thread that compiled it, the game's or the
+/// compile thread. The machine's limit of code is checked here, once.
 #[cfg(feature = "jit")]
 fn finish(
     shared: &VmShared,
@@ -552,6 +628,8 @@ fn finish(
             return;
         }
     };
+    // A machine installs on one thread at a time: the compile thread, or
+    // the game's under the VM lock when it waits for its code.
     let pages = compiler.arena.pages(lowered.code.len());
     let max = compiler.max_code_bytes;
     if jit.code_bytes.load(Ordering::Relaxed) + pages > max {

@@ -215,6 +215,7 @@ fn every_kernel_gives_hotspots_answer_with_its_methods_compiled() {
         loop_threshold: 1,
         max_insns: usize::MAX,
         fast_above: 0,
+        background: false,
     };
     let eager = JitConfig {
         mode: JitMode::Eager,

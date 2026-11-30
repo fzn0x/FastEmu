@@ -322,6 +322,7 @@ fn vm_of(
         jit: JitConfig {
             mode,
             call_threshold,
+            background: false,
             ..JitConfig::default()
         },
         ..VmConfig::default()

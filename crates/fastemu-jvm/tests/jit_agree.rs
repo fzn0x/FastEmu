@@ -579,6 +579,7 @@ fn generated_methods_give_the_same_results_interpreted_and_compiled() {
         call_threshold: 2,
         loop_threshold: 1,
         max_insns: usize::MAX,
+        background: false,
         ..JitConfig::default()
     };
     let (compiled, stats) = run_fastemu(&dir, hot);

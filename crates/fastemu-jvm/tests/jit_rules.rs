@@ -108,6 +108,7 @@ const MODES: [JitConfig; 3] = [
         loop_threshold: 2,
         max_insns: usize::MAX,
         fast_above: 500,
+        background: false,
     },
     JitConfig {
         mode: JitMode::On,
@@ -115,6 +116,7 @@ const MODES: [JitConfig; 3] = [
         loop_threshold: 1,
         max_insns: usize::MAX,
         fast_above: 500,
+        background: false,
     },
     JitConfig {
         mode: JitMode::Eager,
@@ -122,6 +124,7 @@ const MODES: [JitConfig; 3] = [
         loop_threshold: 2,
         max_insns: usize::MAX,
         fast_above: 500,
+        background: false,
     },
 ];
 
