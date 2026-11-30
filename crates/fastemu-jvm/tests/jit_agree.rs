@@ -592,4 +592,17 @@ fn generated_methods_give_the_same_results_interpreted_and_compiled() {
         assert!(stats.inlined > 0, "{stats:?}");
         assert_eq!(stats.failed, 0, "{stats:?}");
     }
+    // And with the machine code made on the compile thread while the
+    // program goes on: each method runs interpreted until its code is
+    // installed, whenever that is.
+    let background = JitConfig {
+        background: true,
+        ..hot
+    };
+    let (compiled, _) = run_fastemu(&dir, background);
+    assert!(
+        compiled == want,
+        "seed {seed}, compiled at the second call in the background: {}",
+        first_difference(&want, &compiled)
+    );
 }

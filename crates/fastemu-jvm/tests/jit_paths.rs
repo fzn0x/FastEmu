@@ -175,8 +175,9 @@ fn first_difference(want: &str, got: &str) -> String {
     )
 }
 
-/// Runs `class` in the three ways and checks each against the JDK.
-/// Returns the counts of the two compiled runs, hot and eager.
+/// Runs `class` in the four ways and checks each against the JDK.
+/// Returns the counts of the two compiled runs, hot and eager, that wait
+/// for their code.
 fn agrees(class: &str) -> Option<(JitStats, JitStats)> {
     let classes = compiled(class)?;
     let want = on_jdk(classes, class);
@@ -200,13 +201,25 @@ fn agrees(class: &str) -> Option<(JitStats, JitStats)> {
         max_insns: usize::MAX,
         ..JitConfig::default()
     };
+    // Once hot, with the machine code made on the compile thread while the
+    // program goes on, as a player runs it: each method runs interpreted
+    // until its code is installed, whenever that is, so only the output
+    // is checked.
+    let background = JitConfig {
+        mode: JitMode::On,
+        call_threshold: 2,
+        loop_threshold: 1,
+        max_insns: usize::MAX,
+        ..JitConfig::default()
+    };
     let mut stats = Vec::new();
-    for jit in [off, hot, eager] {
+    for jit in [off, hot, eager, background] {
         let (got, s) = on_fastemu(classes, class, jit);
         assert!(
             got == want,
-            "{class}, {:?}: {}",
+            "{class}, {:?}, in the background {}: {}",
             jit.mode,
+            jit.background,
             first_difference(&want, &got)
         );
         stats.push(s);
