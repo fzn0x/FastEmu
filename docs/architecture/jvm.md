@@ -1226,8 +1226,9 @@ With the `jit` feature, on by default, a method that runs often compiles
 to machine code with Cranelift 0.137.1. The code runs in the
 interpreter's own frame. It does arithmetic, locals and branches itself,
 reads and writes fields, statics and array elements in place, through
-checked views of the heap, and calls other compiled methods directly,
-pushing their frames itself. It makes objects and arrays through a
+checked views of the heap, calls other compiled methods directly,
+pushing their frames itself, and runs small methods inside its own
+code, without a call. It makes objects and arrays through a
 helper that does only what the interpreter's allocation does when it
 need not collect. Other calls, casts, throws, monitors and any
 allocation that needs more go through the interpreter's own Rust code,
@@ -1465,6 +1466,60 @@ arguments, frame and result as from the interpreter's call. So a call of a libra
 method costs less from compiled code than from the interpreter.
 `JitStats::direct_calls` counts the call sites that went direct.
 
+**Inlining.** A small method runs inside the compiled code of its
+caller, without a call, when the caller compiles after the method has
+run. It must be bytecode of at most 35 bytes, HotSpot's
+`MaxInlineSize`, with no backward branch, no handler and no monitor,
+pass the type check, and run only what compiles in place: arithmetic,
+locals, forward branches, array elements but an `aastore`'s, fields and
+statics resolved when the caller compiled, of classes initialized then,
+and calls of empty methods or of methods that inline in turn, two levels
+deep at most and never of a method that calls them. Getters, setters,
+constructors and small static methods are such methods. A call inlines
+its target when nothing is left to select: a static method of a class
+initialized then, the method an `invokespecial` selected, a final or
+private method. A virtual call inlines the methods it selects for the
+classes of receivers initialized when the caller compiled, at most two
+methods over at most four classes, each behind a compare of the
+receiver's class id from its view, as HotSpot guards a class-hierarchy
+inline; a receiver of another class, one of a class loaded later among
+them, goes on to the call through the site's cells. A caller inlines at
+most 400 instructions, which bounds its compile time.
+`JitStats::inlined` counts the methods inlined, a copy at each call.
+
+An inlined method's locals and operand stack are the slots its frame
+would have, above its caller's stack from the call's first argument,
+and its stores write through to them, as its caller's do. Its return
+goes on in the caller, with the result where the arguments were. The
+call takes one off the safepoint budget, as every call does, after its
+checks: a `null` receiver, and a thread whose vector of frames or frame
+limit has no room for the frames the inlined methods stand for, go to
+the call as it is without inlining, which throws `NullPointerException`
+or `StackOverflowError` where the interpreter does. An inlined method
+calls no helper of its own, so nothing collects or runs Java inside it
+but at a safepoint, and it initializes no class.
+
+When a check inside an inlined method fails, the exit writes back the
+frames the interpreter would have had there: the caller's, at the call,
+with its stack ending where the arguments start, and one for each
+method inlined there, with its method id, its first slot, its stack and
+the instruction that failed for the innermost, pushed past the frames
+Rust has counted, as a direct call pushes its callee's. Each method's
+stack and the arguments its code never stores to reach their slots
+then, and its other locals are `Void` as `push_frame` leaves them. The
+interpreter runs the instruction in the innermost frame and throws, so
+a trace names the inlined method at its line and then its callers at
+their calls, and their handlers run as in the interpreter. The exits of
+one inlined method share the code that writes its frames. The same
+frames are written for the safepoint of a call inside an inlined
+method, and for its call of an empty method while the heap asks for a
+collection, which then runs in the helper as the interpreter's check
+after an empty method would run it; the frames come off again after
+them. So a compiled method reaches past its own frame to the end of the
+deepest frame inlined into it, and every entry from the interpreter
+first makes the thread's slots that long, or runs the method
+interpreted when the thread may not have them.
+
 Compiled code that calls compiled code recurses on the thread's own
 stack: a direct call through a call of the machine code, any other
 through the helper and the interpreter's call. So compiled code is
@@ -1476,9 +1531,10 @@ interpreter's loop, which takes no more stack for its own calls, so a
 recursion of 4096 frames never overflows a thread's stack.
 
 **Exceptions and stack traces.** Compiled code makes no exception
-itself. A helper writes the frame back at its instruction first, so a
-trace names the same methods and instructions, and the same lines, as
-the interpreter's. A helper that throws leaves its fault on the thread,
+itself. A helper writes the frame back at its instruction first, and an
+exit inside an inlined method the frames of the methods inlined there,
+so a trace names the same methods and instructions, and the same lines,
+as the interpreter's. A helper that throws leaves its fault on the thread,
 and compiled code returns. The interpreter then throws it from the
 compiled frame, and its handlers, those of its callers, or those of a
 callee that threw run as in the interpreter.
@@ -1495,10 +1551,12 @@ slots always hold what the interpreter would have there. The operand
 stack lives in variables, one for each slot and kind, and reaches the
 slots at an exit and before each helper. A return writes the result to the
 frame's first slots, where the interpreter's return leaves it, and the
-call pops the frame as a return does. The record `env` holds the address
-of the slots, the safepoint budget, where an exit goes on, the frames
-and the limits a direct call checks, and what the helpers need; it is
-the only state compiled code shares with the machine.
+call pops the frame as a return does. An exit writes the frame's
+instruction and the end of its stack itself, with the frames of any
+method inlined there above it. The record `env` holds the address of
+the slots, the safepoint budget, the frames and the limits a direct
+call checks, and what the helpers need; it is the only state compiled
+code shares with the machine.
 
 Calls reach compiled code in three places: the interpreter's call, once
 it has pushed the callee's frame and taken its monitor; `Ctx::invoke`,
