@@ -206,12 +206,15 @@ fn every_kernel_gives_hotspots_answer_with_its_methods_compiled() {
     else {
         return;
     };
-    // Compiled once hot, after two calls, and compiled at the first call.
+    // Compiled once hot, after two calls, with the single-pass allocator
+    // that long methods take, and compiled at the first call with the
+    // default.
     let hot = JitConfig {
         mode: JitMode::On,
         call_threshold: 2,
         loop_threshold: 1,
         max_insns: usize::MAX,
+        fast_above: 0,
     };
     let eager = JitConfig {
         mode: JitMode::Eager,

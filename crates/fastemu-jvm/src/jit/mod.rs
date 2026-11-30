@@ -112,10 +112,15 @@ pub struct JitConfig {
     /// hot. 0 means its loops never do.
     pub loop_threshold: u32,
     /// The instructions a hot method may have and compile. A longer one
-    /// stays interpreted: compiling takes about 25 microseconds an
-    /// instruction, on the game's thread, and a game's longest methods,
-    /// its main loop and its drawing, spend their time in the library.
+    /// stays interpreted.
     pub max_insns: usize,
+    /// The instructions above which a method compiles with Cranelift's
+    /// single-pass register allocator and no optimization: about twice as
+    /// fast to compile, on the game's thread, into code 2.6 to 2.8 times
+    /// larger that runs loops 2 to 4 times slower. A game's longest
+    /// methods, its main loop and its drawing, spend their time in the
+    /// library, not in their own loops.
+    pub fast_above: usize,
 }
 
 impl Default for JitConfig {
@@ -125,6 +130,7 @@ impl Default for JitConfig {
             call_threshold: 10_000,
             loop_threshold: 2,
             max_insns: 500,
+            fast_above: 500,
         }
     }
 }
@@ -252,9 +258,12 @@ fn count_down(left: &AtomicU32) -> bool {
 #[cfg(feature = "jit")]
 struct Compiler {
     isa: &'static cranelift_codegen::isa::OwnedTargetIsa,
+    /// The settings for methods over `fast_above` instructions.
+    fast_isa: &'static cranelift_codegen::isa::OwnedTargetIsa,
     arena: &'static code::Arena,
     max_code_bytes: usize,
     max_insns: usize,
+    fast_above: usize,
     /// Whether the machine said it holds as much code as it may, or that a
     /// method failed to compile, each logged once.
     said_full: AtomicBool,
@@ -384,11 +393,14 @@ fn start(config: &JitConfig, max_code_bytes: usize) -> Result<Option<Compiler>, 
     }
     let arena = code::arena()?;
     let isa = isa::shared()?;
+    let fast_isa = isa::shared_fast()?;
     Ok(Some(Compiler {
         isa,
+        fast_isa,
         arena,
         max_code_bytes,
         max_insns: config.max_insns,
+        fast_above: config.fast_above,
         said_full: AtomicBool::new(false),
         said_failed: AtomicBool::new(false),
     }))
@@ -507,7 +519,12 @@ fn lower_method<'m>(
         state: &ctx.state,
         methods: &ctx.shared.methods,
     };
-    let lowered = lower::lower(&**compiler.isa, code, &kinds, &machine)?;
+    let isa = if code.insns.len() > compiler.fast_above {
+        compiler.fast_isa
+    } else {
+        compiler.isa
+    };
+    let lowered = lower::lower(&**isa, code, &kinds, &machine)?;
     Ok((lowered, code))
 }
 
@@ -700,7 +717,7 @@ mod tests {
     fn hot_takes_10000_calls_or_2_loop_runs_and_a_game_gets_8_mib_of_code() {
         let config = JitConfig::default();
         assert_eq!((config.call_threshold, config.loop_threshold), (10_000, 2));
-        assert_eq!(config.max_insns, 500);
+        assert_eq!((config.max_insns, config.fast_above), (500, 500));
         assert_eq!(crate::VmLimits::default().max_code_bytes, 8 << 20);
         assert_eq!(std::mem::size_of::<JitSlot>(), 32);
     }

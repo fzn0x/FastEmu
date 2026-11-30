@@ -2,7 +2,8 @@
 //! seed, of `int`, `long`, `float` and `double` arithmetic, conversions,
 //! compares, loops, switches and divisions that may throw, run on the JDK
 //! and on FastEmu with every method interpreted and with every method
-//! compiled at its first call. The three outputs must match.
+//! compiled at its first call, by each of the register allocators
+//! Cranelift has. The four outputs must match.
 //!
 //! The program is written as Java and compiled with `javac --release 8`,
 //! so its methods carry the stack maps compiled code needs. The JDK comes
@@ -395,9 +396,10 @@ fn env_or(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Runs `Agree` on FastEmu in `mode`: what it printed, and the compiler's
-/// counts.
-fn run_fastemu(classes: &Path, mode: JitMode) -> (String, JitStats) {
+/// Runs `Agree` on FastEmu in `mode`, with methods over `fast_above`
+/// instructions compiled by the single-pass allocator: what it printed,
+/// and the compiler's counts.
+fn run_fastemu(classes: &Path, mode: JitMode, fast_above: usize) -> (String, JitStats) {
     let lines: Arc<Mutex<Vec<LogLine>>> = Arc::default();
     let sink = Arc::clone(&lines);
     let config = VmConfig {
@@ -405,6 +407,7 @@ fn run_fastemu(classes: &Path, mode: JitMode) -> (String, JitStats) {
         jit: JitConfig {
             mode,
             max_insns: usize::MAX,
+            fast_above,
             ..JitConfig::default()
         },
         ..VmConfig::default()
@@ -491,22 +494,26 @@ fn generated_methods_give_the_same_results_interpreted_and_compiled() {
         .to_owned();
     assert_eq!(want.lines().count(), methods * 6, "the JDK ran every call");
 
-    let (interpreted, _) = run_fastemu(&dir, JitMode::Off);
+    let (interpreted, _) = run_fastemu(&dir, JitMode::Off, 500);
     assert!(
         interpreted == want,
         "seed {seed}, interpreted: {}",
         first_difference(&want, &interpreted)
     );
-    let (compiled, stats) = run_fastemu(&dir, JitMode::Eager);
-    assert!(
-        compiled == want,
-        "seed {seed}, compiled: {}",
-        first_difference(&want, &compiled)
-    );
-    // Every generated method, `call` and `main` compiled, where the build
-    // has the compiler.
-    if cfg!(feature = "jit") {
-        assert!(stats.compiled >= methods as u64 + 2, "{stats:?}");
-        assert_eq!(stats.failed, 0, "{stats:?}");
+    // With the default allocator, and with the single-pass one that long
+    // methods take.
+    for fast_above in [usize::MAX, 0] {
+        let (compiled, stats) = run_fastemu(&dir, JitMode::Eager, fast_above);
+        assert!(
+            compiled == want,
+            "seed {seed}, compiled, single-pass above {fast_above}: {}",
+            first_difference(&want, &compiled)
+        );
+        // Every generated method, `call` and `main` compiled, where the
+        // build has the compiler.
+        if cfg!(feature = "jit") {
+            assert!(stats.compiled >= methods as u64 + 2, "{stats:?}");
+            assert_eq!(stats.failed, 0, "{stats:?}");
+        }
     }
 }
