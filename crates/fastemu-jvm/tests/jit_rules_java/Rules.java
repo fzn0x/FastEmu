@@ -184,6 +184,60 @@ public class Rules {
         }
         return s;
     }
+
+    // A recursion with no backward branch that never ends in time: only
+    // its calls count against the budget.
+    static int tree(int n) {
+        return n == 0 ? 1 : tree(n - 1) + tree(n - 1);
+    }
+
+    // The loop of `bomb`, with the native called from a callee that
+    // compiled code calls directly.
+    static void bombDeep() {
+        for (int i = 0; ; i++) {
+            sink = new int[1];
+            maybeBoom(i);
+        }
+    }
+
+    static void maybeBoom(int i) {
+        if (i == 5000) {
+            Boom.boom();
+        }
+    }
+
+    // `collect`, with the collection two direct calls down: objects kept
+    // in the caller's local and on its stack, garbage made in the callee,
+    // and the weakly held array's handle left in a slot that becomes a
+    // local of the callee it has not written when the collection runs.
+    static int keepAcross(int n) {
+        int[] mine = new int[] {n};
+        Object[] keep = new Object[n];
+        for (int i = 0; i < n; i++) {
+            keep[i] = new int[] {i};
+        }
+        WeakReference weak = new WeakReference(new int[100]);
+        int sum = held(keep, churn(n)) + mine[0];
+        return sum * 10 + (weak.get() == null ? 1 : 0);
+    }
+
+    static int churn(int n) {
+        int z = collectDown(3);
+        int[] after = new int[] {z};
+        for (int i = 0; i < n; i++) {
+            sink = new int[16];
+        }
+        sink = null;
+        return after[0];
+    }
+
+    static int collectDown(int d) {
+        if (d == 0) {
+            System.gc();
+            return 0;
+        }
+        return collectDown(d - 1);
+    }
 }
 
 class Boom {

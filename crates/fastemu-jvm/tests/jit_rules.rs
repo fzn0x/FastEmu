@@ -9,6 +9,14 @@
 //! allocation loop runs free and keep what the interpreter's do, and past
 //! the machine's limit of code methods stay interpreted.
 //!
+//! The same holds where compiled code calls compiled code directly,
+//! pushing the callee's frame itself: a pause and a stop reach a
+//! recursion with no backward branch, the frame limit and the traces are
+//! the same, a collection two direct calls down keeps the caller's
+//! objects, a deep direct recursion on a thread that attached goes on in
+//! the interpreter when the thread's stack runs short, and a panic under a
+//! direct callee ends only its machine.
+//!
 //! The methods are in `tests/jit_rules_java/Rules.java`, compiled with
 //! `javac --release 8`. The JDK comes from `JAVA_HOME` or the `PATH`.
 //! Without one the tests print why and pass, unless
@@ -21,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use fastemu_core::{LogLevel, LogLine};
 use fastemu_jvm::{
-    Ctx, DirSource, HeapStats, JitConfig, JitMode, NativeClass, Throw, Value, Vm, VmConfig,
-    VmLimits,
+    Ctx, DirSource, HeapStats, JitConfig, JitMode, JitStats, NativeClass, Throw, Value, Vm,
+    VmConfig, VmLimits,
 };
 
 /// The JDK tool `name`, from `JAVA_HOME` first, then the `PATH`.
@@ -165,6 +173,14 @@ fn call(vm: &Vm, name: &str, desc: &str, args: Vec<Value>) -> Result<Value, Vec<
     call_with(vm, name, desc, |_| args)
 }
 
+/// Checks that compiled code called compiled code directly, where the
+/// machine compiles.
+fn called_directly(stats: &JitStats) {
+    if stats.mode != JitMode::Off {
+        assert!(stats.direct_calls > 0, "{stats:?}");
+    }
+}
+
 /// Waits until `vm`'s threads all wait, as a pause leaves them, and says
 /// how long that took.
 fn parked_within(vm: &Vm, limit: Duration) -> Option<Duration> {
@@ -216,6 +232,39 @@ fn a_compiled_loop_that_calls_and_allocates_pauses_and_stops_at_once() {
 }
 
 #[test]
+fn a_direct_recursion_with_no_backward_branch_pauses_and_stops_at_once() {
+    let Some(classes) = compiled("tree") else {
+        return;
+    };
+    for jit in [MODES[1], MODES[2]] {
+        let vm = plain(classes, jit);
+        vm.spawn("tree", |ctx| {
+            ctx.call_static("Rules", "tree", "(I)I", &[Value::Int(60)])
+                .map(drop)
+        })
+        .expect("the thread starts");
+        std::thread::sleep(Duration::from_millis(50));
+        vm.pause();
+        // Every call counts against the budget, so a safepoint comes
+        // within 4096 calls.
+        assert!(
+            parked_within(&vm, Duration::from_millis(500)).is_some(),
+            "the recursion parked ({:?})",
+            jit.mode
+        );
+        vm.resume();
+        std::thread::sleep(Duration::from_millis(20));
+        vm.stop();
+        assert!(
+            vm.wait_finished(Some(Duration::from_millis(500))),
+            "the recursion stopped ({:?})",
+            jit.mode
+        );
+        called_directly(&vm.jit_stats());
+    }
+}
+
+#[test]
 fn a_collection_from_a_callee_keeps_and_frees_what_the_interpreter_does() {
     let Some(classes) = compiled("collect") else {
         return;
@@ -227,6 +276,23 @@ fn a_collection_from_a_callee_keeps_and_frees_what_the_interpreter_does() {
             let got = call(&vm, "collect", "(I)I", vec![Value::Int(100)]);
             assert_eq!(got, Ok(Value::Int(4950 * 10 + 1)), "{:?}", jit.mode);
         }
+    }
+}
+
+#[test]
+fn a_collection_two_direct_calls_down_keeps_the_callers_objects() {
+    let Some(classes) = compiled("keep") else {
+        return;
+    };
+    for jit in MODES {
+        let vm = plain(classes, jit);
+        for _ in 0..3 {
+            // The sum of 0 to 99, the caller's 100, and the weakly held
+            // array freed: no callee's local still holds it.
+            let got = call(&vm, "keepAcross", "(I)I", vec![Value::Int(100)]);
+            assert_eq!(got, Ok(Value::Int(5050 * 10 + 1)), "{:?}", jit.mode);
+        }
+        called_directly(&vm.jit_stats());
     }
 }
 
@@ -245,6 +311,8 @@ fn a_compiled_recursion_overflows_at_the_frame_limit_with_the_same_trace() {
         }
         let thrown = call(&vm, "recurse", "(I)I", vec![Value::Int(0)]).unwrap_err();
         traces.push((jit.mode, thrown));
+        // The recursion called itself directly until the frames ran out.
+        called_directly(&vm.jit_stats());
     }
     let (_, first) = &depths[0];
     assert!(matches!(first, Ok(Value::Int(d)) if *d > 4000), "{first:?}");
@@ -344,6 +412,38 @@ fn a_native_that_panics_under_compiled_code_ends_only_its_machine() {
 }
 
 #[test]
+fn a_native_that_panics_under_a_direct_callee_ends_only_its_machine() {
+    let Some(classes) = compiled("panic deep") else {
+        return;
+    };
+    let (broken, lines) = machine(classes, MODES[2], 4 << 20, VmLimits::default());
+    let other = plain(classes, MODES[2]);
+    broken
+        .spawn("bomb", |ctx| {
+            ctx.call_static("Rules", "bombDeep", "()V", &[]).map(drop)
+        })
+        .expect("the thread starts");
+    assert!(
+        broken.wait_finished(Some(Duration::from_secs(10))),
+        "the thread ended"
+    );
+    assert!(broken.is_stopping(), "the panic stopped its machine");
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.level == LogLevel::Err && l.text.contains("internal error")),
+        "the panic was logged"
+    );
+    called_directly(&broken.jit_stats());
+    assert_eq!(
+        call(&other, "deep", "(I)I", vec![Value::Int(100)]),
+        Ok(Value::Int(100))
+    );
+}
+
+#[test]
 fn a_deep_compiled_recursion_fits_the_stack_of_any_thread() {
     let Some(classes) = compiled("deep") else {
         return;
@@ -380,6 +480,19 @@ fn a_deep_compiled_recursion_fits_the_stack_of_any_thread() {
             "{:?}: {got:?}",
             jit.mode
         );
+        // Nearly the frame limit, on a host thread of 384 KiB: compiled
+        // code calls itself directly until it reaches the 128 KiB the
+        // machine keeps free of the 256 KiB it takes the thread to have,
+        // and the interpreter runs the rest.
+        let host = vm.clone();
+        let got = std::thread::Builder::new()
+            .stack_size(384 * 1024)
+            .spawn(move || call(&host, "deep", "(I)I", vec![Value::Int(4000)]))
+            .expect("the host thread starts")
+            .join()
+            .expect("the host thread did not overflow its stack");
+        assert_eq!(got, Ok(Value::Int(4000)), "{:?}", jit.mode);
+        called_directly(&vm.jit_stats());
     }
 }
 
