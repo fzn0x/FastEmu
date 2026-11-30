@@ -44,8 +44,9 @@ of the run that this page showed before. See
 - **Memory.** In the six games compared, one game took 53 to 70 MiB of
   RAM in FastEmu and 67 to 182 MiB in MicroEmulator, 1.1 to 3.3 times
   more. All eight games at once took 106 MiB in FastEmu and 814 MiB in
-  MicroEmulator's eight processes, or 670 MiB with the small heap. Every
-  game's peak in FastEmu is above the page's numbers of 0.2.0: see
+  MicroEmulator's eight processes, or 670 MiB with the small heap. The
+  peaks are above the page for 0.2.0, but a run of both versions the
+  same day shows that is the day, not the build: see
   [Memory against 0.2.0](#memory-against-020).
 - **Processor time in real games.** At the same frame rate, FastEmu used
   less processor time in all five games compared, 1.2 to 6.0 times
@@ -200,16 +201,52 @@ interpreted.
 
 ### Memory against 0.2.0
 
-Every game's peak working set is above the one on this page for 0.2.0:
-Block Fall 47.1 then and 53.1 now, BombMan 49.0 and 55.4, Shooter 44.9
-and 50.2, Skocko 31.1 and 36.7, Star Defender 50.8 and 58.7, Stick Fight
-60.5 and 69.6, Tower Guard 48.2 and 56.4, Traffic Dash 51.1 and 58.6,
-the scene 31.6 and 37.0, and all eight at once 98.5 and 106.2. That is 5
-to 9 MiB, or 12 to 18 percent, in the games and the scene, and 8 percent
-in all eight. The runs with compiling off, which this run has for the
-first time, are above those numbers too (Block Fall 50.5, Star Defender
-50.5, Stick Fight 62.0), and so are Shooter and Skocko, which barely
-compile.
+Every game's peak working set in this run is above the one on this page
+for 0.2.0: Block Fall 47.1 then and 53.1 now, BombMan 49.0 and 55.4,
+Shooter 44.9 and 50.2, Skocko 31.1 and 36.7, Star Defender 50.8 and
+58.7, Stick Fight 60.5 and 69.6, Tower Guard 48.2 and 56.4, Traffic Dash
+51.1 and 58.6, the scene 31.6 and 37.0, and all eight at once 98.5 and
+106.2. That is 5 to 9 MiB, or 12 to 18 percent, in the games and the
+scene, and 8 percent in all eight. The runs with compiling off, which
+this run has for the first time, are above those numbers too, and so are
+Shooter and Skocko, which barely compile.
+
+To see how much of that is the build, FastEmu 0.2.0 (commit `4f8e623`)
+and this build (`0f6f7a7`) ran one after the other on the same day, on
+the same computer, FastEmu only, 3 runs each, with the scene, Skocko,
+Star Defender, Stick Fight and all the games at once. The 0.2.0 run
+began at 14:34 UTC and the 0.3.0 run at 14:50, each with the bench of
+its own version. Medians, MiB:
+
+| Work | Peak WS, 0.2.0 | Peak WS, 0.3.0 | Private, 0.2.0 | Private, 0.3.0 | Private, 0.3.0 interpreted |
+| --- | --- | --- | --- | --- | --- |
+| Scene | 37.0 | 27.0 | 18.8 | 19.1 | n/a |
+| Skocko | 36.7 | 25.4 | 18.5 | 18.4 | 18.5 |
+| Star Defender | 55.5 | 49.1 | 33.8 | 35.4 | 32.1 |
+| Stick Fight | 64.0 | 59.1 | 46.7 | 50.6 | 44.4 |
+| All at once | 86.4 | 80.9 | 67.1 | 68.6 | n/a |
+
+- **Peak working set was lower in 0.3.0 in every row**, by 5 to 11 MiB,
+  and 0.2.0 here peaked as high as this page's 0.3.0 run: the scene
+  37.0 and Skocko 36.7 are the same numbers. So the rise from page to
+  page is not the build. The peak working set moves with the computer's
+  memory state and with the order of the runs, by up to about 10 MiB
+  here, and it is not a steady measure of a build. This page does not
+  name what moved it.
+- **Private bytes moved far less, and they show the build.** In the
+  scene and Skocko, where little compiles, they are the same: 18.8 and
+  19.1, 18.5 and 18.4. In Star Defender they are 1.6 MiB higher in 0.3.0
+  and in Stick Fight 3.9 MiB, 8 percent, where longer methods compile
+  and inline. The A/B does not split that into code and tables. With
+  compiling off, 0.3.0's private bytes are below 0.2.0's compiled ones in
+  both games.
+- **Processor time** in the same A/B, compiled and interpreted in 0.3.0:
+  Star Defender 5.5 against 5.0 ms a second, Stick Fight 24.5 against
+  23.9. The load was lighter than in the page's run: idle baselines of
+  281 and 306 ms a second.
+
+Compare peak working sets only within one run. Across pages, private
+bytes are the better number.
 
 ### CPU kernels
 
