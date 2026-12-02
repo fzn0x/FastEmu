@@ -6,6 +6,10 @@
 //! collection at its next safepoint, where every reference a thread holds
 //! is in a root the collector can see.
 //!
+//! A heap may grow: it starts at its configured size and doubles, up to
+//! its maximum, when a collection leaves its live data too close to the
+//! limit ([`Heap::fit`]).
+//!
 //! Each object remembers the size it was last counted at, so a payload
 //! that changes size after allocation can be counted again with
 //! [`Heap::recount`] and a collection can tell what it freed.
@@ -146,8 +150,12 @@ impl HeapObject {
 pub struct HeapStats {
     /// Bytes in use, counted as a phone would.
     pub used_bytes: usize,
-    /// The configured heap size.
+    /// The heap's size now: the configured size, or more once the heap
+    /// grew.
     pub limit_bytes: usize,
+    /// The most the heap grows to: `limit_bytes` for a heap that does not
+    /// grow.
+    pub max_bytes: usize,
     /// Objects on the heap, live or not yet collected.
     pub live_objects: usize,
     /// Collections run so far.
@@ -165,7 +173,13 @@ pub(crate) struct Heap {
     objects: Vec<Option<HeapObject>>,
     free: Vec<u32>,
     used: usize,
+    /// The heap's size now, which allocation is judged against and
+    /// `Runtime.totalMemory()` reports. It starts at the configured size
+    /// and grows toward `max` ([`Heap::fit`]); it never shrinks.
     limit: usize,
+    /// The most `limit` grows to; `limit` itself for a heap that does not
+    /// grow.
+    max: usize,
     /// Allocation past this many bytes asks for a collection.
     threshold: usize,
     gc_requested: bool,
@@ -188,6 +202,7 @@ impl Heap {
             free: Vec::new(),
             used: 0,
             limit,
+            max: limit,
             threshold: limit - limit / 8,
             gc_requested: false,
             marks: Vec::new(),
@@ -227,8 +242,53 @@ impl Heap {
         self
     }
 
+    /// This heap, growing from its size up to `max` bytes as its live data
+    /// needs, as a phone whose heap grows does. A `max` at or below the
+    /// size leaves the heap at its size.
+    pub(crate) fn growing_to(mut self, max: usize) -> Self {
+        self.max = max.max(self.limit);
+        self
+    }
+
+    /// The heap's size now.
     pub(crate) fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// The most the heap grows to.
+    pub(crate) fn max(&self) -> usize {
+        self.max
+    }
+
+    /// Grows the heap, when it may, so that `bytes` more fit beside what
+    /// it counts now with a quarter of the heap still free, and says
+    /// whether `bytes` more fit at all. Each step doubles the size, up to
+    /// the maximum, so a heap that starts at a power of two stays one, as
+    /// phones report it; it never shrinks.
+    ///
+    /// Call it right after a collection, when the count holds no garbage.
+    /// A collection calls it with 0 itself, so a heap whose live data
+    /// fills more than three quarters of it grows instead of collecting
+    /// again after every small allocation, and an allocation that still
+    /// has no room after the collection calls it with its own size.
+    pub(crate) fn fit(&mut self, bytes: usize) -> bool {
+        let need = self.used.saturating_add(bytes);
+        let before = self.limit;
+        while self.limit < self.max && need > self.limit - self.limit / 4 {
+            self.limit = self.limit.saturating_mul(2).min(self.max);
+        }
+        if self.limit != before {
+            self.set_threshold();
+        }
+        need <= self.limit
+    }
+
+    /// Where allocation next asks for a collection: an eighth of the heap
+    /// past what it counts now, but no sooner than at seven eighths of the
+    /// heap and no later than when it is full.
+    fn set_threshold(&mut self) {
+        self.threshold =
+            (self.used + self.limit / 8).clamp(self.limit - self.limit / 8, self.limit);
     }
 
     pub(crate) fn used(&self) -> usize {
@@ -239,6 +299,7 @@ impl Heap {
         HeapStats {
             used_bytes: self.used,
             limit_bytes: self.limit,
+            max_bytes: self.max,
             live_objects: self.live,
             collections: self.collections,
             freed_objects: self.freed,
@@ -270,21 +331,22 @@ impl Heap {
     }
 
     /// Whether a native should refuse to make an object of `bytes`: more
-    /// than the whole heap, or more than twice the heap with what is
-    /// counted now. The second bound is twice the limit, not the limit,
-    /// because the count includes garbage not yet collected and a native
-    /// cannot collect (it may hold references the collector cannot see);
-    /// it still keeps one native call from asking for more than about
-    /// three times the heap.
+    /// than the heap can grow to, or more than twice that with what is
+    /// counted now. Both bounds are the maximum, not the size now, since
+    /// the collection after the native may grow the heap to hold the
+    /// object. The second is twice the maximum because the count includes
+    /// garbage not yet collected and a native cannot collect (it may hold
+    /// references the collector cannot see); it still keeps one native
+    /// call from asking for more than about three times the maximum.
     #[inline]
     pub(crate) fn refuses(&self, bytes: usize) -> bool {
-        bytes > self.limit || self.used.saturating_add(bytes) > self.limit.saturating_mul(2)
+        bytes > self.max || self.used.saturating_add(bytes) > self.max.saturating_mul(2)
     }
 
     /// The most bytes `refuses` lets through now.
     pub(crate) fn room(&self) -> usize {
-        self.limit
-            .min(self.limit.saturating_mul(2).saturating_sub(self.used))
+        self.max
+            .min(self.max.saturating_mul(2).saturating_sub(self.used))
     }
 
     /// Estimated bytes of an array of `len` elements of `elem_bytes` each.
@@ -511,7 +573,8 @@ impl Heap {
         self.collections += 1;
         self.freed += freed as u64;
         self.gc_requested = false;
-        self.threshold = (used + self.limit / 8).clamp(self.limit - self.limit / 8, self.limit);
+        self.fit(0);
+        self.set_threshold();
         freed
     }
 }
@@ -678,6 +741,63 @@ mod tests {
         heap.recount(r);
         assert!(heap.gc_requested());
         assert!(heap.used() > 60_000);
+    }
+
+    #[test]
+    fn a_heap_that_does_not_grow_keeps_its_size() {
+        let mut heap = Heap::new(64 * 1024);
+        let r = sized(&mut heap, 60_000);
+        heap.collect(|t| t.mark(r), &mut HashMap::new());
+        assert_eq!(heap.limit(), 64 * 1024);
+        assert_eq!(heap.max(), 64 * 1024);
+        assert!(!heap.fit(8 * 1024));
+        assert_eq!(heap.limit(), 64 * 1024);
+    }
+
+    #[test]
+    fn a_collection_grows_a_heap_whose_live_data_fills_three_quarters() {
+        let mut heap = Heap::new(64 * 1024).growing_to(1 << 20);
+        let r = sized(&mut heap, 40_000);
+        heap.collect(|t| t.mark(r), &mut HashMap::new());
+        assert_eq!(
+            heap.limit(),
+            64 * 1024,
+            "40 KB of 64 KiB is under three quarters"
+        );
+        resize(&mut heap, r, 50_000);
+        heap.collect(|t| t.mark(r), &mut HashMap::new());
+        assert_eq!(heap.limit(), 128 * 1024, "doubled once, not more");
+        assert!(!heap.gc_requested());
+        assert!(!heap.would_exceed(60_000));
+    }
+
+    #[test]
+    fn an_allocation_grows_the_heap_by_doubling_up_to_its_most() {
+        let mut heap = Heap::new(64 * 1024).growing_to(1 << 20);
+        assert!(heap.fit(300_000));
+        assert_eq!(
+            heap.limit(),
+            512 * 1024,
+            "doubled until 300 KB is under three quarters"
+        );
+        assert!(heap.fit(1 << 20));
+        assert_eq!(heap.limit(), 1 << 20);
+        assert!(!heap.fit((1 << 20) + 1));
+        assert_eq!(heap.limit(), 1 << 20, "never past its most");
+        let stats = heap.stats();
+        assert_eq!((stats.limit_bytes, stats.max_bytes), (1 << 20, 1 << 20));
+    }
+
+    #[test]
+    fn natives_are_judged_at_the_most_a_heap_grows_to() {
+        let heap = Heap::new(64 * 1024).growing_to(1 << 20);
+        assert!(
+            !heap.refuses(512 * 1024),
+            "more than the size now, less than the most"
+        );
+        assert!(heap.refuses((1 << 20) + 1));
+        assert_eq!(heap.room(), 1 << 20);
+        assert!(Heap::new(64 * 1024).refuses(64 * 1024 + 1));
     }
 
     #[test]

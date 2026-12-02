@@ -104,8 +104,16 @@ impl fmt::Display for Diagnostic {
 #[derive(Clone)]
 pub struct VmConfig {
     /// The heap size: what `Runtime.totalMemory()` reports and the limit
-    /// past which allocation throws `OutOfMemoryError`.
+    /// past which allocation throws `OutOfMemoryError`, unless
+    /// `max_heap_bytes` lets the heap grow.
     pub heap_bytes: usize,
+    /// The most the heap grows to, or `None` for a heap that stays at
+    /// `heap_bytes`. A heap that may grow doubles, up to this, when a
+    /// collection leaves its live data filling more than three quarters
+    /// of it or an allocation has no room, and `Runtime.totalMemory()`
+    /// reports the size it grew to. A value at or below `heap_bytes`
+    /// means no growth.
+    pub max_heap_bytes: Option<usize>,
     /// Java frames a thread may stack before `StackOverflowError`.
     pub max_frames: usize,
     /// Times native code may call back into Java on one thread, nested,
@@ -135,6 +143,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             heap_bytes: 8 * 1024 * 1024,
+            max_heap_bytes: None,
             max_frames: 4096,
             max_native_depth: 256,
             thread_stack_bytes: 16 * 1024 * 1024,
@@ -155,6 +164,7 @@ impl fmt::Debug for VmConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmConfig")
             .field("heap_bytes", &self.heap_bytes)
+            .field("max_heap_bytes", &self.max_heap_bytes)
             .field("max_frames", &self.max_frames)
             .field("max_native_depth", &self.max_native_depth)
             .field("thread_stack_bytes", &self.thread_stack_bytes)
@@ -472,7 +482,7 @@ impl Vm {
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         properties.extend(config.properties.iter().cloned());
-        let heap = Heap::new(config.heap_bytes);
+        let heap = Heap::new(config.heap_bytes).growing_to(config.max_heap_bytes.unwrap_or(0));
         // Only a machine that compiles keeps views of its objects.
         #[cfg(feature = "jit")]
         let heap = if jit.compiles() {

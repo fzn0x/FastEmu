@@ -318,13 +318,13 @@ fn monitor(ctx: &mut Ctx<'_>, obj: ObjRef, enter: bool) -> JResult<()> {
     }
 }
 
-/// Collects before an allocation of `bytes`; throws `OutOfMemoryError` if
-/// the heap still has no room.
+/// Collects before an allocation of `bytes`, and grows the heap when it
+/// may and must; throws `OutOfMemoryError` if the heap still has no room.
 #[cold]
 #[inline(never)]
 fn gc_for(ctx: &mut Ctx<'_>, bytes: usize) -> JResult<()> {
     ctx.collect();
-    if ctx.state.heap.would_exceed(bytes) {
+    if !ctx.state.heap.fit(bytes) {
         return Err(ctx.out_of_memory());
     }
     Ok(())

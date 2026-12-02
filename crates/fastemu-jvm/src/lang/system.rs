@@ -306,7 +306,7 @@ pub(crate) fn classes() -> Vec<NativeClass> {
                 Ok(Value::Long(ctx.heap_usage().0 as i64))
             })
             .method("maxMemory", "()J", |ctx, _| {
-                Ok(Value::Long(ctx.heap_usage().0 as i64))
+                Ok(Value::Long(ctx.heap_max() as i64))
             })
             .method("freeMemory", "()J", |ctx, _| {
                 let (limit, used) = ctx.heap_usage();
