@@ -70,13 +70,14 @@ pub(crate) fn new_editor(
 
 /// Whether the heap has room for `typed`, text a person typed, on top of
 /// a text of `len` units. The runtime types it from the host without a
-/// game's call to refuse, so what does not fit is dropped.
+/// game's call to refuse, so what does not fit is dropped. A heap that
+/// grows has room up to the most it grows to.
 pub(crate) fn room_for(ctx: &Ctx<'_>, len: usize, typed: &str) -> bool {
-    let (limit, used) = ctx.heap_usage();
+    let (_, used) = ctx.heap_usage();
     let bytes = len
         .saturating_add(typed.len())
         .saturating_mul(size_of::<u16>());
-    used.saturating_add(bytes) <= limit
+    used.saturating_add(bytes) <= ctx.heap_max()
 }
 
 /// Applies an API edit and reports it, or throws what it was refused for.

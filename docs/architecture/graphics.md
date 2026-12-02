@@ -180,7 +180,8 @@ pixel, and asks the heap before it makes the pixels. A call that makes an
 image (`createImage(w, h)`, the copies, `createRGBImage`, the Nokia and
 Siemens ones) throws `OutOfMemoryError` when the pixels are more than the
 whole heap, or more than twice the heap together with what the heap
-counts already. A file is checked by the size its header declares,
+counts already. The heap here is the most it grows to (128 MiB on the
+built-in phones), not the size it has now. A file is checked by the size its header declares,
 `probe_size`, before `Surface::decode` runs. A file of 130 KB that
 declares 16384 by 2048 pixels never reaches the decoder on a small heap.
 A file whose size cannot be read goes to the decoder, which refuses it.

@@ -77,6 +77,9 @@ impl MidpLauncher {
         });
         let config = VmConfig {
             heap_bytes: usize::try_from(request.profile.heap_bytes).unwrap_or(usize::MAX),
+            max_heap_bytes: Some(
+                usize::try_from(request.profile.max_heap_bytes).unwrap_or(usize::MAX),
+            ),
             properties: system_properties(&request.profile, &request.settings),
             log: host.log_sink(),
             diagnostics: None,

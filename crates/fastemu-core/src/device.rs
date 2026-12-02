@@ -141,10 +141,22 @@ pub struct DeviceProfile {
     pub colors: u32,
     /// `Display.numAlphaLevels()`.
     pub alpha_levels: u32,
-    /// The heap size the phone reports through `Runtime.totalMemory()`.
+    /// The heap size the phone reports through `Runtime.totalMemory()`
+    /// when a game starts.
     pub heap_bytes: u64,
+    /// The most the heap grows to when a game keeps more than
+    /// `heap_bytes`, as phones whose Java heap grew with use allowed.
+    /// The heap doubles at each step, and `Runtime.totalMemory()` reports
+    /// the size it reached. At or below `heap_bytes`, the heap stays at
+    /// `heap_bytes`.
+    pub max_heap_bytes: u64,
     pub font_sizes: FontSizes,
 }
+
+/// The most a built-in profile's heap grows to: 128 MiB. Games written for
+/// phones whose heap grew with use, such as online games that keep every
+/// picture their server sends, run out of a fixed phone heap.
+const MAX_HEAP_BYTES: u64 = 128 * 1024 * 1024;
 
 impl DeviceProfile {
     #[allow(clippy::too_many_arguments)]
@@ -169,6 +181,7 @@ impl DeviceProfile {
             colors: 1 << 24,
             alpha_levels: 256,
             heap_bytes: heap_mib * 1024 * 1024,
+            max_heap_bytes: MAX_HEAP_BYTES,
             font_sizes,
         }
     }
@@ -374,5 +387,18 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), profiles.len());
         assert_eq!(default_profile().screen_width, 240);
+    }
+
+    #[test]
+    fn every_preset_heap_starts_at_a_power_of_two_and_grows_to_128_mib() {
+        // Doubling from a power of two of MiB reports only such sizes, which
+        // the memory checks of some games accept (see
+        // docs/compat/notes/08-system-properties.md).
+        for p in builtin_profiles() {
+            assert!(p.heap_bytes.is_power_of_two(), "{}", p.id);
+            assert!(p.heap_bytes >= 1 << 20, "{}", p.id);
+            assert!(p.heap_bytes < p.max_heap_bytes, "{}", p.id);
+            assert_eq!(p.max_heap_bytes, 128 << 20, "{}", p.id);
+        }
     }
 }

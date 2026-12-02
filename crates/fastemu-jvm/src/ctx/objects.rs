@@ -270,7 +270,7 @@ impl Ctx<'_> {
     /// Throws `OutOfMemoryError` when a native should not make an object
     /// of `bytes` bytes now: when `bytes` is more than the whole heap, or
     /// when it and what the heap counts now come to more than twice the
-    /// heap.
+    /// heap. A heap that grows is judged at the most it grows to.
     ///
     /// Call it before building a large host buffer (a `Vec`, a decoded
     /// image, a resource) that will become an object's data, so a request
@@ -282,8 +282,9 @@ impl Ctx<'_> {
     /// collector does not see. The count may therefore include garbage,
     /// and the bound is twice the limit. A native that stays under it can
     /// still leave the heap over its limit: the interpreter then collects
-    /// when the native returns, and throws `OutOfMemoryError` into the
-    /// thread that ran it if the live data still does not fit.
+    /// when the native returns, grows the heap if it may, and throws
+    /// `OutOfMemoryError` into the thread that ran it if the live data
+    /// still does not fit.
     #[inline]
     pub fn check_alloc(&mut self, bytes: usize) -> JResult<()> {
         if self.state.heap.refuses(bytes) {
@@ -616,8 +617,17 @@ impl Ctx<'_> {
             .insert(std::any::TypeId::of::<T>(), Box::new(value));
     }
 
-    /// The configured heap size and the bytes in use.
+    /// The heap's size now and the bytes in use. The size is the
+    /// configured one until the heap grows (see
+    /// [`crate::VmConfig::max_heap_bytes`]).
     pub fn heap_usage(&self) -> (usize, usize) {
         (self.state.heap.limit(), self.state.heap.used())
+    }
+
+    /// The most the heap grows to: its size, for a heap that does not
+    /// grow. A native that asks whether something could ever fit asks
+    /// this, not the size now.
+    pub fn heap_max(&self) -> usize {
+        self.state.heap.max()
     }
 }

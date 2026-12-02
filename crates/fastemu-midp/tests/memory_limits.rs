@@ -237,20 +237,22 @@ fn suite(name: &str, resources: &[(&str, Vec<u8>)]) -> Option<PathBuf> {
 }
 
 /// Starts MIDlet `midlet` on the default phone with a heap of `heap`
-/// bytes.
+/// bytes that does not grow.
 fn launch(jar: &Path, midlet: usize, heap: u64) -> Running {
     let profile = fastemu_core::DeviceProfile {
         heap_bytes: heap,
+        max_heap_bytes: heap,
         ..default_profile()
     };
     Running::launch_on(jar, midlet, profile)
 }
 
 /// Starts MIDlet `midlet` on a Siemens phone, whose classes it uses, with a
-/// heap of `heap` bytes.
+/// heap of `heap` bytes that does not grow.
 fn siemens(jar: &Path, midlet: usize, heap: u64) -> Running {
     let profile = fastemu_core::DeviceProfile {
         heap_bytes: heap,
+        max_heap_bytes: heap,
         ..fastemu_core::builtin_profiles()
             .into_iter()
             .find(|p| p.id.starts_with("siemens"))
@@ -398,6 +400,35 @@ fn images_are_refused_before_their_pixels_and_kept_ones_end_at_the_heap() {
     // And the host never held the 64 MiB of the image that was refused, nor
     // the 128 MiB that a size of 2 billion by 2 billion would saturate to.
     assert!(alone.peak_mib() < LIMIT_MIB, "{} MiB", alone.peak_mib());
+    ran_compiled(&run);
+}
+
+#[test]
+fn kept_images_grow_the_heap_up_to_the_most_the_phone_allows() {
+    let alone = Alone::new();
+    let Some(jar) = suite("big-image", &[]) else {
+        return;
+    };
+    // A phone whose heap starts at 1 MiB and grows to 16 MiB, as a game
+    // that keeps the pictures its server sends needs.
+    let profile = fastemu_core::DeviceProfile {
+        heap_bytes: HEAP,
+        max_heap_bytes: 16 * HEAP,
+        ..default_profile()
+    };
+    let mut run = Running::launch_on(&jar, midlet::BIG_IMAGE, profile);
+    run.wait_log("done ");
+    let log = run.dump();
+    // 4096 by 4096 pixels are 64 MiB, more than the heap grows to.
+    assert!(run.has("big image OutOfMemoryError"), "{log}");
+    // 400 by 400 pixels are 640000 bytes: a heap of 1 MiB holds one, and
+    // one grown to 16 MiB 26.
+    let kept = run.wait_log("kept ");
+    assert!(kept.ends_with("then OutOfMemoryError"), "{log}");
+    let made = numbers(&kept, "kept ")[0];
+    assert!((20..=26).contains(&made), "kept {made} images; {log}");
+    // The host held the 16 MiB of images, and never the refused 64 MiB.
+    assert!(alone.peak_mib() < 48, "{} MiB", alone.peak_mib());
     ran_compiled(&run);
 }
 
@@ -582,12 +613,13 @@ fn a_game_canvas_buffer_the_heap_cannot_hold_is_refused_before_it_is_made() {
     let Some(jar) = suite("game-buffer", &[]) else {
         return;
     };
-    // A phone with a screen of 3072 by 2048 pixels and a heap of 1 MiB:
-    // the buffer of a GameCanvas is 24 MiB.
+    // A phone with a screen of 3072 by 2048 pixels and a heap of 1 MiB
+    // that does not grow: the buffer of a GameCanvas is 24 MiB.
     let profile = fastemu_core::DeviceProfile {
         screen_width: 3072,
         screen_height: 2048,
         heap_bytes: HEAP,
+        max_heap_bytes: HEAP,
         ..default_profile()
     };
     let mut run = Running::launch_on(&jar, midlet::GAME_BUFFER, profile);

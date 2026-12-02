@@ -44,10 +44,11 @@ impl CountedBytes {
     }
 
     /// Adds `bytes`. When they do not fit, the vector grows, doubled as a
-    /// vector grows, but never past `max` or the whole heap unless the
-    /// bytes need it. The heap is asked for the grown vector first, while
-    /// it still counts the old one, as both exist while the bytes move:
-    /// `OutOfMemoryError` when it cannot hold it, with nothing added.
+    /// vector grows, but never past `max` or the whole heap (the most a
+    /// heap that grows reaches) unless the bytes need it. The heap is
+    /// asked for the grown vector first, while it still counts the old
+    /// one, as both exist while the bytes move: `OutOfMemoryError` when it
+    /// cannot hold it, with nothing added.
     pub(crate) fn push(self, ctx: &mut Ctx<'_>, bytes: &[u8], max: usize) -> JResult<()> {
         let (len, room) = {
             let held = &ctx.payload::<StreamBytes>(self.0)?.0;
@@ -56,7 +57,7 @@ impl CountedBytes {
         let needed = len.saturating_add(bytes.len());
         let grows = needed > room;
         if grows {
-            let (heap, _) = ctx.heap_usage();
+            let heap = ctx.heap_max();
             let grown = room.saturating_mul(2).min(max).min(heap).max(needed);
             ctx.check_alloc(grown)?;
             ctx.payload_mut::<StreamBytes>(self.0)?

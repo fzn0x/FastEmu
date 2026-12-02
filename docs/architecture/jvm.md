@@ -80,6 +80,7 @@ use fastemu_jvm::{Vm, VmConfig};
 
 let config = VmConfig {
     heap_bytes: profile.heap_bytes as usize,
+    max_heap_bytes: Some(profile.max_heap_bytes as usize),
     properties: vec![
         ("microedition.platform".into(), profile.platform.clone()),
         ("microedition.encoding".into(), settings.encoding.clone()),
@@ -102,6 +103,10 @@ vm.spawn("main", |ctx| {
 - `heap_bytes`: what `Runtime.totalMemory()` reports and the limit past
   which allocation throws `OutOfMemoryError`. Objects are counted at
   about the size a phone's VM would give them.
+- `max_heap_bytes` (`None`): the most the heap grows to. `None`, or a
+  size at or below `heap_bytes`, keeps the heap at `heap_bytes`. The
+  MIDP launcher passes the profile's `max_heap_bytes`, 128 MiB on every
+  built-in phone (see [The heap and the collector](#the-heap-and-the-collector)).
 - `max_frames` (4096): Java frames per thread before `StackOverflowError`.
   The slots the frames declare are limited as well (see
   [Limits](#limits)).
@@ -386,6 +391,20 @@ of its level, so `new byte[1000000][0]` is refused on a small heap before
 it builds the first of a million arrays. `System.gc()` and `Ctx::gc()`
 collect at once.
 
+**The heap may grow.** With `max_heap_bytes` set, the heap starts at
+`heap_bytes` and doubles, up to the maximum, when a collection leaves its
+live data filling more than three quarters of it, or when an allocation
+still has no room after the collection. It never shrinks. A game first
+sees the phone's size in `Runtime.totalMemory()`, then each size the heap
+grew to: from a power of two of MiB, every size is one, as the memory
+checks of some games expect ([08-system-properties.md](../compat/notes/08-system-properties.md)).
+`Runtime.maxMemory()`, which CLDC lacks, reports the maximum. Some games
+keep what they load and never read `freeMemory()`: an online game that
+keeps every picture its server sends ran out of a fixed 8 MiB heap
+([#166](https://github.com/fzn0x/FastEmu/issues/166)). A collection's
+work follows the objects, not the heap's size, so a heap that grew
+collects no slower; it collects less often.
+
 **Natives follow a deferred rule**, because a native may hold references
 the collector cannot see, so it cannot collect in the middle:
 
@@ -401,7 +420,9 @@ the collector cannot see, so it cannot collect in the middle:
    reaches one.
 2. *Big requests are refused first.* `Ctx::check_alloc(bytes)` throws
    `OutOfMemoryError` when `bytes` is more than the whole heap, or when
-   it and what the heap counts now come to more than twice the heap.
+   it and what the heap counts now come to more than twice the heap. For
+   a heap that grows, the heap here is the most it grows to, since the
+   collection after the native may grow it to hold the object.
    `new_array`, `new_object_array`, `new_byte_array`, `new_string` and
    `new_string_utf16` call it. A native that builds a big host buffer
    (`String.concat`, a growing `StringBuffer`) calls it before it builds
