@@ -616,7 +616,7 @@ Tier 1. Since CLDC 1.0. Spec: [cldc11](https://docs.oracle.com/javame/config/cld
 
 Tier 1. Since CLDC 1.0. Spec: [cldc11](https://docs.oracle.com/javame/config/cldc/ref-impl/cldc1.1/jsr139/java/lang/OutOfMemoryError.html).
 
-Thrown by the VM when the heap is exhausted. Some games catch it and drop caches; the heap size a profile reports (`Runtime.totalMemory`) should match the size FastEmu really allows.
+Thrown by the VM when the heap is exhausted. Some games catch it and drop caches; the heap size a profile reports (`Runtime.totalMemory`) should match the size FastEmu really allows. FastEmu's heap grows from the profile's `heap_bytes` to its `max_heap_bytes` (128 MiB on the presets) before it throws.
 
 | T | Constructor | Descriptor | Flags | Since | Throws | Notes |
 |---|---|---|---|---|---|---|
@@ -646,7 +646,7 @@ Tier 1. Since CLDC 1.0. Spec: [cldc11](https://docs.oracle.com/javame/config/cld
 | 1 | `Runtime getRuntime()` | `getRuntime()Ljava/lang/Runtime;` | static | 1.0 |  |  |
 | 3 | `void exit(int status)` | `exit(I)V` |  | 1.0 |  | A MIDlet must call `MIDlet.notifyDestroyed` instead: MIDP says `Runtime.exit` MUST throw `SecurityException` when a MIDlet calls it. |
 | 1 | `long freeMemory()` | `freeMemory()J` |  | 1.0 |  | Games check it to pick asset quality or to decide when to drop images. Report numbers consistent with the profile's heap. |
-| 1 | `long totalMemory()` | `totalMemory()J` |  | 1.0 |  | The heap size of the phone; FastEmu reports the device profile's `heap_bytes`. |
+| 1 | `long totalMemory()` | `totalMemory()J` |  | 1.0 |  | The heap size of the phone; FastEmu reports the device profile's `heap_bytes`, then each size the heap grows to, doubling up to the profile's `max_heap_bytes`. |
 | 2 | `void gc()` | `gc()V` |  | 1.0 |  |  |
 
 ### RuntimeException

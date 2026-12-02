@@ -172,8 +172,8 @@ and freej2me-plus's code, games (mostly Chinese releases) check:
 
 | Check | Example | What FastEmu should return |
 | --- | --- | --- |
-| `Runtime.totalMemory() == 8000000` | Zombie Crisis parts 1 and 2; The Fox Immortal's Romance | the profile heap, a power of two |
-| total memory far above a phone's | "can only be played on mobile phones" | the profile heap |
+| `Runtime.totalMemory() == 8000000` | Zombie Crisis parts 1 and 2; The Fox Immortal's Romance | the profile heap, a power of two, and powers of two as the heap grows |
+| total memory far above a phone's | "can only be played on mobile phones" | the profile heap, until the game keeps more |
 | `Class.forName("emulator.Emulator")` (KEmulator's class) | The Fox Immortal's Romance | `ClassNotFoundException` |
 | `Class.forName("java.applet.Applet")` | The Fox Immortal's Romance | `ClassNotFoundException` |
 | `Class.forName` of vendor classes such as `com.sprintpcs.*` | Chinese DRM ([MIDletEnhancements.checkClassName](https://github.com/TASEmulators/freej2me-plus/blob/aab3350832c0d82aff1771394d28bff6f66b0aa4/src/org/recompile/mobile/MIDletEnhancements.java#L118)) [code] | `ClassNotFoundException` unless the profile is that vendor's |

@@ -150,8 +150,9 @@ limits of a suite with every other limit a game meets.
 apps pass one with output, the headless runner and tests pass none.
 `launch` makes one VM per instance:
 
-- `heap_bytes` from the profile, `allow_exit: false`, the log into the
-  instance's `HostLink`;
+- `heap_bytes` and `max_heap_bytes` from the profile (the heap starts at
+  the first and grows to the second), `allow_exit: false`, the log into
+  the instance's `HostLink`;
 - the system properties of `launcher::system_properties`: the platform,
   configuration and profiles from the profile, encoding and locale from
   the settings, `supports.mixing` and the capture keys, a fake IMEI under

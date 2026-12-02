@@ -133,11 +133,18 @@ capture and more because they implement them, at least partly. [code]
 
 Not properties, but read for the same reasons:
 
-- `Runtime.totalMemory()` is `DeviceProfile::heap_bytes`, and
-  `freeMemory()` must stay below it. Detection code in Chinese games
-  treats `totalMemory() == 8000000` as an emulator (8,000,000 bytes,
-  not 8 MiB) and rejects totals that are far too large for a phone
+- `Runtime.totalMemory()` is `DeviceProfile::heap_bytes` when the game
+  starts, and `freeMemory()` must stay below it. Detection code in
+  Chinese games treats `totalMemory() == 8000000` as an emulator
+  (8,000,000 bytes, not 8 MiB) and rejects totals that are far too large
+  for a phone
   ([freej2me-plus issue 158](https://github.com/TASEmulators/freej2me-plus/issues/158),
   [J2ME Loader issue 872](https://github.com/nikita36078/J2ME-Loader/issues/872)). [tracker]
   FastEmu's presets use powers of two in MiB (2, 4, 8, 16), which pass
   both checks. Keep it that way.
+- A game that keeps more than that grows the heap: it doubles, up to
+  `DeviceProfile::max_heap_bytes` (128 MiB on every preset), and
+  `totalMemory()` reports each size it reaches, still a power of two in
+  MiB. A check that runs at start sees the phone's size. A fixed phone
+  heap ended an online game that keeps every picture its server sends
+  in `OutOfMemoryError` ([#166](https://github.com/fzn0x/FastEmu/issues/166)).
