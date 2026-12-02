@@ -48,16 +48,42 @@ lebih cepat, ada di [halaman benchmark](docs/benchmark.md).
 ## Pasang
 
 Unduh file untuk sistem Anda dari
-[halaman Releases](https://github.com/fzn0x/FastEmu/releases/latest). Setiap
-rilis punya file `SHA256SUMS` untuk memeriksa unduhan.
+[rilis terbaru](https://github.com/fzn0x/FastEmu/releases/latest):
 
-| Sistem | Caranya |
+| Sistem | Unduhan |
 | --- | --- |
-| Windows | Jalankan `fastemu-<versi>-windows-x64-setup.exe`. Penginstalnya memasang FastEmu untuk akun Anda tanpa hak administrator. FastEmu masuk ke menu Start dan ke Open with untuk file `.jar` dan `.jad`, dan Settings, Apps bisa mencopotnya. Kalau tidak mau memasang, ekstrak `fastemu-<versi>-windows-x64-portable.zip` di mana saja dan jalankan `fastemu.exe`. Jika SmartScreen memperingatkan, pilih More info, lalu Run anyway: programnya belum ditandatangani. |
-| Linux | Jadikan `fastemu-<versi>-linux-x64.AppImage` bisa dieksekusi lalu jalankan. Atau pasang `fastemu-<versi>-linux-x64.deb` di Debian dan Ubuntu, atau `fastemu-<versi>-linux-x64.rpm` di Fedora dan sistem RPM lain, supaya muncul di menu. `fastemu-<versi>-linux-x64.tar.gz` bisa diekstrak di mana saja. Semuanya juga ada untuk Arm64, sebagai `-linux-arm64`. FastEmu butuh driver Vulkan dan sesi Wayland atau X11. Jika AppImage bilang FUSE tidak ada, jalankan dengan `--appimage-extract-and-run`. |
-| macOS | Buka `fastemu-<versi>-macos-universal.dmg` dan seret FastEmu ke Applications. `fastemu-<versi>-macos-universal.zip` berisi aplikasi yang sama, untuk diekstrak dan dipindahkan sendiri. Aplikasinya belum dinotarisasi: buka sekali lewat System Settings, Privacy & Security, Open Anyway. |
-| Android | Buka `fastemu-<versi>-android.apk` dari berkas Anda. Android akan meminta izin memasang dari sumber itu pada pertama kali. |
-| Linux apa saja, dalam sandbox | Buka `fastemu-<versi>-linux-x64.flatpak` atau `-linux-arm64.flatpak` dengan pusat perangkat lunak Anda, atau jalankan `flatpak install ./fastemu-<versi>-linux-x64.flatpak`. Pertama kali, Flatpak mengambil runtime freedesktop dari Flathub. Di dalam sandbox-nya FastEmu melihat layar, suara dan jaringan, dan hanya file yang Anda pilih. |
+| Windows 10 dan 11 (x64), penginstal | [`fastemu-<versi>-windows-x64-setup.exe`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Windows, portabel, tanpa instalasi | [`fastemu-<versi>-windows-x64-portable.zip`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| macOS 11 ke atas (Apple silicon dan Intel) | [`fastemu-<versi>-macos-universal.dmg`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Android 12 ke atas | [`fastemu-<versi>-android.apk`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Debian, Ubuntu dan turunannya | [`fastemu-<versi>-linux-<arch>.deb`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Fedora dan sistem RPM lain | [`fastemu-<versi>-linux-<arch>.rpm`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Linux apa saja, satu file | [`fastemu-<versi>-linux-<arch>.AppImage`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Linux apa saja, dalam sandbox (Flatpak) | [`fastemu-<versi>-linux-<arch>.flatpak`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Linux apa saja, ekstrak di mana saja | [`fastemu-<versi>-linux-<arch>.tar.gz`](https://github.com/fzn0x/FastEmu/releases/latest) |
+
+`<arch>` adalah `x64` atau `arm64`. Setiap rilis punya file `SHA256SUMS`
+untuk memeriksa unduhan.
+
+Pertama kali:
+
+- **Windows**: penginstalnya memasang FastEmu untuk akun Anda tanpa hak
+  administrator. FastEmu masuk ke menu Start dan ke Open with untuk file
+  `.jar` dan `.jad`, dan Settings, Apps bisa mencopotnya. Zip
+  portabelnya bisa diekstrak di mana saja, lalu jalankan `fastemu.exe`.
+  Jika SmartScreen memperingatkan, pilih More info, lalu Run anyway:
+  programnya belum ditandatangani.
+- **macOS**: seret FastEmu ke Applications. Aplikasinya belum
+  dinotarisasi: buka sekali lewat System Settings, Privacy & Security,
+  Open Anyway. `fastemu-<versi>-macos-universal.zip` berisi aplikasi yang
+  sama.
+- **Android**: Android akan meminta izin memasang dari sumber itu.
+- **Linux**: FastEmu butuh driver Vulkan dan sesi Wayland atau X11.
+  Jadikan AppImage bisa dieksekusi sebelum dijalankan. Jika AppImage
+  bilang FUSE tidak ada, jalankan dengan `--appimage-extract-and-run`.
+  Flatpak mengambil runtime freedesktop dari Flathub, dan di dalam
+  sandbox-nya FastEmu melihat layar, suara dan jaringan, dan hanya file
+  yang Anda pilih.
 
 Dari terminal, satu baris memasang rilis terbaru, setelah diperiksa
 dengan `SHA256SUMS`-nya. Di Linux, FastEmu dipasang untuk akun Anda,
