@@ -14,10 +14,11 @@ use fastemu_core::{DeviceProfile, default_profile};
 use screens_support::{midlet, suite};
 use support::Running;
 
-/// The phone: a heap of 1 MiB.
+/// The phone: a heap of 1 MiB that does not grow.
 fn small_heap() -> DeviceProfile {
     let mut profile = default_profile();
     profile.heap_bytes = 1 << 20;
+    profile.max_heap_bytes = 1 << 20;
     profile
 }
 
