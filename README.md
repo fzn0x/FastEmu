@@ -47,16 +47,39 @@ many games at once, and where each of them is faster, is on the
 ## Install
 
 Download the file for your system from the
-[Releases page](https://github.com/fzn0x/FastEmu/releases/latest). Each
-release has a `SHA256SUMS` file to check the downloads against.
+[latest release](https://github.com/fzn0x/FastEmu/releases/latest):
 
-| System | What to do |
+| System | Download |
 | --- | --- |
-| Windows | Run `fastemu-<version>-windows-x64-setup.exe`. It installs FastEmu for your account without administrator rights. It adds FastEmu to the Start menu and to Open with for `.jar` and `.jad` files, and Settings, Apps uninstalls it. To skip installing, unpack `fastemu-<version>-windows-x64-portable.zip` anywhere and run `fastemu.exe`. If SmartScreen warns, choose More info, then Run anyway: the programs are not signed. |
-| Linux | Make `fastemu-<version>-linux-x64.AppImage` executable and run it. Or install `fastemu-<version>-linux-x64.deb` on Debian and Ubuntu, or `fastemu-<version>-linux-x64.rpm` on Fedora and other RPM systems, for a menu entry. `fastemu-<version>-linux-x64.tar.gz` unpacks anywhere. Each comes for Arm64 too, as `-linux-arm64`. FastEmu needs a Vulkan driver and a Wayland or X11 session. If the AppImage says FUSE is missing, run it with `--appimage-extract-and-run`. |
-| macOS | Open `fastemu-<version>-macos-universal.dmg` and drag FastEmu onto Applications. `fastemu-<version>-macos-universal.zip` holds the same app, to unpack and move there yourself. The app is not notarized: open it once from System Settings, Privacy & Security, Open Anyway. |
-| Android | Open `fastemu-<version>-android.apk` from your files. Android asks you to allow installs from that source the first time. |
-| Any Linux, sandboxed | Open `fastemu-<version>-linux-x64.flatpak` or `-linux-arm64.flatpak` with your software center, or run `flatpak install ./fastemu-<version>-linux-x64.flatpak`. The first time, Flatpak fetches the freedesktop runtime from Flathub. In its sandbox FastEmu sees the display, sound and the network, and only the files you pick. |
+| Windows 10 and 11 (x64), installer | [`fastemu-<version>-windows-x64-setup.exe`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Windows, portable, no installation | [`fastemu-<version>-windows-x64-portable.zip`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| macOS 11 and later (Apple silicon and Intel) | [`fastemu-<version>-macos-universal.dmg`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Android 12 and later | [`fastemu-<version>-android.apk`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Debian, Ubuntu and derivatives | [`fastemu-<version>-linux-<arch>.deb`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Fedora and other RPM systems | [`fastemu-<version>-linux-<arch>.rpm`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Any Linux, one file | [`fastemu-<version>-linux-<arch>.AppImage`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Any Linux, sandboxed (Flatpak) | [`fastemu-<version>-linux-<arch>.flatpak`](https://github.com/fzn0x/FastEmu/releases/latest) |
+| Any Linux, unpack anywhere | [`fastemu-<version>-linux-<arch>.tar.gz`](https://github.com/fzn0x/FastEmu/releases/latest) |
+
+`<arch>` is `x64` or `arm64`. Each release has a `SHA256SUMS` file to
+check the downloads against.
+
+The first time:
+
+- **Windows**: the setup installs FastEmu for your account without
+  administrator rights. It adds FastEmu to the Start menu and to Open
+  with for `.jar` and `.jad` files, and Settings, Apps uninstalls it.
+  Unpack the portable zip anywhere and run `fastemu.exe`. If SmartScreen
+  warns, choose More info, then Run anyway: the programs are not signed.
+- **macOS**: drag FastEmu onto Applications. The app is not notarized:
+  open it once from System Settings, Privacy & Security, Open Anyway.
+  `fastemu-<version>-macos-universal.zip` holds the same app.
+- **Android**: Android asks you to allow installs from that source.
+- **Linux**: FastEmu needs a Vulkan driver and a Wayland or X11 session.
+  Make the AppImage executable before you run it. If it says FUSE is
+  missing, run it with `--appimage-extract-and-run`. Flatpak fetches the
+  freedesktop runtime from Flathub, and in its sandbox FastEmu sees the
+  display, sound and the network, and only the files you pick.
 
 From a terminal, one line installs the latest release, checked against
 its `SHA256SUMS`. On Linux, it installs for your account, with a menu
