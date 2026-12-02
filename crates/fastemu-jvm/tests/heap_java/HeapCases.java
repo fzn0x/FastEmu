@@ -471,4 +471,52 @@ public class HeapCases {
         }
         return result | holderResult;
     }
+
+    /** Runtime.totalMemory() in KiB. */
+    static int totalKib() {
+        return (int) (Runtime.getRuntime().totalMemory() / 1024);
+    }
+
+    /**
+     * Keeps 1 MiB of byte arrays made with new and 1 MiB of char arrays
+     * that a native makes, 16 KiB each. Returns totalMemory() in KiB after,
+     * -1 on OutOfMemoryError, -2 when freeMemory() is not between 0 and
+     * totalMemory(), or -3 when the arrays are not all kept.
+     */
+    static int growKeep() {
+        Vector keep = new Vector();
+        String s = new String(new char[8192]);
+        try {
+            for (int i = 0; i < 64; i++) {
+                keep.addElement(new byte[16384]);
+                keep.addElement(s.toCharArray());
+            }
+        } catch (OutOfMemoryError e) {
+            return -1;
+        }
+        Runtime r = Runtime.getRuntime();
+        long free = r.freeMemory();
+        long total = r.totalMemory();
+        if (free < 0 || free > total) {
+            return -2;
+        }
+        if (keep.size() != 128) {
+            return -3;
+        }
+        return (int) (total / 1024);
+    }
+
+    /** Byte arrays of 16 KiB made with new and kept: 1000 of them. */
+    static int keepNew() {
+        Vector keep = new Vector();
+        int i = 0;
+        try {
+            for (; i < 1000; i++) {
+                keep.addElement(new byte[16384]);
+            }
+        } catch (OutOfMemoryError e) {
+            return i;
+        }
+        return -1;
+    }
 }

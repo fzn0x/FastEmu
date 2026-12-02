@@ -9,7 +9,8 @@
 //! `FASTEMU_REQUIRE_JAVA=1` is set (CI sets it). Every case runs on a
 //! 256 KiB heap (the smallest the heap allows is 64 KiB) and loops a
 //! bounded number of times, so even a machine that never throws holds
-//! only a few megabytes.
+//! only a few megabytes. The cases of a heap that grows start there and
+//! grow to a few MiB.
 //!
 //! With `FASTEMU_JIT=eager`, as CI runs the tests too, every method a case
 //! runs is compiled at its first call, so the limits hold for compiled
@@ -22,6 +23,9 @@ use std::sync::{Arc, OnceLock};
 use fastemu_jvm::{HeapStats, JitMode, MemorySource, Throw, Vm, VmConfig};
 
 const HEAP: usize = 256 * 1024;
+
+/// The most the heap of the growth cases grows to: 16 times [`HEAP`].
+const GROWS_TO: usize = 4 * 1024 * 1024;
 
 /// The compiled classes, as a source to build machines from.
 struct Compiled {
@@ -105,6 +109,16 @@ fn compiled() -> &'static Result<Compiled, String> {
 
 /// Runs `body` with a machine on `heap` bytes, or says why it cannot.
 fn with_vm(heap: usize, body: impl FnOnce(&Vm)) {
+    with_heap(heap, None, body);
+}
+
+/// Runs `body` with a machine whose heap starts at `heap` bytes and grows
+/// to `max`, or says why it cannot.
+fn with_growing_vm(heap: usize, max: usize, body: impl FnOnce(&Vm)) {
+    with_heap(heap, Some(max), body);
+}
+
+fn with_heap(heap: usize, max: Option<usize>, body: impl FnOnce(&Vm)) {
     let compiled = match compiled() {
         Ok(compiled) => compiled,
         Err(why) => {
@@ -118,6 +132,7 @@ fn with_vm(heap: usize, body: impl FnOnce(&Vm)) {
     };
     let config = VmConfig {
         heap_bytes: heap,
+        max_heap_bytes: max,
         log: Arc::new(|_| {}),
         ..VmConfig::default()
     };
@@ -338,6 +353,72 @@ fn a_native_that_asks_for_more_than_the_heap_fails_before_it_allocates() {
             );
         }
         assert!(thrown.1, "the whole heap may be asked for when it is empty");
+    });
+}
+
+#[test]
+fn a_heap_that_grows_holds_more_than_it_started_with() {
+    with_growing_vm(HEAP, GROWS_TO, |vm| {
+        assert_eq!(
+            call(vm, "totalKib"),
+            256,
+            "a game sees the size the heap starts at"
+        );
+        // 2 MiB kept, through new and through a native, on a heap of
+        // 256 KiB: it doubled until a quarter of it stayed free, to 2 or
+        // 4 MiB depending on when the last collection ran.
+        let kib = call(vm, "growKeep");
+        assert!([2048, 4096].contains(&kib), "totalMemory() {kib} KiB");
+        let s = stats(vm);
+        assert_eq!(s.limit_bytes, kib as usize * 1024);
+        assert_eq!(s.max_bytes, GROWS_TO);
+        assert!(call(vm, "recover") > 0);
+    });
+}
+
+#[test]
+fn a_heap_that_does_not_grow_ends_where_it_started() {
+    with_vm(HEAP, |vm| {
+        assert_eq!(call(vm, "growKeep"), -1);
+        let s = stats(vm);
+        assert_eq!((s.limit_bytes, s.max_bytes), (HEAP, HEAP));
+    });
+}
+
+#[test]
+fn a_heap_that_grows_ends_in_out_of_memory_error_at_its_most() {
+    const MAX: usize = 1024 * 1024;
+    with_growing_vm(HEAP, MAX, |vm| {
+        // 1000 arrays of 16 KiB made with new: 64 fit in 1 MiB.
+        let round = call(vm, "keepNew");
+        assert!((40..=64).contains(&round), "threw in round {round}");
+        assert_eq!(stats(vm).limit_bytes, MAX);
+        assert!(call(vm, "recover") > 0);
+        // 300 char arrays of 16000 bytes that a native makes.
+        let round = call(vm, "chars");
+        assert!(round >= 0, "chars ran to the end without OutOfMemoryError");
+        assert!(
+            (round as usize) * 16_000 <= 3 * MAX,
+            "held {round} arrays before it threw"
+        );
+        assert!(stats(vm).used_bytes < 3 * MAX);
+        assert!(call(vm, "recover") > 0);
+    });
+}
+
+#[test]
+fn a_native_may_ask_for_what_a_heap_that_grows_could_hold() {
+    with_growing_vm(HEAP, GROWS_TO, |vm| {
+        let (bigger, most, past) = vm.attach("test", |ctx| {
+            (
+                ctx.check_alloc(4 * HEAP).is_ok(),
+                ctx.check_alloc(GROWS_TO).is_ok(),
+                ctx.check_alloc(GROWS_TO + 1).is_ok(),
+            )
+        });
+        assert!(bigger, "more than the size now, less than the most");
+        assert!(most, "the most it grows to, on an empty heap");
+        assert!(!past, "past the most it grows to");
     });
 }
 
