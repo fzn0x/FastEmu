@@ -337,7 +337,9 @@ jobs:
       - name: cargo-ndk
         if: steps.project.outputs.present == 'true'
         run: command -v cargo-ndk || cargo install cargo-ndk --version 4.1.2 --locked
+      # Tried again on failure, as the release does, for a run whose Gradle
+      # files changed and so downloads from Maven Central (#168).
       - name: Build the APK
         if: steps.project.outputs.present == 'true'
         working-directory: android
-        run: ./gradlew --no-daemon assembleDebug
+        run: bash ../packaging/retry.sh ./gradlew --no-daemon assembleDebug
