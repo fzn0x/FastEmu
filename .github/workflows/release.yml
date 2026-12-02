@@ -115,7 +115,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Rust toolchain
         run: bash packaging/retry.sh rustup toolchain install
+      # No job of a release saves its Rust cache: a release builds once per
+      # version, a tag's caches serve no other ref, and GitHub keeps 10 GB of
+      # caches, which a release's pushed main's out (#173).
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - name: Fetch the crates
         run: bash packaging/retry.sh cargo fetch --locked
       - name: The changelog's fragments are valid
@@ -135,6 +140,8 @@ jobs:
         shell: bash
         run: bash packaging/retry.sh rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - name: Fetch the crates
         shell: bash
         run: bash packaging/retry.sh cargo fetch --locked
@@ -235,6 +242,8 @@ jobs:
       - name: Rust toolchain
         run: bash packaging/retry.sh rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - name: Fetch the crates
         run: bash packaging/retry.sh cargo fetch --locked
       - name: Build
@@ -279,6 +288,8 @@ jobs:
           bash packaging/retry.sh rustup toolchain install
           bash packaging/retry.sh rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - name: Fetch the crates
         run: bash packaging/retry.sh cargo fetch --locked
       - name: Build for Apple silicon and Intel
@@ -369,6 +380,8 @@ jobs:
           bash packaging/retry.sh rustup toolchain install
           bash packaging/retry.sh rustup target add aarch64-linux-android x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - name: cargo-ndk
         run: command -v cargo-ndk || bash packaging/retry.sh cargo install cargo-ndk --version 4.1.2 --locked
       - name: Fetch the crates
@@ -546,6 +559,8 @@ jobs:
       - name: Rust toolchain
         run: bash packaging/retry.sh rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
       - name: Fetch the crates
         run: bash packaging/retry.sh cargo fetch --locked
       - name: Release notes
