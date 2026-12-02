@@ -348,10 +348,19 @@ jobs:
       - uses: ./.github/actions/linux-deps
         with:
           gui: "true"
+      # Gradle's plugins and libraries come from the cache that main's CI
+      # saves, so Maven Central's rate limit (429 Too Many Requests) cannot
+      # fail the release (#168).
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            android/*.gradle*
+            android/gradle.properties
+            android/app/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
       # The runner's preinstalled SDK and NDK are used where there are,
       # and this action adds the command-line tools and licenses.
       - uses: android-actions/setup-android@v4
