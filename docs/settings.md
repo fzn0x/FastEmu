@@ -53,6 +53,7 @@ FastEmu ships these profiles:
 | Generic 240x320 (the default) | `generic-240x320` | 240x320 | no | Nokia |
 | Generic 320x240 (landscape) | `generic-320x240` | 320x240 | no | Nokia |
 | Generic 240x400 (touch) | `generic-240x400` | 240x400 | yes | Nokia |
+| Generic 400x240 (landscape touch) | `generic-400x240` | 400x240 | yes | Nokia |
 | Generic 360x640 (touch) | `generic-360x640` | 360x640 | yes | Nokia |
 | Nokia Series 40 128x160 | `nokia-s40-128x160` | 128x160 | no | Nokia |
 | Nokia Series 60 176x208 | `nokia-s60-176x208` | 176x208 | no | Nokia |
@@ -64,7 +65,8 @@ FastEmu ships these profiles:
 
 If a game looks too small or too large, try a profile that matches the
 screen size it was made for. The game's name or its download page often
-says which phone it targets. Games that are played by touch need a touch
+says which phone it targets. A landscape game whose windows run off both
+sides of the 320x240 screen was likely made for 400x240. Games that are played by touch need a touch
 screen: on the others, clicks and taps on the screen do not reach the
 game. Every game you add has **Touch screen** on in its settings, so its
 phone takes touch at any screen size, as a 320x240 touch game needs.
