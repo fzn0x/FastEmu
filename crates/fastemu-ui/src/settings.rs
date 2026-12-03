@@ -293,6 +293,7 @@ mod tests {
         for (size, id) in [
             ((360, 640), "generic-360x640"),
             ((240, 400), "generic-240x400"),
+            ((400, 240), "generic-400x240"),
         ] {
             let settings = GameSettings {
                 declared_size: Some(size),

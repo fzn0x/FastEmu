@@ -255,6 +255,19 @@ pub fn builtin_profiles() -> Vec<DeviceProfile> {
             8,
             MEDIUM_SCREEN_FONTS,
         ),
+        // The 240x400 touch phone held sideways, as the full-touch Ashas
+        // ran games that asked for landscape. Games that lay out a window
+        // about 400 pixels wide need it: 320x240 cuts them off.
+        P::preset(
+            "generic-400x240",
+            "Generic 400x240 (landscape touch)",
+            (400, 240),
+            "Nokia311/2.0 Profile/MIDP-2.1 Configuration/CLDC-1.1",
+            KeyCodes::NOKIA,
+            true,
+            8,
+            MEDIUM_SCREEN_FONTS,
+        ),
         P::preset(
             "generic-360x640",
             "Generic 360x640 (touch)",
@@ -355,6 +368,10 @@ mod tests {
         assert_eq!(
             profile_for_size(240, 400).expect("has").id,
             "generic-240x400"
+        );
+        assert_eq!(
+            profile_for_size(400, 240).expect("has").id,
+            "generic-400x240"
         );
         assert!(profile_for_size(480, 800).is_none());
     }
