@@ -6,6 +6,15 @@ All notable changes to FastEmu are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-06
+
+### Added
+
+- A built-in phone of 400x240 with a touch screen, the 240x400 touch
+  phone held sideways. Landscape games made for it, such as The Age of
+  Pirates, no longer run off both sides of the screen. Pick it in the
+  game's settings (#177).
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed
