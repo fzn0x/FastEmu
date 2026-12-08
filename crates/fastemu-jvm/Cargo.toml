@@ -42,19 +42,19 @@ smallvec = "1"
 # built for. FastEmu maps the executable memory itself, so neither
 # `cranelift-jit` nor `cranelift-module` is needed. A newer release comes
 # in a change of its own, once it is two weeks old.
-cranelift-codegen = { version = "=0.137.1", default-features = false, features = [
+cranelift-codegen = { version = "=0.138.1", default-features = false, features = [
   "std",
   "host-arch",
 ], optional = true }
-cranelift-frontend = { version = "=0.137.1", optional = true }
-cranelift-native = { version = "=0.137.1", optional = true }
+cranelift-frontend = { version = "=0.138.1", optional = true }
+cranelift-native = { version = "=0.138.1", optional = true }
 
 # High-resolution waitable timers, so sleeps and timed waits do not wake
 # on the 15.6 ms system tick, and the memory calls of compiled code:
 # reserving, committing and protecting pages, the page size and the
 # instruction cache.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Diagnostics_Debug",
